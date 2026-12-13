@@ -1,3 +1,4 @@
+import { ConnectorError } from "../errors.ts";
 import { paginate, requestJson, requestJsonLines, type Page } from "../http.ts";
 import type { FetchLike, LogFn } from "../types.ts";
 
@@ -70,6 +71,33 @@ export function vendorClient(o: VendorClientOptions): VendorClient {
     post: (path, body, c) => call("POST", path, body, c),
     pages: (what, page, maxPages) => paginate({ source: o.source, what, maxPages: maxPages ?? o.maxPages ?? VENDOR_MAX_PAGES, log: o.log }, page),
   };
+}
+
+export interface OAuthTokenOptions {
+  /** The connector type: errors and the log line name it. */
+  source: string;
+  /** The token endpoint. */
+  url: string;
+  /** What to call the endpoint in errors, when its URL carries an id (a tenant). Default: the URL's path. */
+  path?: string;
+  /** The form: the grant and its credentials (client credentials, a refresh token, a signed assertion). Never logged. */
+  form: Record<string, string>;
+  fetchImpl: FetchLike;
+  log?: LogFn;
+}
+
+/**
+ * An OAuth access token from a token endpoint: one form POST over the shared retry loop. A body without a token is a
+ * ConnectorError naming the source. Logged as `oauth_token_read` with the grant type only, never a credential.
+ */
+export async function oauthToken(o: OAuthTokenOptions): Promise<string> {
+  const t0 = Date.now();
+  const client = vendorClient({ source: o.source, base: "", fetchImpl: o.fetchImpl, log: o.log });
+  const body = (await client.post(o.url, new URLSearchParams(o.form).toString(), { headers: { "Content-Type": "application/x-www-form-urlencoded" }, path: o.path ?? new URL(o.url).pathname })) as { access_token?: unknown } | null;
+  const token = body?.access_token;
+  if (typeof token !== "string" || !token) throw new ConnectorError(`${o.source}: no access token returned`);
+  o.log?.({ event: "oauth_token_read", source: o.source, grant: o.form.grant_type ?? null, ms: Date.now() - t0 });
+  return token;
 }
 
 /*

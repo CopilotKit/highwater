@@ -2,11 +2,11 @@ import { envName, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { daySpans } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
-import { AmountCounter, parseAmount } from "../money.ts";
+import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
+import { parseAmount } from "../money.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * PostHog spend per day, product and project, from the organization billing API (posthog.com/docs/api/billing), read only:
@@ -81,22 +81,14 @@ export function spendPath(r: PosthogSpendRow): ContributorRef[] {
 
 /** Spend rows -> one fact per day, project and product, for days in [from, to]. */
 export function posthogFacts(rows: PosthogSpendRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
-    const money = new AmountCounter();
-    const merged = new FactMerger();
-    let unreadable = 0;
-    for (const r of rows) {
-        if (!isDay(r.day)) {
-            unreadable++;
-            continue;
-        }
-        if (r.day < from || r.day > to) continue;
-        const net = money.read(r.usd);
-        if (net == null) continue;
+    const b = new FactRows({ from, to });
+    b.each(rows, (r) => r.day, (r, day) => {
+        const net = b.money.read(r.usd);
+        if (net == null) return;
         const path = spendPath(r);
-        merged.add(pathKey(r.day, path), fact({ service, date: r.day, path, net }));
-    }
-    const facts = merged.facts().filter((f) => Math.abs(f.net) > 1e-9);
-    return { facts, unreadable: unreadable + money.invalid };
+        b.add(pathKey(day, path), fact({ service, date: day, path, net }));
+    });
+    return b.result(nonZeroNet);
 }
 
 /** The vendor read: the spend timeseries for the window, a month per request, every page. */
@@ -113,23 +105,18 @@ export async function fetchPosthog(ctx: CollectContext<PosthogOptions>): Promise
                 const body = await client.get(cursor ?? `${path}?${q}`, { path });
                 return { items: listField<SpendSeries>(body, "results", SOURCE, path), next: fieldCursor(body, "next") };
             });
-            const rows = spendRows(series).filter((r) => !isDay(r.day) || (r.day >= span.from && r.day <= span.to));
-            return { rows, log: { series: series.length } };
+            return { rows: spendRows(series), log: { series: series.length } };
         },
         dayOf: (r) => r.day,
+        clip: true,
         records: (rows) => bucketRecords(POSTHOG_KINDS.spend, rows, (r) => r.day, (r) => `${r.day}|${r.team}|${r.type}`),
     });
 }
 
 /** Stored spend rows -> facts at project > product. No vendor call. */
 export function derivePosthog(records: RawRecord[], ctx: DeriveContext<PosthogOptions>): CollectOutput {
-    const out = emptyOutput();
     const r = posthogFacts(bucketRows<PosthogSpendRow>(records, POSTHOG_KINDS.spend), ctx.options.service, ctx.window.from, ctx.window.to);
-    out.facts = r.facts;
-    out.unreadable = r.unreadable;
-    const total = r.facts.reduce((t, f) => t + f.net, 0);
-    ctx.log({ event: "posthog_derived", from: ctx.window.from, to: ctx.window.to, facts: r.facts.length, projects: new Set(r.facts.map((f) => f.path[0].id)).size, products: new Set(r.facts.map((f) => f.path[1].id)).size, net: Math.round(total * 100) / 100, unreadable: r.unreadable });
-    return out;
+    return derived(ctx, "posthog_derived", r, { projects: distinct(r.facts, 0), products: distinct(r.facts, 1) });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

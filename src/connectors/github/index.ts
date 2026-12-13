@@ -3,11 +3,13 @@ import { envName, list, object, optional, record, string } from "../../config/sc
 import { ConnectorError } from "../../errors.ts";
 import { listField } from "../../http.ts";
 import { PRODUCT } from "../../name.ts";
+import { monthEnd, monthStarts } from "../../time.ts";
 import { AmountCounter } from "../money.ts";
 import type { FetchLike, LogFn } from "../../types.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { datedRows, fact, FactMerger, isDay } from "../facts.ts";
 import { append, bucketRecords, bucketRows, groupBy, viaRaw } from "../raw.ts";
+import { readSpans } from "../read-loop.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 const API = "https://api.github.com";
@@ -45,20 +47,7 @@ export const DEFAULT_PRODUCTS: Record<string, string> = { actions: "github-actio
 
 /** Months (year, month) that cover [from, to]. */
 export function monthsCovering(from: string, to: string): { year: number; month: number }[] {
-  const out: { year: number; month: number }[] = [];
-  let y = Number(from.slice(0, 4));
-  let m = Number(from.slice(5, 7));
-  const ey = Number(to.slice(0, 4));
-  const em = Number(to.slice(5, 7));
-  while (y < ey || (y === ey && m <= em)) {
-    out.push({ year: y, month: m });
-    m++;
-    if (m > 12) {
-      m = 1;
-      y++;
-    }
-  }
-  return out;
+  return monthStarts(from, to).map((m) => ({ year: Number(m.slice(0, 4)), month: Number(m.slice(5, 7)) }));
 }
 
 /**
@@ -149,31 +138,47 @@ interface OrgLine {
   item: UsageItem;
 }
 
-/** The vendor read: every usage line of every month that touches the window (the API returns whole months). */
+const itemDay = (it: UsageItem) => String(it.date).slice(0, 10);
+
+/** The vendor read: every usage line of every month that touches the window (the API returns whole months), month by month. */
 async function fetchGitHub(ctx: CollectContext<GitHubOptions>): Promise<FetchOutput> {
-  const lines: OrgLine[] = [];
-  let unreadable = 0;
-  const months = monthsCovering(ctx.window.from, ctx.window.to);
-  for (const org of ctx.options.orgs) {
-    const client = githubClient(ctx.fetchImpl, await orgToken(ctx.fetchImpl, org, ctx.secrets, ctx.now, ctx.log), ctx.log);
-    for (const { year, month } of months) {
-      const started = Date.now();
-      const path = `/organizations/${encodeURIComponent(org)}/settings/billing/usage`;
-      const body = await client.get(`${path}?year=${year}&month=${month}`);
-      // A month with no usage may have no list (`{}`); any other shape is a changed API.
-      const items = listField<UsageItem>(body, "usageItems", SOURCE, path);
-      // A line with no day cannot be stored under a day: counted, so the read is not complete.
-      const d = datedRows(items, (it) => String(it.date).slice(0, 10));
-      unreadable += d.unreadable;
-      for (const item of d.dated) lines.push({ org, item });
-      ctx.log({ event: "github_month_read", org, year, month, from: ctx.window.from, to: ctx.window.to, lines: items.length, unreadable: d.unreadable, ms: Date.now() - started });
+  const months = monthStarts(ctx.window.from, ctx.window.to);
+  // One token per org (an app installation token costs two calls), made on its first month.
+  const clients = new Map<string, VendorClient>();
+  const clientFor = async (org: string): Promise<VendorClient> => {
+    let client = clients.get(org);
+    if (!client) {
+      client = githubClient(ctx.fetchImpl, await orgToken(ctx.fetchImpl, org, ctx.secrets, ctx.now, ctx.log), ctx.log);
+      clients.set(org, client);
     }
-  }
-  const day = (l: OrgLine) => String(l.item.date).slice(0, 10);
-  const records = bucketRecords(GITHUB_USAGE, lines, day, (l) => `${day(l)}|${l.org}|${l.item.product}|${l.item.sku}|${l.item.repositoryName ?? ""}`);
-  const first = months[0];
-  const covered = { from: `${first.year}-${String(first.month).padStart(2, "0")}-01`, to: ctx.window.to };
-  return { records, complete: [GITHUB_USAGE], covered, unreadable };
+    return client;
+  };
+  return readSpans<OrgLine>(ctx, {
+    source: SOURCE,
+    kind: GITHUB_USAGE,
+    spans: months.map((m) => ({ from: m, to: monthEnd(m) < ctx.window.to ? monthEnd(m) : ctx.window.to })),
+    read: async (span) => {
+      const year = Number(span.from.slice(0, 4));
+      const month = Number(span.from.slice(5, 7));
+      const rows: OrgLine[] = [];
+      for (const org of ctx.options.orgs) {
+        const client = await clientFor(org);
+        const started = Date.now();
+        const path = `/organizations/${encodeURIComponent(org)}/settings/billing/usage`;
+        const body = await client.get(`${path}?year=${year}&month=${month}`);
+        // A month with no usage may have no list (`{}`); any other shape is a changed API.
+        const items = listField<UsageItem>(body, "usageItems", SOURCE, path);
+        for (const item of items) rows.push({ org, item });
+        ctx.log({ event: "github_month_read", org, year, month, from: ctx.window.from, to: ctx.window.to, lines: items.length, unreadable: datedRows(items, itemDay).unreadable, ms: Date.now() - started });
+      }
+      return { rows };
+    },
+    // A line with no day cannot be stored under a day: counted, so the read is not complete.
+    dayOf: (l) => itemDay(l.item),
+    records: (lines) => bucketRecords(GITHUB_USAGE, lines, (l) => itemDay(l.item), (l) => `${itemDay(l.item)}|${l.org}|${l.item.product}|${l.item.sku}|${l.item.repositoryName ?? ""}`),
+    covered: { from: months[0], to: ctx.window.to },
+    log: (lines) => ({ orgs: ctx.options.orgs.length, lines: lines.length }),
+  });
 }
 
 /** Raw usage lines -> facts for the window, with the current product map. No vendor call. */

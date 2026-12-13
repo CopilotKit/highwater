@@ -214,6 +214,14 @@ export function reviewedChargeIds(options: unknown): string[] {
   return Array.isArray(list) ? list.flatMap((r: unknown) => (r && typeof r === "object" && "id" in r && typeof r.id === "string" && !("verdict" in r && r.verdict === "personal") ? [r.id] : [])) : [];
 }
 
+/**
+ * Every reviewed-business transaction id across the configured spend sources (the admin overview's reviewed count): any
+ * connector with the SpendSource capability (Connector.reviewedCharges), whatever its vendor.
+ */
+export function reviewedIdsOf(connectors: { connector: Connector; options: unknown }[]): string[] {
+  return connectors.flatMap((k) => k.connector.reviewedCharges?.(k.options) ?? []);
+}
+
 /** The common derive: a normalized ledger read -> facts, held charges, card charges, cards and declines. No vendor call. */
 export function deriveLedger(source: string, read: LedgerRead, ctx: DeriveContext<SpendSourceOptions>): CollectOutput {
   const out = emptyOutput();
@@ -248,6 +256,7 @@ export function spendSource<O extends SpendSourceOptions>(a: SpendSourceAdapter<
     describe: a.describe,
     options: a.options,
     serviceRefs: (o) => o.merchants.map((m, i) => ({ path: `merchants[${i}].service`, id: m.service })),
+    reviewedCharges: reviewedChargeIds,
     fetch: a.fetch,
     derive,
     collect: viaRaw(a.fetch, derive),

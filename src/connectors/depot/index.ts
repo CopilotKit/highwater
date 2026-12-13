@@ -1,10 +1,11 @@
 import { envName, number, object, optional, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, daysInMonth } from "../../time.ts";
+import { addDays, daysInMonth, daySpans, monthEnd, monthStart, monthStarts } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger } from "../facts.ts";
+import { derived, fact, FactMerger } from "../facts.ts";
 import { parseAmount } from "../money.ts";
-import { append, bucketRecords, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
+import { append, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
+import { readSpans, sideKind } from "../read-loop.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 const API = "https://api.depot.dev/depot.core.v1.UsageAnalyticsService";
@@ -195,8 +196,8 @@ function listDay<T>(client: VendorClient, method: string, field: string, day: st
 
 /** The daily series from the 1st of `day`'s month through `to` (or the month's end). */
 async function monthSeries(client: VendorClient, day: string, to: string): Promise<SeriesDay[]> {
-  const first = `${day.slice(0, 7)}-01`;
-  const last = addDays(first, daysInMonth(first) - 1);
+  const first = monthStart(day);
+  const last = monthEnd(first);
   const end = addDays(to < last ? to : last, 1);
   const body = JSON.stringify({ timeRange: { startAt: `${first}T00:00:00Z`, endAt: `${end}T00:00:00Z` } });
   const res = await client.post("/GetOrganizationUsageSeries", body);
@@ -206,34 +207,44 @@ async function monthSeries(client: VendorClient, day: string, to: string): Promi
 /** Raw record kinds (raw store): each day's job rows and build rows, and the usage series by day. */
 export const DEPOT_KINDS = { jobs: "depot.jobs", builds: "depot.builds", series: "depot.series" } as const;
 
+/** One stored job or build row, with the UTC day it was read for (the rows carry no day of their own). */
+interface DayRow {
+  day: string;
+  kind: "jobs" | "builds";
+  row: JobRow | ProjectRow;
+}
+
+/** Each day's rows of one kind as one record (payload `{ rows }`, as the vendor sent them), keyed by the day. */
+function dayRecords(kind: "jobs" | "builds", rows: DayRow[]): RawRecord[] {
+  return [...groupBy(rows.filter((r) => r.kind === kind), (r) => r.day)].map(([day, xs]) => ({ kind: DEPOT_KINDS[kind], key: day, day, payload: { rows: xs.map((x) => x.row) } }));
+}
+
 /**
- * The vendor read: one read per UTC day for jobs and builds (daily grain), and one series per month from its 1st (storage,
- * and the usage that uses up the plan's allowances).
+ * The vendor read: one series per month from its 1st (storage, and the usage that uses up the plan's allowances), then
+ * jobs and builds a UTC day per span (their daily grain), through the shared read loop.
  */
 async function fetchDepot(ctx: Ctx): Promise<FetchOutput> {
   const started = Date.now();
   const client = depotClient(ctx);
-  const records: RawRecord[] = [];
-  let jobRows = 0;
-  let buildRows = 0;
-  let unreadable = 0;
-  for (let day = ctx.window.from; day <= ctx.window.to; day = addDays(day, 1)) {
-    const jobs = await listDay<JobRow>(client, "ListGithubActionsUsageByJob", "jobs", day);
-    const builds = await listDay<ProjectRow>(client, "ListContainerBuildUsageByProject", "projects", day);
-    records.push(...bucketRecords(DEPOT_KINDS.jobs, jobs, () => day, () => day), ...bucketRecords(DEPOT_KINDS.builds, builds, () => day, () => day));
-    jobRows += jobs.length;
-    buildRows += builds.length;
-  }
-  let seriesDays = 0;
-  for (let m = `${ctx.window.from.slice(0, 7)}-01`; m <= ctx.window.to; m = addDays(m, daysInMonth(m))) {
-    const days = await monthSeries(client, m, ctx.window.to);
-    const dated = days.filter((d) => d.date?.slice(0, 10));
-    unreadable += days.length - dated.length;
-    records.push(...entityRecords(DEPOT_KINDS.series, dated, (d) => String(d.date).slice(0, 10), (d) => String(d.date).slice(0, 10)));
-    seriesDays += days.length;
-  }
-  ctx.log({ event: "depot_read", from: ctx.window.from, to: ctx.window.to, job_rows: jobRows, build_rows: buildRows, series_days: seriesDays, records: records.length, unreadable, ms: Date.now() - started });
-  return { records, complete: [DEPOT_KINDS.jobs, DEPOT_KINDS.builds, DEPOT_KINDS.series], unreadable };
+  const series: SeriesDay[] = [];
+  for (const m of monthStarts(ctx.window.from, ctx.window.to)) append(series, await monthSeries(client, m, ctx.window.to));
+  const seriesDay = (d: SeriesDay) => d.date?.slice(0, 10);
+  return readSpans<DayRow>(ctx, {
+    source: SOURCE,
+    kind: DEPOT_KINDS.jobs,
+    kinds: [DEPOT_KINDS.builds],
+    spans: daySpans(ctx.window.from, ctx.window.to, 1),
+    read: async (span) => {
+      const jobs = await listDay<JobRow>(client, "ListGithubActionsUsageByJob", "jobs", span.from);
+      const builds = await listDay<ProjectRow>(client, "ListContainerBuildUsageByProject", "projects", span.from);
+      return { rows: [...jobs.map((row) => ({ day: span.from, kind: "jobs" as const, row })), ...builds.map((row) => ({ day: span.from, kind: "builds" as const, row }))], log: { job_rows: jobs.length, build_rows: builds.length } };
+    },
+    dayOf: (r) => r.day,
+    records: (rows) => [...dayRecords("jobs", rows), ...dayRecords("builds", rows)],
+    side: [sideKind(DEPOT_KINDS.series, series, seriesDay, (dated) => entityRecords(DEPOT_KINDS.series, dated, (d) => String(d.date).slice(0, 10), (d) => String(d.date).slice(0, 10)))],
+    log: (rows) => ({ job_rows: rows.filter((r) => r.kind === "jobs").length, build_rows: rows.filter((r) => r.kind === "builds").length, series_days: series.length }),
+    started,
+  });
 }
 
 /** Stored rows -> facts priced with the current prices and plan. Each month's series is used up from its 1st. No vendor call. */
@@ -257,8 +268,7 @@ function deriveDepot(records: RawRecord[], ctx: DeriveContext<DepotOptions>): Co
   const byGroup: Record<string, number> = {};
   for (const f of out.facts) byGroup[f.path[0].id] = Math.round(((byGroup[f.path[0].id] ?? 0) + f.net) * 100) / 100;
   const repos = new Set(out.facts.filter((f) => f.path[0].id === GROUPS.actions.id && f.path[1]).map((f) => f.path[1].id)).size;
-  ctx.log({ event: "depot_derived", from: ctx.window.from, to: ctx.window.to, facts: out.facts.length, repos, net_by_group: byGroup, unreadable: out.unreadable });
-  return out;
+  return derived(ctx, "depot_derived", out, { repos, net_by_group: byGroup });
 }
 
 export const depot: Connector<DepotOptions> = {

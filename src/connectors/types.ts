@@ -359,6 +359,11 @@ export interface Connector<O = unknown> {
    * defaults land in the uncategorized category by design.
    */
   serviceRefs?(options: O): { path: string; id: string }[];
+  /**
+   * The SpendSource capability (a card or payment ledger, spend-source/index.ts): the transaction ids its options clear
+   * as reviewed business charges. Only ledgers have it; the core never asks which vendor a ledger is.
+   */
+  reviewedCharges?(options: O): string[];
   /** Spend facts, payment events and cards for a window. Read-only and safe to re-run. */
   collect?(ctx: CollectContext<O>): Promise<CollectOutput>;
   /** The vendor read alone: raw records for a window, no rules applied. With `derive`, collect stores them first. */

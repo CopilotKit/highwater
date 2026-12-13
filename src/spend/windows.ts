@@ -1,6 +1,6 @@
 import type { ConnectorDescription } from "../connectors/types.ts";
 import { mergeRanges, type DayRange } from "../raw-store.ts";
-import { addDays } from "../time.ts";
+import { addDays, monthStart } from "../time.ts";
 
 /**
  * Which days a collect reads from a vendor. Pure: the raw store's coverage in, day ranges out.
@@ -16,14 +16,14 @@ export interface FetchPlan {
   ranges: DayRange[];
   /** The newest day any read covered; null before the first read. */
   hwm: string | null;
+  /** Set when the vendor's history cut days off the plan: the first day asked for, and the first day it serves. */
+  clipped?: { from: string; historyFrom: string };
 }
 
 export type Lookback = NonNullable<ConnectorDescription["lookback"]>;
 
 /** A connector's settlement lookback: its own, else its reread days. */
 export const lookbackOf = (d: ConnectorDescription): Lookback => d.lookback ?? { days: d.rereadDays };
-
-const monthStart = (day: string) => `${day.slice(0, 7)}-01`;
 
 /**
  * The first day an incremental read starts on: `days` before the high-water mark; for a vendor that restates the month,
@@ -75,7 +75,10 @@ export function clipToHistory(ranges: DayRange[], floor: string | null): DayRang
 
 export function planFetch(p: PlanInput): FetchPlan {
   const plan = planRanges(p);
-  return { ...plan, ranges: clipToHistory(plan.ranges, p.historyDays != null ? addDays(p.today, -p.historyDays) : null) };
+  const floor = p.historyDays != null ? addDays(p.today, -p.historyDays) : null;
+  const from = plan.ranges[0]?.from;
+  const clipped = floor && from && from < floor ? { from, historyFrom: floor } : null;
+  return { ...plan, ranges: clipToHistory(plan.ranges, floor), ...(clipped ? { clipped } : {}) };
 }
 
 function planRanges(p: PlanInput): FetchPlan {

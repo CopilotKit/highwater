@@ -1,7 +1,7 @@
 import { isExcludedSource } from "./exclusions.ts";
 import type { ContributorRule, SpendConfig } from "../config/index.ts";
 import type { ContributorRow, FactRow, ServiceRow } from "../db.ts";
-import { addDays, daysBetween } from "../time.ts";
+import { addDays, addMonths, daysBetween, monthStart } from "../time.ts";
 import { billingOf, paceAt, type Billing, type DailySeries, type Scope } from "./checks.ts";
 
 export interface ScopedSeries {
@@ -195,7 +195,7 @@ export function sumWindow(s: DailySeries, values: number[], day: string, n: numb
 
 /** Month to date (net) through `day`. */
 export function monthToDate(s: DailySeries, day: string): number {
-  const first = `${day.slice(0, 7)}-01`;
+  const first = monthStart(day);
   let sum = 0;
   for (let i = 0; i < s.days.length && s.days[i] <= day; i++) if (s.days[i] >= first) sum += s.net[i];
   return sum;
@@ -203,8 +203,8 @@ export function monthToDate(s: DailySeries, day: string): number {
 
 /** Net total of the calendar month before `day`'s month. */
 export function lastMonthTotal(s: DailySeries, day: string): number {
-  const first = `${day.slice(0, 7)}-01`;
-  const prevFirst = `${addDays(first, -1).slice(0, 7)}-01`;
+  const first = monthStart(day);
+  const prevFirst = addMonths(first, -1);
   let sum = 0;
   for (let i = 0; i < s.days.length; i++) if (s.days[i] >= prevFirst && s.days[i] < first) sum += s.net[i];
   return sum;

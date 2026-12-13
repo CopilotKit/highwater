@@ -1,4 +1,4 @@
-import { reviewedChargeIds } from "../../connectors/spend-source/index.ts";
+import { reviewedIdsOf } from "../../connectors/spend-source/index.ts";
 import type { SpendConfig } from "../../config/index.ts";
 import { CLAUDE_CODE_TYPE, type ClaudeCodeOptions } from "../../connectors/claude-code/index.ts";
 import type { Db } from "../../db.ts";
@@ -78,7 +78,7 @@ const load = async (url: URL, now: Date): Promise<{ c: Ctx; rows: number }> => {
 const readAdminParts = async (c: Ctx, now: Date): Promise<{ reads: AdminReads; rows: number }> => {
   const { period } = c;
   const to = c.cal.partial ? isoDay(now) : c.cal.end;
-  const reviewedIds = config.connectors.filter((k) => k.type === "brex").flatMap((k) => reviewedChargeIds(k.options));
+  const reviewedIds = reviewedIdsOf(config.connectors);
   const [excluded, personal, reviewedCount] = await Promise.all([
     Promise.all(period.months.map((m) => readExcluded(db, m, m === c.cal.m0 ? to : monthLast(m)))),
     readPersonal(db, period.from, to),

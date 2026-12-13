@@ -1,5 +1,5 @@
 import type { ChecksConfig } from "../config/index.ts";
-import { addDays, daysBetween, daysInMonth } from "../time.ts";
+import { addDays, addMonths, daysBetween, daysInMonth, monthStart } from "../time.ts";
 import { Level, type LevelValue } from "../types.ts";
 
 /**
@@ -262,12 +262,12 @@ export function replayMonthPace(scope: Scope, s: DailySeries, c: ChecksConfig, m
   let ref: number | null = null;
   for (let i = 0; i < s.days.length && s.days[i] <= today; i++) {
     const day = s.days[i];
-    const first = `${day.slice(0, 7)}-01`;
+    const first = monthStart(day);
     if (first !== month) {
       t.close(addDays(first, -1), "month ended");
       month = first;
       mtd = 0;
-      ref = monthlyBudget ?? monthTotal(s, s.net, `${addDays(first, -1).slice(0, 7)}-01`);
+      ref = monthlyBudget ?? monthTotal(s, s.net, addMonths(first, -1));
     }
     mtd += s.net[i];
     if (ref == null || ref <= 0) continue;
@@ -291,7 +291,7 @@ export function replayBudget(scope: Scope, s: DailySeries, c: ChecksConfig, budg
   let mtd = 0;
   for (let i = 0; i < s.days.length && s.days[i] <= today; i++) {
     const day = s.days[i];
-    const first = `${day.slice(0, 7)}-01`;
+    const first = monthStart(day);
     if (first !== month) {
       monthly.close(addDays(first, -1), "month ended");
       month = first;

@@ -1,0 +1,100 @@
+name: release
+
+# A release is a version bump: change "version" in package.json and add its "## <version>" section to
+# CHANGELOG.md in a pull request. When that lands on main, this workflow sees an untagged version, creates the
+# tag v<version> and a GitHub release whose notes are that CHANGELOG section, then publishes the image.
+# Pushes to main that do not change the version do nothing here.
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: "release: is this version tagged"
+    # Releases come from main only, also for a manual run.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tagged: ${{ steps.check.outputs.tagged }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          # On a push, release only when this push changed the version. A manual run releases an untagged version.
+          if [ "$EVENT" = "push" ]; then
+            PREV=$(git show "${BEFORE}:package.json" 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).version)}catch{}})')
+            if [ -z "$PREV" ] || [ "$PREV" = "$VERSION" ]; then
+              echo "tagged=true" >> "$GITHUB_OUTPUT"
+              echo "version not changed by this push (${PREV:-unknown} -> ${VERSION}): nothing to release"
+              exit 0
+            fi
+          fi
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} is already released"
+          else
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            echo "v${VERSION} is not tagged yet: releasing"
+          fi
+      - name: changelog section exists
+        if: steps.check.outputs.tagged == 'false'
+        run: node scripts/release-notes.ts > /dev/null
+
+  release:
+    name: "release: tag and GitHub release"
+    needs: check
+    if: needs.check.outputs.tagged == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: create the tag and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          node scripts/release-notes.ts "$VERSION" > "$RUNNER_TEMP/notes.md"
+          gh release create "v${VERSION}" --target "$SHA" --title "v${VERSION}" --notes-file "$RUNNER_TEMP/notes.md" --latest
+
+  # A tag created with the workflow token does not start other workflows, so the image is built here by calling
+  # the docker workflow directly.
+  docker:
+    needs: [check, release]
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      tag: v${{ needs.check.outputs.version }}

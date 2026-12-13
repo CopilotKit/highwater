@@ -21,7 +21,8 @@ jobs:
       postgres:
         image: postgres:18
         env:
-          POSTGRES_PASSWORD: ci-only
+          # No password: the database exists only for this job. A password literal here fails the sentinel scan.
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: highwater_test
         ports:
           - 5432:5432
@@ -43,7 +44,7 @@ jobs:
       - run: npm run leak-check
       - run: npm test
         env:
-          TEST_DATABASE_URL: postgres://postgres:ci-only@localhost:5432/highwater_test
+          TEST_DATABASE_URL: postgres://postgres@localhost:5432/highwater_test
       - run: npm run build
       - run: npm run smoke
 

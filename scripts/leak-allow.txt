@@ -5,3 +5,5 @@ U0CIOWNER
 019072d5-0000-0000-0000-000000000001
 000000000001
 0123456789abcdef0123456789abcdef
+# Part of the commit SHA that pins docker/metadata-action in .github/workflows/docker.yml, not an account number.
+802804100637

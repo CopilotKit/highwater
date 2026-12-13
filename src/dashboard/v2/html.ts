@@ -180,7 +180,7 @@ function grid(x0: number, x1: number, y0: number, plotH: number, ticks: number[]
   return html`${ticks.map((t) => {
     const y = (y0 + plotH - (t / top) * plotH).toFixed(1);
     const lab = top >= 10_000 ? (t === 0 ? "0" : `${Number((t / 1000).toFixed(1))}K`) : commas(t);
-    return html`<line x1="${x0}" x2="${x1}" y1="${y}" y2="${y}" stroke="${t === 0 ? "#c2c2c2" : "#e7e7e7"}" stroke-width="1"/><text x="${x0 - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" class="tick">${lab}</text>`;
+    return html`<line x1="${x0}" x2="${x1}" y1="${y}" y2="${y}" class="${t === 0 ? "ax" : "gl"}" stroke-width="1"/><text x="${x0 - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" class="tick">${lab}</text>`;
   })}`;
 }
 
@@ -247,7 +247,7 @@ function monthDividers(days: string[], x0: number, slot: number, y0: number, plo
   return html`${days.map((d, i) => {
     if (i === 0 || d.slice(0, 7) === days[i - 1].slice(0, 7)) return "";
     const x = (x0 + i * slot).toFixed(1);
-    return html`<line x1="${x}" x2="${x}" y1="${y0 - 10}" y2="${y0 + plotH}" stroke="#c9c9c9" stroke-width="1" stroke-dasharray="3 3"/><text x="${(Number(x) + 4).toFixed(1)}" y="${y0 - 2}" class="note">${MONTH_SHORT(d)}</text>`;
+    return html`<line x1="${x}" x2="${x}" y1="${y0 - 10}" y2="${y0 + plotH}" class="md" stroke-width="1" stroke-dasharray="3 3"/><text x="${(Number(x) + 4).toFixed(1)}" y="${y0 - 2}" class="note">${MONTH_SHORT(d)}</text>`;
   })}`;
 }
 
@@ -260,7 +260,7 @@ export function spark(values: number[], accent: string = COLORS.s1, label = "tre
   const step = (w - 6) / (values.length - 1);
   const pts = values.map((v, i) => [3 + i * step, h - 3 - (Math.max(v, 0) / max) * (h - 6)]);
   const [lx, ly] = pts[pts.length - 1];
-  return html`<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${label}"><polyline points="${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ")}" fill="none" stroke="#b5b5b5" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4" fill="${accent}" stroke="#fff" stroke-width="2"/></svg>`;
+  return html`<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${label}"><polyline points="${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ")}" fill="none" class="sl" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4" fill="${accent}" class="sd" stroke-width="2"/></svg>`;
 }
 
 export interface Stack {
@@ -422,26 +422,55 @@ const NAV: { id: NavV2; href: string; label: string }[] = [
  * month, grain or basis changes (client.ts). The live region that announces the change sits outside it, so it persists.
  */
 export function pageV2(f: FrameInput<NavV2>): string {
-  return `<!doctype html>${html`<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${f.title} · ${PRODUCT}</title><style>${new Html(f.admin ? CSS + ADMIN_CSS : CSS)}</style><script src="${CLIENT_SRC}" defer></script></head>
+  return `<!doctype html>${html`<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${f.title} · ${PRODUCT}</title><style>${new Html(f.admin ? CSS + ADMIN_CSS : CSS)}</style><script src="${CLIENT_SRC}" defer></script></head>
 <body><div class="top"><div class="in"><a class="brand" href="/">${PRODUCT}</a><nav class="nav">${NAV.map((n) => html`<a href="${n.href}"${n.id === f.nav ? html` class="on" aria-current="page"` : ""}>${n.label}</a>`)}</nav><span class="who">${f.email} · <a href="/auth/logout">Sign out</a></span></div></div>
 <div class="wrap"><div id="hw-live" class="sr" role="status" aria-live="polite"></div><main id="main">${f.body}</main>
 <div class="foot">Amounts are net US dollars. Dates and times are in ${localZoneName(f.now, f.timeZone)}. Hover or focus any bar for its total and breakdown; every chart has a table view. Page rendered ${fmtLocal(f.now, f.timeZone)}.</div>
 </div></body></html>`.value}`;
 }
 
-/** The prototype's styles (lib.rb CSS), plus links in segments and "not yet". */
+/**
+ * Service colors too dark to read on the dark scheme's surfaces (under 3:1, WCAG AA for graphics), and the lighter
+ * shade of the same hue each takes there. Charts draw them as fill attributes, legend swatches as inline styles and
+ * tooltip swatches as data-c (client.ts), so the dark block swaps them without the markup knowing the scheme.
+ */
+export const DARK_SHADES: Record<string, string> = { "#1f3f8f": "#5b7fdc", "#c2185b": "#e04880" };
+const darkShades = Object.entries(DARK_SHADES)
+  .map(([c, d]) => `  [fill="${c}"] { fill:${d}; } [data-c="${c}"], .legend i[style^="background:${c}"] { background:${d} !important; }`)
+  .join("\n");
+
+/**
+ * The prototype's styles (lib.rb CSS), plus links in segments and "not yet". Every color is a token on :root; the
+ * prefers-color-scheme: dark block redefines them, so the page follows the system setting with no script and no flash.
+ */
 const CSS = `
-:root { color-scheme: light; --plane:#f9f9f9; --surface:#fff; --ink:#191919; --ink2:#666; --grid:#e7e7e7; --axis:#c2c2c2; --border:rgba(11,11,11,.10);
+:root { color-scheme: light dark;
+  --plane:#f9f9f9; --surface:#fff; --surface2:#fcfcfc; --group:#f6f6f8; --ink:#191919; --ink2:#666; --ink3:#b3b3b3; --off:#c9c9c9;
+  --grid:#e7e7e7; --axis:#c2c2c2; --divider:#c9c9c9; --rowline:#f0f0f0; --border:rgba(11,11,11,.10); --link:#1b64be;
+  --hover:#f4f4f4; --nav-on:#f0f0f0; --seg-on:#191919; --seg-on-ink:#fff; --bar-on:rgba(25,25,25,.06);
+  --tip-shadow:rgba(0,0,0,.14); --menu-shadow:rgba(0,0,0,.10); --stuck-shadow:rgba(0,0,0,.35);
+  --chip:#eef0f2; --chip-ink:#444; --chip-a:#e3effd; --chip-a-ink:#0f4a96; --chip-b:#f1ecfb; --chip-b-ink:#4b2fb0; --chip-c:#f3f1ec; --chip-c-ink:#5e5440; --chip-c-line:#cdbf9f;
+  --meter:#cce3fd; --meter-warn:#fdecc0; --meter-crit:#f7d2d2; --on-color:#fff; --on-light:#0b0b0b;
   --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --other:#b5b5b5; --good:#0aac23; --warn:#fbb315; --serious:#f18a59; --crit:#dc3c3d; --up-bad:#b3261e; --up-good:#006c10; }
+@media (prefers-color-scheme: dark) {
+  :root {
+  --plane:#121316; --surface:#1b1d21; --surface2:#202328; --group:#25282e; --ink:#e8e9eb; --ink2:#a4a8ae; --ink3:#5f636a; --off:#4f535a;
+  --grid:#2b2f35; --axis:#4b5058; --divider:#555a62; --rowline:#25282d; --border:rgba(255,255,255,.12); --link:#6ea9f2;
+  --hover:#262a30; --nav-on:#2b2f36; --seg-on:#e8e9eb; --seg-on-ink:#121316; --bar-on:rgba(255,255,255,.07);
+  --tip-shadow:rgba(0,0,0,.55); --menu-shadow:rgba(0,0,0,.5); --stuck-shadow:rgba(0,0,0,.8);
+  --chip:#2b2f36; --chip-ink:#c6cad0; --chip-a:#16314f; --chip-a-ink:#a3cbff; --chip-b:#2a2247; --chip-b-ink:#c8b8ff; --chip-c:#2e2a21; --chip-c-ink:#dccda8; --chip-c-line:#6b5f43;
+  --meter:#1d3654; --meter-warn:#4a3c13; --meter-crit:#4d2020; --up-bad:#ff8a80; --up-good:#62d57c; }
+${darkShades}
+}
 * { box-sizing: border-box; }
 body { margin:0; background:var(--plane); color:var(--ink); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
-a { color:#1b64be; text-decoration:none; } a:hover { text-decoration:underline; }
+a { color:var(--link); text-decoration:none; } a:hover { text-decoration:underline; }
 .top { background:var(--surface); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:5; }
 .top .in { max-width:1440px; margin:0 auto; padding:10px 24px; display:flex; align-items:center; gap:20px; flex-wrap:wrap; }
 .brand { font-weight:650; letter-spacing:-.01em; color:var(--ink); }
 .nav { display:flex; gap:4px; flex-wrap:wrap; }
 .nav a { color:var(--ink2); padding:6px 10px; border-radius:6px; }
-.nav a.on { color:var(--ink); background:#f0f0f0; font-weight:600; }
+.nav a.on { color:var(--ink); background:var(--nav-on); font-weight:600; }
 .who { margin-left:auto; color:var(--ink2); font-size:12px; white-space:nowrap; }
 .wrap { max-width:1440px; margin:0 auto; padding:22px 24px 60px; }
 h1 { font-size:22px; margin:0 0 2px; letter-spacing:-.01em; } h2 { font-size:15px; margin:0 0 2px; } .sub { color:var(--ink2); font-size:13px; margin:0 0 12px; }
@@ -449,24 +478,24 @@ h1 { font-size:22px; margin:0 0 2px; letter-spacing:-.01em; } h2 { font-size:15p
 .filters { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:14px 0 16px; }
 .seg { display:inline-flex; border:1px solid var(--border); border-radius:8px; background:var(--surface); overflow:hidden; }
 .seg span, .seg a { padding:5px 11px; font-size:13px; color:var(--ink2); border-right:1px solid var(--border); } .seg > :last-child { border-right:0; }
-.seg span.on { background:#191919; color:#fff; } .seg a:hover { background:#f4f4f4; text-decoration:none; } .seg span.soon { color:#b3b3b3; cursor:not-allowed; }
-.ny { display:inline-block; font-size:11px; padding:0 6px; border-radius:4px; background:#f3f1ec; color:#5e5440; border:1px dashed #cdbf9f; white-space:nowrap; }
+.seg span.on { background:var(--seg-on); color:var(--seg-on-ink); } .seg a:hover { background:var(--hover); text-decoration:none; } .seg span.soon { color:var(--ink3); cursor:not-allowed; }
+.ny { display:inline-block; font-size:11px; padding:0 6px; border-radius:4px; background:var(--chip-c); color:var(--chip-c-ink); border:1px dashed var(--chip-c-line); white-space:nowrap; }
 .fresh { margin-left:auto; color:var(--ink2); font-size:12px; }
 .sr { position:absolute; width:1px; height:1px; margin:-1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
 /* The control row (month, grain, basis) stays under the top bar while the page scrolls; the script sets --toph and .stuck. */
 .ctl { position:sticky; top:var(--toph,53px); z-index:4; background:var(--plane); margin:6px -24px 10px; padding:0 24px; }
 .ctl .filters { margin:0; padding:8px 0; }
-.ctl.stuck { background:var(--plane); box-shadow:0 1px 0 var(--border), 0 8px 14px -12px rgba(0,0,0,.35); }
+.ctl.stuck { background:var(--plane); box-shadow:0 1px 0 var(--border), 0 8px 14px -12px var(--stuck-shadow); }
 main[aria-busy="true"] > :not(.ctl) { opacity:.45; transition:opacity .15s; }
 main[aria-busy="true"] .ctl::after { content:""; position:absolute; left:24px; right:24px; bottom:0; height:2px; background:linear-gradient(90deg,transparent,var(--s1),transparent); background-size:40% 100%; background-repeat:no-repeat; animation:hwload 0.9s linear infinite; }
 @keyframes hwload { from { background-position:-40% 0; } to { background-position:140% 0; } }
 @media (prefers-reduced-motion: reduce) { main[aria-busy="true"] .ctl::after { animation:none; background:var(--s1); opacity:.5; } }
 .basis { font-size:12.5px; color:var(--ink2); margin:-6px 0 8px; } .basis b { color:var(--ink); }
 .mnav { display:inline-flex; align-items:center; border:1px solid var(--border); border-radius:8px; background:var(--surface); font-size:13px; position:relative; }
-.mnav .step { padding:5px 10px; color:#1b64be; } .mnav .step.off { color:#c9c9c9; } .mnav a.step:hover { background:#f4f4f4; text-decoration:none; }
+.mnav .step { padding:5px 10px; color:var(--link); } .mnav .step.off { color:var(--off); } .mnav a.step:hover { background:var(--hover); text-decoration:none; }
 .mnav details { border-left:1px solid var(--border); border-right:1px solid var(--border); } .mnav summary { padding:5px 12px; font-weight:600; cursor:pointer; list-style:none; } .mnav summary::after { content:" ▾"; color:var(--ink2); font-weight:400; }
-.mnav .menu { position:absolute; z-index:5; top:calc(100% + 4px); left:0; min-width:100%; background:var(--surface); border:1px solid var(--border); border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,.10); padding:4px 0; }
-.mnav .menu a, .mnav .menu b { display:block; padding:5px 14px; white-space:nowrap; } .mnav .menu a:hover { background:#f4f4f4; text-decoration:none; } .mnav .menu b { background:#191919; color:#fff; }
+.mnav .menu { position:absolute; z-index:5; top:calc(100% + 4px); left:0; min-width:100%; background:var(--surface); border:1px solid var(--border); border-radius:8px; box-shadow:0 6px 18px var(--menu-shadow); padding:4px 0; }
+.mnav .menu a, .mnav .menu b { display:block; padding:5px 14px; white-space:nowrap; } .mnav .menu a:hover { background:var(--hover); text-decoration:none; } .mnav .menu b { background:var(--seg-on); color:var(--seg-on-ink); }
 .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
 .row { display:grid; gap:16px; } .c2 { grid-template-columns:1fr 1fr; } .c3 { grid-template-columns:repeat(3,1fr); } .c4 { grid-template-columns:repeat(4,1fr); } .c5 { grid-template-columns:1.5fr repeat(4,1fr); }
 .row > .card { margin-bottom:0; min-width:0; } .row { margin-bottom:16px; }
@@ -482,29 +511,31 @@ main[aria-busy="true"] .ctl::after { content:""; position:absolute; left:24px; r
 .al { flex:1 1 250px; background:var(--surface); border:1px solid var(--border); border-left:4px solid var(--crit); border-radius:8px; padding:9px 12px; font-size:13px; }
 .al.w { border-left-color:var(--warn); } .al.u { border-left-color:var(--serious); } .al.ok { border-left-color:var(--good); } .al b { display:block; } .al small { color:var(--ink2); }
 .legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12.5px; color:var(--ink2); margin:4px 0 8px; } .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:-1px; }
-svg text { font-family:system-ui,-apple-system,"Segoe UI",sans-serif; } .tick { font-size:11px; fill:#666; font-variant-numeric:tabular-nums; } .lab { font-size:12px; fill:#191919; font-weight:600; } .note { font-size:11.5px; fill:#666; }
+svg text { font-family:system-ui,-apple-system,"Segoe UI",sans-serif; } .tick { font-size:11px; fill:var(--ink2); font-variant-numeric:tabular-nums; } .lab { font-size:12px; fill:var(--ink); font-weight:600; } .note { font-size:11.5px; fill:var(--ink2); }
+/* Chart lines (html.ts grid, monthDividers, spark): gridlines, the zero axis, month dividers, the sparkline and its end ring. */
+.gl { stroke:var(--grid); } .ax { stroke:var(--axis); } .md { stroke:var(--divider); } .sl { stroke:var(--other); } .sd { stroke:var(--surface); }
 /* Chart columns (bar() in html.ts, barTips in client.ts): a full-height hit area, highlighted while active, and the tag. */
-.bars .bar { outline:none; cursor:default; } .bars .hit { fill:transparent; } .bars .bar.on .hit { fill:rgba(25,25,25,.06); }
+.bars .bar { outline:none; cursor:default; } .bars .hit { fill:transparent; } .bars .bar.on .hit { fill:var(--bar-on); }
 .bars .bar:focus-visible .hit { stroke:var(--s1); stroke-width:1.5; }
-.tip { position:fixed; z-index:20; pointer-events:none; min-width:150px; max-width:280px; background:var(--surface); color:var(--ink); border:1px solid var(--border); border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,.14); padding:8px 10px; font-size:12.5px; line-height:1.35; }
+.tip { position:fixed; z-index:20; pointer-events:none; min-width:150px; max-width:280px; background:var(--surface); color:var(--ink); border:1px solid var(--border); border-radius:8px; box-shadow:0 6px 18px var(--tip-shadow); padding:8px 10px; font-size:12.5px; line-height:1.35; }
 .tip .per { color:var(--ink2); } .tip .tot { font-weight:700; font-size:15px; margin:1px 0 4px; font-variant-numeric:tabular-nums; }
 .tip .r { display:flex; gap:8px; align-items:baseline; } .tip .r i { width:9px; height:9px; border-radius:2px; flex:none; align-self:center; } .tip .r span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .tip .r b { font-weight:500; font-variant-numeric:tabular-nums; }
 .tip .nt, .tip .bs { color:var(--ink2); margin-top:3px; } .tip .bs { font-style:italic; }
 .scroll { overflow-x:auto; }
 table { width:100%; border-collapse:collapse; font-size:13px; } th { text-align:left; color:var(--ink2); font-weight:500; font-size:12px; padding:6px 8px; border-bottom:1px solid var(--grid); white-space:nowrap; }
-td { padding:7px 8px; border-bottom:1px solid #f0f0f0; vertical-align:middle; } tr:last-child td { border-bottom:0; } td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
-td.k { font-weight:600; } td small, .muted { color:var(--ink2); } td.k small { font-weight:400; } tr.child td:first-child { padding-left:26px; } tr.child td { background:#fcfcfc; }
-.meter { height:8px; border-radius:99px; background:#cce3fd; min-width:90px; overflow:hidden; } .meter span { display:block; height:100%; border-radius:99px; background:var(--s1); }
-.meter.warn { background:#fdecc0; } .meter.warn span { background:var(--warn); } .meter.crit { background:#f7d2d2; } .meter.crit span { background:var(--crit); }
+td { padding:7px 8px; border-bottom:1px solid var(--rowline); vertical-align:middle; } tr:last-child td { border-bottom:0; } td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+td.k { font-weight:600; } td small, .muted { color:var(--ink2); } td.k small { font-weight:400; } tr.child td:first-child { padding-left:26px; } tr.child td { background:var(--surface2); }
+.meter { height:8px; border-radius:99px; background:var(--meter); min-width:90px; overflow:hidden; } .meter span { display:block; height:100%; border-radius:99px; background:var(--s1); }
+.meter.warn { background:var(--meter-warn); } .meter.warn span { background:var(--warn); } .meter.crit { background:var(--meter-crit); } .meter.crit span { background:var(--crit); }
 .ibar { height:8px; min-width:80px; } .ibar span { display:block; height:100%; border-radius:0 4px 4px 0; }
 .st { display:inline-flex; align-items:center; gap:6px; font-size:12.5px; white-space:nowrap; } .st i { width:9px; height:9px; border-radius:50%; background:var(--good); display:inline-block; }
-.st.warn i { background:var(--warn); border-radius:2px; } .st.urgent i { background:var(--serious); border-radius:2px; transform:rotate(45deg); } .st.crit i { background:var(--crit); border-radius:0; clip-path:polygon(50% 0,100% 100%,0 100%); width:10px; height:10px; } .st.na i { background:#c2c2c2; }
-.tag { display:inline-block; font-size:11.5px; padding:1px 7px; border-radius:4px; background:#eef0f2; color:#444; white-space:nowrap; } .tag.a { background:#e3effd; color:#0f4a96; } .tag.b { background:#f1ecfb; color:#4b2fb0; } .tag.c { background:#f3f1ec; color:#5e5440; }
+.st.warn i { background:var(--warn); border-radius:2px; } .st.urgent i { background:var(--serious); border-radius:2px; transform:rotate(45deg); } .st.crit i { background:var(--crit); border-radius:0; clip-path:polygon(50% 0,100% 100%,0 100%); width:10px; height:10px; } .st.na i { background:var(--axis); }
+.tag { display:inline-block; font-size:11.5px; padding:1px 7px; border-radius:4px; background:var(--chip); color:var(--chip-ink); white-space:nowrap; } .tag.a { background:var(--chip-a); color:var(--chip-a-ink); } .tag.b { background:var(--chip-b); color:var(--chip-b-ink); } .tag.c { background:var(--chip-c); color:var(--chip-c-ink); }
 details.tv { margin-top:8px; font-size:12.5px; } details.tv summary { cursor:pointer; color:var(--ink2); } details.tv table { margin-top:6px; font-size:12px; } details.tv td, details.tv th { padding:3px 8px; }
-.segbar { display:flex; gap:2px; height:28px; margin:8px 0 6px; } .segbar div { border-radius:4px; color:#fff; font-size:12px; font-weight:600; padding:5px 7px; white-space:nowrap; overflow:hidden; } .segbar div.dk { color:#0b0b0b; }
+.segbar { display:flex; gap:2px; height:28px; margin:8px 0 6px; } .segbar div { border-radius:4px; color:var(--on-color); font-size:12px; font-weight:600; padding:5px 7px; white-space:nowrap; overflow:hidden; } .segbar div.dk { color:var(--on-light); }
 .foot { color:var(--ink2); font-size:12px; margin-top:22px; border-top:1px solid var(--grid); padding-top:12px; }
-.slack { border:1px solid var(--border); border-radius:8px; padding:12px 14px; background:#fff; display:flex; gap:10px; font-size:13.5px; } .slack .av { width:36px; height:36px; border-radius:6px; background:#191919; color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700; flex:none; }
-.slack .hd b { margin-right:6px; } .slack .hd .app { font-size:10px; background:#eee; color:#555; padding:1px 4px; border-radius:3px; margin-right:6px; } .slack .hd small { color:var(--ink2); } .slack .bd { border-left:4px solid var(--crit); padding-left:10px; margin-top:6px; } .slack .bd.w { border-left-color:var(--warn); } .slack .bd.u { border-left-color:var(--serious); }
+.slack { border:1px solid var(--border); border-radius:8px; padding:12px 14px; background:var(--surface); display:flex; gap:10px; font-size:13.5px; } .slack .av { width:36px; height:36px; border-radius:6px; background:var(--seg-on); color:var(--seg-on-ink); display:flex; align-items:center; justify-content:center; font-weight:700; flex:none; }
+.slack .hd b { margin-right:6px; } .slack .hd .app { font-size:10px; background:var(--chip); color:var(--chip-ink); padding:1px 4px; border-radius:3px; margin-right:6px; } .slack .hd small { color:var(--ink2); } .slack .bd { border-left:4px solid var(--crit); padding-left:10px; margin-top:6px; } .slack .bd.w { border-left-color:var(--warn); } .slack .bd.u { border-left-color:var(--serious); }
 .nw td:first-child { white-space:nowrap; }
 /*
  * A fit table's name column is about 40% of its card (a container, so cqw is the card's width): only a name longer
@@ -521,5 +552,5 @@ a.more { display:inline-block; margin-top:8px; font-size:12.5px; font-weight:600
 `;
 
 /** The admin-only parts' styles (the personal-looking charges' holder rows, the Excluded row): in the frame for an admin only. */
-const ADMIN_CSS = `.pgrp td { background:#f6f6f8; padding-top:8px; } .excl summary { cursor:pointer; font-weight:600; } .excl table { margin:6px 0 4px; font-size:13px; } .exrow td { vertical-align:top; padding-top:10px; }
+const ADMIN_CSS = `.pgrp td { background:var(--group); padding-top:8px; } .excl summary { cursor:pointer; font-weight:600; } .excl table { margin:6px 0 4px; font-size:13px; } .exrow td { vertical-align:top; padding-top:10px; }
 `;

@@ -52,6 +52,9 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           PR: ${{ github.event.number }}
         run: |
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::run this workflow from main, not $GITHUB_REF"; exit 1
+          fi
           if [ -n "$INPUT_TAG" ]; then
             mode="release"; ref="$INPUT_TAG"
           elif [ "$REF_TYPE" = "tag" ]; then

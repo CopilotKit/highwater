@@ -8,6 +8,7 @@ name: release
 on:
   push:
     branches: [main]
+    paths: [package.json]
   workflow_dispatch:
 
 permissions: {}
@@ -19,6 +20,8 @@ concurrency:
 jobs:
   check:
     name: "release: is this version tagged"
+    # Releases come from main only, also for a manual run.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -35,9 +38,21 @@ jobs:
         with:
           node-version: "22"
       - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          # On a push, release only when this push changed the version. A manual run releases an untagged version.
+          if [ "$EVENT" = "push" ]; then
+            PREV=$(git show "${BEFORE}:package.json" 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).version)}catch{}})')
+            if [ -z "$PREV" ] || [ "$PREV" = "$VERSION" ]; then
+              echo "tagged=true" >> "$GITHUB_OUTPUT"
+              echo "version not changed by this push (${PREV:-unknown} -> ${VERSION}): nothing to release"
+              exit 0
+            fi
+          fi
           if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
             echo "tagged=true" >> "$GITHUB_OUTPUT"
             echo "v${VERSION} is already released"

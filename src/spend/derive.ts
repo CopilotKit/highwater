@@ -3,7 +3,7 @@ import { rawPair } from "../connectors/raw.ts";
 import type { CollectOutput } from "../connectors/types.ts";
 import { syncRegistry, upsertAccountPayments, upsertCardCharges, upsertCards, upsertFacts, upsertHeldCharges, upsertPaymentEvents, replaceReported, type Db, type UpsertResult } from "../db.ts";
 import { loadCoverage, loadRaw, pushedRange, type DayRange } from "../raw-store.ts";
-import { isoDay } from "../time.ts";
+import { isoDay, monthStart } from "../time.ts";
 import type { LogFn } from "../types.ts";
 import { excludedSource, splitExcluded } from "./exclusions.ts";
 import { spendSourceCounts } from "./series.ts";
@@ -34,8 +34,6 @@ export interface Derived {
   unreadable: number;
   records: number;
 }
-
-const monthStart = (day: string) => `${day.slice(0, 7)}-01`;
 
 /** Dated output outside the window is dropped: a derive may see records from before it (a month's series from its 1st). */
 function clip(out: CollectOutput, w: DayRange): CollectOutput {

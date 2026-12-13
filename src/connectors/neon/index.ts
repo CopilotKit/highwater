@@ -1,12 +1,11 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, isoDay } from "../../time.ts";
+import { addDays, addMonths, isoDay, monthEnd, monthStart, tieredSpans } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
-import { AmountCounter } from "../money.ts";
+import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Neon consumption per project, from the consumption API (neon.com/docs/guides/consumption-metrics), read only:
@@ -121,11 +120,6 @@ export interface NeonProject {
 /** Raw record kinds (raw store): usage by granularity, day and project; project names by id. */
 export const NEON_KINDS = { usage: "neon.usage", project: "neon.project" } as const;
 
-const monthOf = (day: string) => `${day.slice(0, 7)}-01`;
-const addMonths = (first: string, n: number) => {
-  const [y, m] = first.split("-").map(Number);
-  return isoDay(new Date(Date.UTC(y, m - 1 + n, 1)));
-};
 const usageDay = (u: NeonUsage) => u.start;
 
 /** Every project's usage rows of one response, flattened, with the period's plan on each. */
@@ -179,28 +173,30 @@ export async function fetchNeon(ctx: CollectContext<NeonOptions>): Promise<Fetch
   const { from, to } = ctx.window;
   const today = isoDay(ctx.now);
   const dailyFrom = maxDay(from, addDays(today, -DAILY_DAYS));
-  const monthlyFloor = addMonths(monthOf(today), -MONTHLY_MONTHS);
+  const monthlyFloor = addMonths(today, -MONTHLY_MONTHS);
   const client = neonClient(ctx);
   const projects = await readProjects(client, ctx);
   ctx.log({ event: "neon_projects_read", projects: projects.length, ms: Date.now() - started });
+  const tiers = tieredSpans(from, to, dailyFrom);
   const spans: { from: string; to: string; granularity: NeonUsage["granularity"] }[] = [];
-  if (from < dailyFrom) {
-    const mFrom = maxDay(monthOf(from), monthlyFloor);
-    const mTo = addMonths(monthOf(dailyFrom > to ? to : dailyFrom), 1);
-    if (monthOf(from) < monthlyFloor) ctx.log({ event: "neon_history_clipped", from, monthly_floor: monthlyFloor });
-    if (mFrom < mTo) spans.push({ from: mFrom, to: addDays(mTo, -1), granularity: "monthly" });
+  if (tiers.months.length) {
+    // Monthly totals are whole months: through the end of the month the daily range starts in.
+    const mFrom = maxDay(monthStart(from), monthlyFloor);
+    const mTo = monthEnd(dailyFrom > to ? to : dailyFrom);
+    if (monthStart(from) < monthlyFloor) ctx.log({ event: "neon_history_clipped", from, monthly_floor: monthlyFloor });
+    if (mFrom <= mTo) spans.push({ from: mFrom, to: mTo, granularity: "monthly" });
   }
-  if (dailyFrom <= to) spans.push({ from: dailyFrom, to, granularity: "daily" });
-  return readSpans<NeonUsage>(ctx, {
+  if (tiers.days.length) spans.push({ from: tiers.days[0], to, granularity: "daily" });
+  return readSpans<NeonUsage, (typeof spans)[number]>(ctx, {
     source: SOURCE,
     kind: NEON_KINDS.usage,
     spans,
     read: async (span) => {
-      const g = spans.find((s) => s.from === span.from && s.to === span.to)?.granularity ?? "daily";
-      const rows = (await readUsage(client, ctx, g, span.from, addDays(span.to, 1))).filter((u) => !u.start || (u.start >= span.from && u.start <= span.to));
-      return { rows, log: { granularity: g } };
+      const rows = await readUsage(client, ctx, span.granularity, span.from, addDays(span.to, 1));
+      return { rows, log: { granularity: span.granularity } };
     },
     dayOf: usageDay,
+    clip: true,
     // A timeframe can show in two billing periods (a plan change, a remainder): the period is part of the key.
     records: (rows) => entityRecords(NEON_KINDS.usage, rows, (u) => `${u.start}|${u.granularity}|${u.project_id}|${u.period}`, usageDay),
     meta: entityRecords(NEON_KINDS.project, projects, (p) => p.id),
@@ -210,9 +206,8 @@ export async function fetchNeon(ctx: CollectContext<NeonOptions>): Promise<Fetch
 
 /** Priced quantities: one fact per day (or month's 1st) per project and metric. */
 export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<string, string>, o: Pick<NeonOptions, "service" | "prices" | "included">, from: string, to: string): { facts: FactInput[]; unreadable: number; unpriced: string[] } {
-  const money = new AmountCounter();
+  const b = new FactRows(null);
   const unpriced = new Set<string>();
-  const merged = new FactMerger();
   const priceOf = (plan: string, metric: string): number | null => {
     const p = o.prices[plan]?.[metric] ?? DEFAULT_PRICES[plan]?.[metric];
     if (p == null) unpriced.add(`${plan || "(no plan)"}:${metric}`);
@@ -225,14 +220,14 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
     for (const x of u.metrics) {
       const def = x.metric_name ? METRICS[x.metric_name] : undefined;
       if (!def) continue;
-      const v = money.read(x.value);
+      const v = b.money.read(x.value);
       if (v != null) m.set(x.metric_name!, (m.get(x.metric_name!) ?? 0) + v / def.per);
     }
     return m;
   };
   const dailyByMonth = new Map<string, Map<string, number>>();
   for (const u of daily) {
-    const k = `${monthOf(usageDay(u))}|${u.project_id}|${u.plan}`;
+    const k = `${monthStart(usageDay(u))}|${u.project_id}|${u.plan}`;
     const acc = dailyByMonth.get(k) ?? new Map<string, number>();
     for (const [metric, q] of qty(u)) acc.set(metric, (acc.get(metric) ?? 0) + q);
     dailyByMonth.set(k, acc);
@@ -240,7 +235,7 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
   const used = new Map<string, number>();
   const push = (day: string, project: string, plan: string, metric: string, q: number) => {
     if (Math.abs(q) < 1e-12) return;
-    const key = `${monthOf(day)}|${project}|${metric}`;
+    const key = `${monthStart(day)}|${project}|${metric}`;
     const free = included[metric] ?? 0;
     const before = used.get(key) ?? 0;
     used.set(key, before + q);
@@ -253,41 +248,36 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
       { kind: "project", id: project, name: names.get(project) ?? project },
       { kind: "sku", id: metric, name: def.name },
     ];
-    merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: q, unit: def.unit }));
+    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: q, unit: def.unit }));
   };
-// A month's total per project and plan (summed over the periods that report it) first, on its 1st, less the days of
-// that plan the daily rows have; then the days in order.
-const months = new Map<string, { day: string; project: string; plan: string; q: Map<string, number> }>();
-for (const u of monthly) {
-  const k = `${usageDay(u)}|${u.project_id}|${u.plan}`;
-  const m = months.get(k) ?? { day: usageDay(u), project: u.project_id, plan: u.plan, q: new Map<string, number>() };
-  for (const [metric, q] of qty(u)) m.q.set(metric, (m.q.get(metric) ?? 0) + q);
-  months.set(k, m);
-}
-for (const [k, m] of [...months].sort(([a], [b]) => a.localeCompare(b))) {
-  const days = dailyByMonth.get(k);
-  for (const [metric, q] of m.q) push(m.day, m.project, m.plan, metric, q - (days?.get(metric) ?? 0));
-}
+  // A month's total per project and plan (summed over the periods that report it) first, on its 1st, less the days of
+  // that plan the daily rows have; then the days in order.
+  const months = new Map<string, { day: string; project: string; plan: string; q: Map<string, number> }>();
+  for (const u of monthly) {
+    const k = `${usageDay(u)}|${u.project_id}|${u.plan}`;
+    const m = months.get(k) ?? { day: usageDay(u), project: u.project_id, plan: u.plan, q: new Map<string, number>() };
+    for (const [metric, q] of qty(u)) m.q.set(metric, (m.q.get(metric) ?? 0) + q);
+    months.set(k, m);
+  }
+  for (const [k, m] of [...months].sort(([x], [y]) => x.localeCompare(y))) {
+    const days = dailyByMonth.get(k);
+    for (const [metric, q] of m.q) push(m.day, m.project, m.plan, metric, q - (days?.get(metric) ?? 0));
+  }
   for (const u of [...daily].sort((a, b) => usageDay(a).localeCompare(usageDay(b)) || a.project_id.localeCompare(b.project_id))) {
     for (const [metric, q] of qty(u)) push(usageDay(u), u.project_id, u.plan, metric, q);
   }
-  return { facts: merged.facts().filter((f) => Math.abs(f.net) > 1e-9), unreadable: money.invalid, unpriced: [...unpriced].sort() };
+  return { ...b.result(nonZeroNet), unpriced: [...unpriced].sort() };
 }
 
 /** Stored usage -> priced facts at project > metric. No vendor call. */
 export function deriveNeon(records: RawRecord[], ctx: DeriveContext<NeonOptions>): CollectOutput {
-  const out = emptyOutput();
   const names = new Map(payloads<NeonProject>(records, NEON_KINDS.project).map((p) => [p.id, p.name]));
   const usage = payloads<NeonUsage>(records, NEON_KINDS.usage);
   const daily = usage.filter((u) => u.granularity === "daily");
   const monthly = usage.filter((u) => u.granularity === "monthly");
   const r = neonFacts(daily, monthly, names, ctx.options, ctx.window.from, ctx.window.to);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
   if (r.unpriced.length) ctx.log({ event: "neon_unpriced", metrics: r.unpriced });
-  const total = r.facts.reduce((t, f) => t + f.net, 0);
-  ctx.log({ event: "neon_derived", from: ctx.window.from, to: ctx.window.to, daily_rows: daily.length, monthly_rows: monthly.length, facts: r.facts.length, projects: new Set(r.facts.map((f) => f.path[0].id)).size, net: Math.round(total * 100) / 100, unreadable: r.unreadable });
-  return out;
+  return derived(ctx, "neon_derived", r, { daily_rows: daily.length, monthly_rows: monthly.length, projects: distinct(r.facts, 0) });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

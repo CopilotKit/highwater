@@ -2,12 +2,12 @@ import { errorFields } from "../../errors.ts";
 import { ApiError, unexpectedShape } from "../../http.ts";
 import { addDays, daySpans, isoDay } from "../../time.ts";
 import type { VendorClient } from "../client.ts";
-import { fact, isDay } from "../facts.ts";
+import { derived, fact, FactRows } from "../facts.ts";
 import { keyLabel } from "../key-label.ts";
-import { AmountCounter, parseAmount } from "../money.ts";
+import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
-import { emptyOutput, type AccountPaymentInput, type CollectContext, type CollectOutput, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type AccountPaymentInput, type CollectContext, type CollectOutput, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 import { listKeys, openrouterClient, readCredits, SOURCE, type OpenRouterKey } from "./api.ts";
 
 /**
@@ -73,23 +73,15 @@ export function rowPath(r: AnalyticsRow, keys: KeyIndex): ContributorRef[] {
  * stored as $0; a zero credit amount (BYOK only, or free models) is skipped.
  */
 export function toOpenRouterFacts(rows: AnalyticsRow[], service: string, keys: KeyIndex): { facts: FactInput[]; unreadable: number; byokUsd: number } {
-  const money = new AmountCounter();
-  const facts: FactInput[] = [];
-  let unreadable = 0;
-  let byokUsd = 0;
-  for (const r of rows) {
-    byokUsd += parseAmount(r.byok_usage) ?? 0;
-    const date = r.date__day?.slice(0, 10);
-    const usd = money.read(r.credits_usage);
-    if (!isDay(date) || usd == null) {
-      unreadable++;
-      continue;
-    }
-    if (usd === 0) continue;
+  const byokUsd = rows.reduce((t, r) => t + (parseAmount(r.byok_usage) ?? 0), 0);
+  const b = new FactRows(null);
+  b.each(rows, (r) => r.date__day?.slice(0, 10), (r, date) => {
+    const usd = b.money.read(r.credits_usage);
+    if (usd == null || usd === 0) return;
     const requests = parseAmount(r.request_count);
-    facts.push(fact({ service, date, path: rowPath(r, keys), net: usd, quantity: requests, unit: requests != null ? "Requests" : null }));
-  }
-  return { facts, unreadable, byokUsd };
+    b.push(fact({ service, date, path: rowPath(r, keys), net: usd, quantity: requests, unit: requests != null ? "Requests" : null }));
+  });
+  return { ...b.result(), byokUsd };
 }
 
 /** Every row for one span (one request: the row limit is far above a month of keys x models x days). */
@@ -175,16 +167,14 @@ export function creditPayments(records: RawRecord[], service: string): AccountPa
 
 /** Stored rows and keys -> facts at key > model, and the credits bought to date. No vendor call. */
 export function deriveOpenRouterSpend(records: RawRecord[], ctx: DeriveContext<{ service: string }>): CollectOutput {
-  const out = emptyOutput();
   const keyList = payloads<OpenRouterKey>(records, OPENROUTER_KINDS.key);
   const keys = indexKeys(keyList);
   const r = toOpenRouterFacts(bucketRows<AnalyticsRow>(records, OPENROUTER_KINDS.usage), ctx.options.service, keys);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
-  out.accountPayments = creditPayments(records, ctx.options.service);
+  const payments = creditPayments(records, ctx.options.service);
   const lines = new Set(r.facts.map((f) => f.path[0].id));
   const named = [...lines].filter((id) => keys.byHash.has(id)).length;
-  ctx.log({ event: "openrouter_derived", from: ctx.window.from, to: ctx.window.to, facts: r.facts.length, keys_with_spend: lines.size, keys_not_in_list: lines.size - named, ambiguous_names: keyList.filter((k) => k.name).length - keys.byName.size, byok_usd: r.byokUsd, credit_reads: out.accountPayments.length, unreadable: r.unreadable });
+  const out = derived(ctx, "openrouter_derived", r, { keys_with_spend: lines.size, keys_not_in_list: lines.size - named, ambiguous_names: keyList.filter((k) => k.name).length - keys.byName.size, byok_usd: r.byokUsd, credit_reads: payments.length });
+  out.accountPayments = payments;
   return out;
 }
 

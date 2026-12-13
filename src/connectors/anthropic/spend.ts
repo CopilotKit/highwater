@@ -1,11 +1,11 @@
 import { listField } from "../../http.ts";
 import { addDays, daySpans, daysBetween } from "../../time.ts";
 import { lastIdCursor, nextPageCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, isDay } from "../facts.ts";
-import { AmountCounter } from "../money.ts";
+import { derived, fact, FactRows } from "../facts.ts";
+import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Anthropic API spend from the Admin API (platform.claude.com/docs, manage-claude/usage-cost-analytics-api):
@@ -96,21 +96,15 @@ export function rowPath(g: NonNullable<CostRow["group"]>, n: Names): Contributor
  * `list_amount` is list. Rows with no day or an unreadable amount are counted, never stored as $0.
  */
 export function toAnthropicFacts(rows: CostRow[], service: string, n: Names): { facts: FactInput[]; unreadable: number } {
-  const money = new AmountCounter();
-  const facts: FactInput[] = [];
-  let unreadable = 0;
-  for (const r of rows) {
-    const date = r.starting_at?.slice(0, 10);
-    const net = money.read(r.cost?.amount);
-    if (!isDay(date) || net == null) {
-      unreadable++;
-      continue;
-    }
-    const list = money.read(r.cost?.list_amount ?? r.cost?.amount) ?? net;
+  const b = new FactRows(null);
+  b.each(rows, (r) => r.starting_at?.slice(0, 10), (r, date) => {
+    const net = b.money.read(r.cost?.amount);
+    if (net == null) return;
+    const list = parseAmount(r.cost?.list_amount ?? r.cost?.amount) ?? net;
     const requests = typeof r.cost?.requests === "number" ? r.cost.requests : null;
-    facts.push(fact({ service, date, path: rowPath(r.group ?? {}, n), list: list / 100, discount: (list - net) / 100, net: net / 100, currency: r.cost?.currency ?? "USD", quantity: requests, unit: requests != null ? "Requests" : null }));
-  }
-  return { facts, unreadable };
+    b.push(fact({ service, date, path: rowPath(r.group ?? {}, n), list: list / 100, discount: (list - net) / 100, net: net / 100, currency: r.cost?.currency ?? "USD", quantity: requests, unit: requests != null ? "Requests" : null }));
+  });
+  return b.result();
 }
 
 /** The Admin API client: the key and the API version on every request. */
@@ -180,13 +174,9 @@ export async function fetchAnthropicSpend(ctx: CollectContext<unknown>): Promise
 
 /** Stored cost rows and keys -> facts at key > model. No vendor call. */
 export function deriveAnthropicSpend(records: RawRecord[], ctx: DeriveContext<{ service: string }>): CollectOutput {
-  const out = emptyOutput();
   const names: Names = { keys: new Map(payloads<AnthropicApiKey>(records, ANTHROPIC_KINDS.key).map((k) => [k.id, k])) };
   const r = toAnthropicFacts(bucketRows<CostRow>(records, ANTHROPIC_KINDS.cost), ctx.options.service, names);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
-  ctx.log({ event: "anthropic_derived", from: ctx.window.from, to: ctx.window.to, keys: names.keys.size, facts: out.facts.length, unreadable: out.unreadable });
-  return out;
+  return derived(ctx, "anthropic_derived", r, { keys: names.keys.size });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

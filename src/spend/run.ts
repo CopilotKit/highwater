@@ -125,6 +125,7 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       historyDays: k.connector.describe.historyDays,
     });
     o.log({ event: "fetch_planned", connector: k.id, mode: plan.mode, hwm: plan.hwm, lookback: lookbackOf(k.connector.describe), ranges: plan.ranges, raw_store: pair.native ? "records" : "output" });
+    if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.historyDays, reason: "the vendor serves no days before history_from" });
     const started = Date.now();
     let from = plan.ranges[0]?.from ?? today;
     try {

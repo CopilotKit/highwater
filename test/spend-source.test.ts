@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { object } from "../src/config/schema.ts";
-import { spendSource, spendSourceOptions, type LedgerRead, type SpendSourceOptions } from "../src/connectors/spend-source/index.ts";
+import { reviewedIdsOf, spendSource, spendSourceOptions, type LedgerRead, type SpendSourceOptions } from "../src/connectors/spend-source/index.ts";
 import type { RawRecord } from "../src/connectors/types.ts";
 
 /** A made-up second ledger ("acme-card"): its records already carry the normalized ledger. */
@@ -38,5 +38,19 @@ describe("SpendSource", () => {
     assert.equal(out.unreadable, 2); // one charge with no USD amount, one unreadable amount
     assert.deepEqual(logs.map((l) => l.event), ["acme-card_cardholders", "acme-card_classified"]);
     assert.deepEqual(acme.serviceRefs!(options), [{ path: "merchants[0].service", id: "vercel" }]);
+  });
+});
+
+describe("reviewed charges across spend sources", () => {
+  it("every SpendSource's reviewed business charges count, whatever its vendor; a connector that is not a ledger never does", async () => {
+    const { brex } = await import("../src/connectors/brex/index.ts");
+    const { vercel } = await import("../src/connectors/vercel/index.ts");
+    const reviewed = (...ids: string[]) => ({ reviewed_charges: ids.map((id) => ({ id, verdict: "business", category: "gifts and rewards", note: null })) });
+    const connectors = [
+      { type: "brex", connector: brex, options: reviewed("b1") },
+      { type: "acme-card", connector: acme, options: { ...reviewed("a1", "a2"), reviewed_charges: [...reviewed("a1", "a2").reviewed_charges, { id: "a3", verdict: "personal", category: null, note: null }] } },
+      { type: "vercel", connector: vercel, options: reviewed("v1") },
+    ];
+    assert.deepEqual(reviewedIdsOf(connectors).sort(), ["a1", "a2", "b1"]);
   });
 });

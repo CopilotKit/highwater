@@ -503,7 +503,7 @@ export interface ExcludedSpend {
 /**
  * All excluded spend in [fromDay, toDay]: facts a `collect.exclude_accounts` pattern kept out (source
  * `<connector>/excluded`; reason = the pattern line, item = the next line, e.g. the AWS account) and card charges a
- * Brex exclude rule kept out (held_charge: reason = the rule's reason, item = the merchant). Never counted anywhere.
+ * spend source's exclude rule kept out (held_charge: reason = the rule's reason, item = the merchant). Never counted anywhere.
  */
 export async function loadExcluded(db: Db, fromDay: string, toDay: string): Promise<ExcludedSpend> {
   const facts = await db.query<{ reason: string; item: string; total: number }>(

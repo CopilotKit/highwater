@@ -1,8 +1,9 @@
 import { boolean, envName, list, number, object, oneOf, optional, regex, string } from "../../config/schema.ts";
-import { ConnectorError } from "../../errors.ts";
-import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
+import { bearer, fieldCursor, oauthToken, vendorClient, type VendorClient } from "../client.ts";
 import { firstAmount, parseAmount } from "../money.ts";
-import { emptyOutput, type CollectContext, type Connector, type PaymentEventInput, type PaymentEventType } from "../types.ts";
+import { entityRecords, payloads, viaRaw } from "../raw.ts";
+import { readSpans } from "../read-loop.ts";
+import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type DeriveContext, type FetchOutput, type PaymentEventInput, type PaymentEventType, type RawRecord } from "../types.ts";
 
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -54,7 +55,8 @@ export interface MailMessage {
   id: string;
   from: string;
   subject: string;
-  snippet: string;
+  /** The first dollar amount in the Gmail snippet; the snippet itself is never kept (it can hold personal details). */
+  snippetAmount: number | null;
   date: Date;
 }
 
@@ -82,17 +84,22 @@ export function senderName(from: string): string {
 }
 
 
+/** The first rule that matches a message by sender and subject, if any. */
+function matchRule(msg: Pick<MailMessage, "from" | "subject">, rules: MailRule[]): MailRule | undefined {
+  return rules.find((r) => test(r.from, msg.from) && test(r.subject, msg.subject));
+}
+
 /** Classify messages. Returns events and the number of messages no rule matched. */
 export function classify(messages: MailMessage[], rules: MailRule[]): { events: PaymentEventInput[]; unparsed: number } {
   const events: PaymentEventInput[] = [];
   let unparsed = 0;
   for (const msg of messages) {
-    const rule = rules.find((r) => test(r.from, msg.from) && test(r.subject, msg.subject));
+    const rule = matchRule(msg, rules);
     if (!rule) {
       unparsed++;
       continue;
     }
-    const amount = firstAmount(msg.subject) ?? firstAmount(msg.snippet);
+    const amount = firstAmount(msg.subject) ?? msg.snippetAmount;
     events.push({
       externalId: msg.id,
       vendor: rule.vendor ?? senderName(msg.from),
@@ -108,13 +115,10 @@ export function classify(messages: MailMessage[], rules: MailRule[]): { events: 
   return { events, unparsed };
 }
 
-async function accessToken(ctx: CollectContext<MailOptions>): Promise<string> {
+/** The mailbox owner's refresh token -> an access token (gmail.readonly). */
+function accessToken(ctx: CollectContext<MailOptions>): Promise<string> {
   const s = ctx.secrets;
-  const body = new URLSearchParams({ grant_type: "refresh_token", client_id: s.client_id_env, client_secret: s.client_secret_env, refresh_token: s.refresh_token_env }).toString();
-  const oauth = vendorClient({ source: SOURCE, base: "", fetchImpl: ctx.fetchImpl, log: ctx.log });
-  const res = (await oauth.post(TOKEN_URL, body, { headers: { "Content-Type": "application/x-www-form-urlencoded" } })) as { access_token?: string };
-  if (!res.access_token) throw new ConnectorError("billing-mail: no access token returned");
-  return res.access_token;
+  return oauthToken({ source: SOURCE, url: TOKEN_URL, form: { grant_type: "refresh_token", client_id: s.client_id_env, client_secret: s.client_secret_env, refresh_token: s.refresh_token_env }, fetchImpl: ctx.fetchImpl, log: ctx.log });
 }
 
 interface GmailMessage {
@@ -144,30 +148,69 @@ async function messageIds(client: VendorClient, query: string, max: number): Pro
 }
 
 /**
- * The query (default `newer_than:3d`) sets what is read, not the collect window: payment alerts look
- * back a few days only, so a deep backfill of mail has no use. The window is logged for context.
+ * Raw record kind (raw store): one billing message by message id, on its UTC day. Only what derive needs is stored: the
+ * id and receive time of every message; the sender, subject and snippet amount only of a message a rule matched when it
+ * was read. The snippet is never stored (it can hold personal details), nor the sender or subject of other mail.
  */
-async function collect(ctx: CollectContext<MailOptions>) {
+export const MAIL_KINDS = { message: "billing-mail.message" } as const;
+
+/** A message as stored: its receive time as an ISO string; sender, subject and snippet amount only when a rule matched. */
+type StoredMessage = { id: string; date: string } & Partial<Pick<MailMessage, "from" | "subject" | "snippetAmount">>;
+type MatchedMessage = Required<StoredMessage>;
+
+/**
+ * The vendor read, one span (the window) through the shared read loop. The query (default `newer_than:3d`) sets what is
+ * read, not the collect window: payment alerts look back a few days only, so a deep backfill of mail has no use. The
+ * window is logged for context.
+ */
+async function fetchMail(ctx: CollectContext<MailOptions>): Promise<FetchOutput> {
   const started = Date.now();
-  const out = emptyOutput();
   const client = vendorClient({ source: SOURCE, base: GMAIL, headers: bearer(await accessToken(ctx)), fetchImpl: ctx.fetchImpl, log: ctx.log });
-  const { ids, more } = await messageIds(client, ctx.options.query, ctx.options.max_messages);
-  const messages: MailMessage[] = [];
+  let capped = false;
   let undated = 0;
-  for (const id of ids.slice(0, ctx.options.max_messages)) {
-    const q = new URLSearchParams({ format: "metadata" });
-    for (const h of ["From", "Subject"]) q.append("metadataHeaders", h);
-    const m = (await client.get(`/messages/${encodeURIComponent(id)}?${q}`)) as GmailMessage;
-    const h = (n: string) => m.payload?.headers?.find((x) => x.name.toLowerCase() === n.toLowerCase())?.value ?? "";
-    // No receive time: date it now (it was just read) rather than 1970, which would drop it as old.
-    const ms = parseAmount(m.internalDate);
-    if (ms == null) undated++;
-    messages.push({ id: m.id, from: h("From"), subject: h("Subject"), snippet: m.snippet ?? "", date: ms == null ? ctx.now : new Date(ms) });
-  }
-  const r = classify(messages, rulesFor(ctx.options));
+  return readSpans<StoredMessage>(ctx, {
+    source: "billing_mail",
+    spanEvent: "billing_mail_messages_read",
+    kind: MAIL_KINDS.message,
+    spans: [{ from: ctx.window.from, to: ctx.window.to }],
+    read: async () => {
+      const { ids, more } = await messageIds(client, ctx.options.query, ctx.options.max_messages);
+      capped = ids.length >= ctx.options.max_messages && more;
+      const rules = rulesFor(ctx.options);
+      const rows: StoredMessage[] = [];
+      for (const id of ids.slice(0, ctx.options.max_messages)) {
+        const q = new URLSearchParams({ format: "metadata" });
+        for (const h of ["From", "Subject"]) q.append("metadataHeaders", h);
+        const m = (await client.get(`/messages/${encodeURIComponent(id)}?${q}`)) as GmailMessage;
+        const h = (n: string) => m.payload?.headers?.find((x) => x.name.toLowerCase() === n.toLowerCase())?.value ?? "";
+        // No receive time: date it now (it was just read) rather than 1970, which would drop it as old.
+        const ms = parseAmount(m.internalDate);
+        if (ms == null) undated++;
+        const date = (ms == null ? ctx.now : new Date(ms)).toISOString();
+        const msg = { from: h("From"), subject: h("Subject") };
+        rows.push(matchRule(msg, rules) ? { id: m.id, ...msg, snippetAmount: firstAmount(m.snippet ?? ""), date } : { id: m.id, date });
+      }
+      return { rows };
+    },
+    dayOf: (m) => m.date.slice(0, 10),
+    records: (rows) => entityRecords(MAIL_KINDS.message, rows, (m) => m.id, (m) => m.date.slice(0, 10)),
+    log: (rows) => ({ messages: rows.length, capped, undated }),
+    started,
+  });
+}
+
+/**
+ * Stored messages -> payment events by the rules (config rules first, then the defaults). No vendor call. A message no
+ * rule matched when it was read is stored without its sender or subject, so it stays counted as unparsed.
+ */
+function deriveMail(records: RawRecord[], ctx: DeriveContext<MailOptions>): CollectOutput {
+  const out = emptyOutput();
+  const messages = payloads<StoredMessage>(records, MAIL_KINDS.message);
+  const matched = messages.filter((m): m is MatchedMessage => m.from != null && m.subject != null && m.snippetAmount !== undefined);
+  const r = classify(matched.map((m): MailMessage => ({ ...m, date: new Date(m.date) })), rulesFor(ctx.options));
   out.paymentEvents = r.events;
-  out.unparsed = r.unparsed;
-  ctx.log({ event: "billing_mail_read", from: ctx.window.from, to: ctx.window.to, messages: messages.length, capped: ids.length >= ctx.options.max_messages && more, events: r.events.length, unparsed: r.unparsed, undated, ms: Date.now() - started });
+  out.unparsed = r.unparsed + messages.length - matched.length;
+  ctx.log({ event: "billing_mail_derived", from: ctx.window.from, to: ctx.window.to, messages: messages.length, events: r.events.length, unparsed: r.unparsed });
   return out;
 }
 
@@ -189,6 +232,8 @@ export const billingMail: Connector<MailOptions> = {
     rereadDays: 3,
   },
   options: optionsSchema,
-  collect,
+  fetch: fetchMail,
+  derive: deriveMail,
+  collect: viaRaw(fetchMail, deriveMail),
 };
 

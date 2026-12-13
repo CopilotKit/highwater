@@ -2,12 +2,12 @@ import { envName, object, record, string } from "../../config/schema.ts";
 import { ConnectorError } from "../../errors.ts";
 import { listField, unexpectedShape } from "../../http.ts";
 import { daySpans } from "../../time.ts";
-import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, pathKey } from "../facts.ts";
-import { AmountCounter, parseAmount } from "../money.ts";
+import { bearer, fieldCursor, oauthToken, vendorClient, type VendorClient } from "../client.ts";
+import { derived, distinct, fact, FactRows, pathKey } from "../facts.ts";
+import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Azure cost from the Cost Management Query API (learn.microsoft.com/rest/api/cost-management/query/usage), read by a
@@ -89,11 +89,7 @@ async function accessToken(ctx: CollectContext<AzureOptions>): Promise<string> {
   const s = ctx.secrets;
   if (!GUID.test(s.tenant_id_env)) throw new ConnectorError("azure-cost: the tenant id is not a GUID");
   const url = `https://login.microsoftonline.com/${s.tenant_id_env}/oauth2/v2.0/token`;
-  const auth = vendorClient({ source: SOURCE, base: url, fetchImpl: ctx.fetchImpl, log: ctx.log });
-  const body = new URLSearchParams({ grant_type: "client_credentials", client_id: s.client_id_env, client_secret: s.client_secret_env, scope: `${ARM}/.default` }).toString();
-  const tok = (await auth.post(url, body, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, path: "/oauth2/v2.0/token" })) as { access_token?: string };
-  if (!tok.access_token) throw new ConnectorError("azure-cost: no access token returned");
-  return tok.access_token;
+  return oauthToken({ source: SOURCE, url, path: "/oauth2/v2.0/token", form: { grant_type: "client_credentials", client_id: s.client_id_env, client_secret: s.client_secret_env, scope: `${ARM}/.default` }, fetchImpl: ctx.fetchImpl, log: ctx.log });
 }
 
 /** Every row of one subscription for one span (pages by nextLink). */
@@ -161,23 +157,17 @@ export function azurePath(r: AzureRow, o: AzureOptions): ContributorRef[] {
 
 /** Stored rows -> facts (a Refund charge is a refund fact). No vendor call. */
 export function deriveAzure(records: RawRecord[], ctx: DeriveContext<AzureOptions>): CollectOutput {
-  const out = emptyOutput();
-  const money = new AmountCounter();
-  const merger = new FactMerger();
-  const { from, to } = ctx.window;
-  for (const r of bucketRows<AzureRow>(records, AZURE_KINDS.cost)) {
-    if (r.day < from || r.day > to) continue;
-    const cost = money.read(r.cost);
-    if (cost == null || Math.abs(cost) < 1e-9) continue;
+  const b = new FactRows(ctx.window);
+  b.each(bucketRows<AzureRow>(records, AZURE_KINDS.cost), (r) => r.day, (r, day) => {
+    const cost = b.money.read(r.cost);
+    if (cost == null || Math.abs(cost) < 1e-9) return;
     const kind = /refund/i.test(r.charge_type ?? "") ? "refund" : "usage";
     const path = azurePath(r, ctx.options);
     const qty = r.quantity == null ? null : parseAmount(r.quantity);
-    merger.add(`${pathKey(r.day, path)}|${kind}|${r.currency ?? ""}`, fact({ service: ctx.options.service, date: r.day, path, net: cost, kind, currency: r.currency || "USD", quantity: qty }));
-  }
-  out.facts = merger.facts();
-  out.unreadable = money.invalid;
-  ctx.log({ event: "azure_cost_derived", from, to, facts: out.facts.length, subscriptions: new Set(out.facts.map((f) => f.path[0].id)).size, invalid_amounts: money.invalid, unreadable: out.unreadable });
-  return out;
+    b.add(`${pathKey(day, path)}|${kind}|${r.currency ?? ""}`, fact({ service: ctx.options.service, date: day, path, net: cost, kind, currency: r.currency || "USD", quantity: qty }));
+  });
+  const r = b.result();
+  return derived(ctx, "azure_cost_derived", r, { subscriptions: distinct(r.facts, 0), invalid_amounts: b.money.invalid });
 }
 
 const optionsSchema = object({

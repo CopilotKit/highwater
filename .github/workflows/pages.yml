@@ -1,0 +1,54 @@
+name: site
+
+# Publishes site/ (static, no build) to the gh-pages branch. GitHub Pages serves that branch.
+# Off until the repository variable PAGES_DOMAIN is set (for example highwater.copilotkit.dev): the job writes
+# it into gh-pages as the CNAME file. Setting it is part of moving the custom domain to this repository.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-gh-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: "site: publish to gh-pages"
+    if: vars.PAGES_DOMAIN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build the gh-pages tree
+        env:
+          PAGES_DOMAIN: ${{ vars.PAGES_DOMAIN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pages"
+          cp -R site/. "$RUNNER_TEMP/pages/"
+          printf '%s\n' "$PAGES_DOMAIN" > "$RUNNER_TEMP/pages/CNAME"
+          touch "$RUNNER_TEMP/pages/.nojekyll"
+      - name: push gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/pages"
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "site from ${SHA}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" gh-pages

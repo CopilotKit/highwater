@@ -1,0 +1,13 @@
+{
+  "count": 5,
+  "next": null,
+  "previous": null,
+  "results": [
+    { "id": 0, "label": "Production::Product analytics", "data": [120.5, 98.25, 0.0], "dates": ["2026-11-01", "2026-11-02", "2026-11-03"], "breakdown_type": "multiple", "breakdown_value": ["product_analytics", "26816"] },
+    { "id": 1, "label": "Production::Identified events", "data": [30.97, 53.23, 10.0], "dates": ["2026-11-01", "2026-11-02", "2026-11-03"], "breakdown_type": "multiple", "breakdown_value": ["enhanced_persons", "26816"] },
+    { "id": 2, "label": "Production::Session replay", "data": [4.0, "n/a", 6.5], "dates": ["2026-11-01", "2026-11-02", "2026-11-03"], "breakdown_type": "multiple", "breakdown_value": ["session_replay", "26816"] },
+    { "id": 3, "label": "Staging::Product analytics", "data": [0.0, 0.0, 0.0], "dates": ["2026-11-01", "2026-11-02", "2026-11-03"], "breakdown_type": "multiple", "breakdown_value": ["product_analytics", "26817"] },
+    { "id": 4, "label": "Production::Synced rows", "data": [16.19], "dates": ["not-a-day"], "breakdown_type": "multiple", "breakdown_value": ["data_warehouse", "26816"] }
+  ],
+  "pricing_reset_dates": ["2026-11-03"]
+}

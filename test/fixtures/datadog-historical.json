@@ -1,0 +1,16 @@
+{
+  "data": [
+    { "type": "cost_by_org", "id": "hist-10", "attributes": { "account_name": "Example Org", "account_public_id": "acct000", "org_name": "Example Org", "public_id": "org000", "region": "us", "date": "2026-10-01T00:00:00Z", "total_cost": 994.6, "charges": [
+      { "product_name": "apm_host", "charge_type": "committed", "cost": 0.0 },
+      { "product_name": "apm_host", "charge_type": "on_demand", "cost": 216.0 },
+      { "product_name": "apm_host", "charge_type": "total", "cost": 216.0 },
+      { "product_name": "infra_host", "charge_type": "on_demand", "cost": 450.0 },
+      { "product_name": "infra_host", "charge_type": "total", "cost": 450.0 },
+      { "product_name": "logs_indexed_15day", "charge_type": "on_demand", "cost": 54.25 },
+      { "product_name": "logs_indexed_15day", "charge_type": "total", "cost": 54.25 },
+      { "product_name": "logs_ingested", "charge_type": "on_demand", "cost": 9.5 },
+      { "product_name": "logs_ingested", "charge_type": "total", "cost": 9.5 },
+      { "product_name": "synthetics_api_tests", "charge_type": "on_demand", "cost": 144.85 },
+      { "product_name": "synthetics_api_tests", "charge_type": "total", "cost": 144.85 } ] } }
+  ]
+}

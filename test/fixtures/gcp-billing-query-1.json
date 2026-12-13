@@ -1,0 +1,211 @@
+{
+  "kind": "bigquery#queryResponse",
+  "jobComplete": true,
+  "jobReference": {
+    "projectId": "example-billing",
+    "jobId": "job_abc",
+    "location": "US"
+  },
+  "schema": {
+    "fields": [
+      {
+        "name": "day",
+        "type": "STRING"
+      },
+      {
+        "name": "invoice_month",
+        "type": "STRING"
+      },
+      {
+        "name": "project_id",
+        "type": "STRING"
+      },
+      {
+        "name": "project_name",
+        "type": "STRING"
+      },
+      {
+        "name": "service_id",
+        "type": "STRING"
+      },
+      {
+        "name": "service_name",
+        "type": "STRING"
+      },
+      {
+        "name": "sku_id",
+        "type": "STRING"
+      },
+      {
+        "name": "sku_name",
+        "type": "STRING"
+      },
+      {
+        "name": "cost_type",
+        "type": "STRING"
+      },
+      {
+        "name": "currency",
+        "type": "STRING"
+      },
+      {
+        "name": "cost",
+        "type": "STRING"
+      },
+      {
+        "name": "credits",
+        "type": "STRING"
+      },
+      {
+        "name": "quantity",
+        "type": "STRING"
+      },
+      {
+        "name": "unit",
+        "type": "STRING"
+      }
+    ]
+  },
+  "totalRows": "5",
+  "pageToken": "page-2",
+  "rows": [
+    {
+      "f": [
+        {
+          "v": "2026-11-30"
+        },
+        {
+          "v": "202611"
+        },
+        {
+          "v": "demo-app"
+        },
+        {
+          "v": "demo app"
+        },
+        {
+          "v": "AEFD-7695-64FA"
+        },
+        {
+          "v": "Gemini API"
+        },
+        {
+          "v": "4F40-96C8-648E"
+        },
+        {
+          "v": "Generate content input token count"
+        },
+        {
+          "v": "regular"
+        },
+        {
+          "v": "USD"
+        },
+        {
+          "v": "40.5"
+        },
+        {
+          "v": "0.0"
+        },
+        {
+          "v": "3.1E7"
+        },
+        {
+          "v": "count"
+        }
+      ]
+    },
+    {
+      "f": [
+        {
+          "v": "2026-11-30"
+        },
+        {
+          "v": "202611"
+        },
+        {
+          "v": "demo-app"
+        },
+        {
+          "v": "demo app"
+        },
+        {
+          "v": "6F81-5844-456A"
+        },
+        {
+          "v": "Compute Engine"
+        },
+        {
+          "v": "CP-E2-STANDARD-2"
+        },
+        {
+          "v": "E2 instance core"
+        },
+        {
+          "v": "regular"
+        },
+        {
+          "v": "USD"
+        },
+        {
+          "v": "12.25"
+        },
+        {
+          "v": "-2.25"
+        },
+        {
+          "v": "48"
+        },
+        {
+          "v": "hour"
+        }
+      ]
+    },
+    {
+      "f": [
+        {
+          "v": "2026-12-01"
+        },
+        {
+          "v": "202612"
+        },
+        {
+          "v": "demo-app"
+        },
+        {
+          "v": "demo app"
+        },
+        {
+          "v": "AEFD-7695-64FA"
+        },
+        {
+          "v": "Gemini API"
+        },
+        {
+          "v": "4F40-96C8-648E"
+        },
+        {
+          "v": "Generate content input token count"
+        },
+        {
+          "v": "regular"
+        },
+        {
+          "v": "USD"
+        },
+        {
+          "v": "30.0"
+        },
+        {
+          "v": "0.0"
+        },
+        {
+          "v": "2.2E7"
+        },
+        {
+          "v": "count"
+        }
+      ]
+    }
+  ]
+}

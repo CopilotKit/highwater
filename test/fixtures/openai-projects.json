@@ -1,0 +1,11 @@
+{
+  "object": "list",
+  "data": [
+    { "id": "proj_learning", "object": "organization.project", "name": "Learning", "created_at": 1760000000, "archived_at": null, "status": "active" },
+    { "id": "proj_platform", "object": "organization.project", "name": "Platform", "created_at": 1760000000, "archived_at": null, "status": "active" },
+    { "id": "proj_old", "object": "organization.project", "name": "Old", "created_at": 1700000000, "archived_at": 1750000000, "status": "archived" }
+  ],
+  "first_id": "proj_learning",
+  "last_id": "proj_old",
+  "has_more": false
+}

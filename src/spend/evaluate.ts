@@ -1,0 +1,163 @@
+import type { BudgetConfig, SpendConfig } from "../config/index.ts";
+import type { CardRow, PaymentEventRow, RunInfo } from "../db.ts";
+import { DAY_MS } from "../time.ts";
+import { Level, type LevelValue } from "../types.ts";
+import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
+import { connectorMatches, globMatch, scopeBilling, topContributors, type ScopedSeries, type SeriesSet } from "./series.ts";
+
+/**
+ * The budget that applies to a scope, if any. `{service}` alone is the service total; `{service}` with a
+ * kind or name, or `{connector}`, is per contributor: connector (id or type), service, kind and name pattern.
+ */
+export function budgetFor(config: SpendConfig, x: ScopedSeries): { monthly: number; dailyWarn: number | null } | null {
+  const s = x.scope;
+  const contributor = (sc: BudgetConfig["scope"]) =>
+    s.level === "contributor" && (!sc.service || sc.service === s.service) && (!sc.connector || connectorMatches(config, sc.connector, x.connector)) && (!sc.kind || sc.kind === s.kind) && (!sc.name || globMatch(sc.name, x.name ?? ""));
+  const match = (b: BudgetConfig) => {
+    const sc = b.scope;
+    if (sc.total) return s.level === "company";
+    if (sc.category) return s.level === "category" && s.category === sc.category;
+    if (sc.service && !sc.kind && !sc.name) return s.level === "service" && s.service === sc.service;
+    if (sc.service || sc.connector) return contributor(sc);
+    return false;
+  };
+  const b = config.budgets.find(match);
+  return b ? { monthly: b.monthly, dailyWarn: b.daily_warn } : null;
+}
+
+export interface TrendInput {
+  config: SpendConfig;
+  set: SeriesSet;
+  today: string;
+  /** Person actions by `check|scope key`. */
+  actions: Map<string, Action[]>;
+  /**
+   * Contributor scopes to keep checking even when they are not in the top N, so an open alert closes by
+   * its own data instead of looking "corrected by vendor" (alerts.ts openScopeKeys).
+   */
+  keep?: ReadonlySet<string>;
+}
+
+/** Every trend check on every scope the config asks for. */
+export function evaluateTrends(i: TrendInput): Episode[] {
+  const { config, set, today } = i;
+  const c = config.checks;
+  const want = new Set(c.scopes);
+  const out: Episode[] = [];
+  const acts = (check: string, s: Scope) => i.actions.get(`${check}|${s.key}`) ?? [];
+
+  // Contributor scopes for the trend checks: the top N of each kind per service, and any with an open alert.
+  const trendContributors = new Set<string>(i.keep ?? []);
+  for (const svc of config.services) for (const kind of svc.check_kinds) for (const x of topContributors(set, svc.id, kind, today, c.top_contributors)) trendContributors.add(x.scope.key);
+
+  for (const x of set.all.values()) {
+    const s = x.scope;
+    const isContributor = s.level === "contributor";
+    const budget = budgetFor(config, x);
+    if (want.has(s.level) && (!isContributor || trendContributors.has(s.key))) {
+      const floor = isContributor ? c.spike.floor_contributor : c.spike.floor_service;
+      out.push(...replaySpike(s, x.series, c, floor, acts("spike", s), today));
+      out.push(...replayWeekOverWeek(s, x.series, c, today));
+      out.push(...replayMonthPace(s, x.series, c, budget?.monthly ?? null, today, scopeBilling(set.services, s)));
+    }
+    // Budgets apply wherever one is set, whatever the trend scopes.
+    out.push(...replayBudget(s, x.series, c, budget, today));
+    if (isContributor) out.push(...replayNewSpender(s, x.series, c, set.first, x.firstSeen, today));
+  }
+  return out;
+}
+
+/** A condition true right now (not replayed): a failed payment, a card near its limit, a stale source. */
+export interface Condition {
+  check: string;
+  scope: Scope;
+  level: LevelValue;
+  /** Plain-words summary for the alert. */
+  text: string;
+  evidence: Record<string, unknown>;
+  /** Payment events open on the day they were seen; the rest open today. */
+  since: Date;
+}
+
+const pointScope = (key: string, label: string): Scope => ({ key, label, level: "service", service: null, category: null, owner: null, kind: null });
+
+/** A later successful payment from the same vendor settles a failed one. Shared with the dashboard. */
+export function isSettled(e: PaymentEventRow, events: PaymentEventRow[]): boolean {
+  return events.some((x) => x.type === "succeeded" && x.vendor === e.vendor && x.seenAt > e.seenAt);
+}
+
+/** Share of a card's limit used (0..1), or null when the card has no usable limit. Shared with the dashboard. */
+export function cardUsedShare(c: Pick<CardRow, "limit" | "available">): number | null {
+  if (c.limit == null || c.limit <= 0 || c.available == null) return null;
+  return (c.limit - c.available) / c.limit;
+}
+
+export function paymentConditions(events: PaymentEventRow[], now: Date, keepDays = 7): Condition[] {
+  const out: Condition[] = [];
+  const bad = new Set(["failed", "declined", "past_due"]);
+  for (const e of events) {
+    if (now.getTime() - e.seenAt.getTime() > keepDays * DAY_MS) continue;
+    if (isSettled(e, events)) continue;
+    const amount = e.amount != null ? ` $${e.amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "";
+    if (bad.has(e.type)) {
+      out.push({
+        check: "payment_failed",
+        scope: pointScope(`payment:${e.connector}:${e.externalId}`, `${e.vendor} payment`),
+        level: Level.CRITICAL,
+        text: `${e.vendor}: ${e.type.replace("_", " ")}${amount}. "${e.summary}"`,
+        evidence: { vendor: e.vendor, type: e.type, amount: e.amount },
+        since: e.seenAt,
+      });
+    } else if (e.type === "limit_warning") {
+      out.push({
+        check: "card_limit",
+        scope: pointScope(`limit-notice:${e.connector}:${e.externalId}`, `${e.vendor} limit notice`),
+        level: Level.URGENT,
+        text: `${e.vendor}: card limit notice. "${e.summary}"`,
+        evidence: { vendor: e.vendor },
+        since: e.seenAt,
+      });
+    }
+  }
+  return out;
+}
+
+export function cardConditions(cards: CardRow[], config: SpendConfig, now: Date): Condition[] {
+  const k = config.checks.card_limit;
+  const out: Condition[] = [];
+  for (const c of cards) {
+    const used = cardUsedShare(c);
+    if (used == null || c.limit == null || c.available == null || used < k.warn_at) continue;
+    out.push({
+      check: "card_limit",
+      scope: pointScope(`card:${c.connector}:${c.externalId}`, `card ${c.name}`),
+      level: used >= k.urgent_at ? Level.URGENT : Level.WARN,
+      text: `card ${c.name} has used ${Math.round(used * 100)}% of its $${c.limit.toLocaleString("en-US")} limit ($${c.available.toLocaleString("en-US", { maximumFractionDigits: 2 })} left)`,
+      evidence: { limit: c.limit, available: c.available, used },
+      since: now,
+    });
+  }
+  return out;
+}
+
+export function staleConditions(config: SpendConfig, runs: Map<string, RunInfo>, now: Date): Condition[] {
+  const k = config.checks.stale_source;
+  const out: Condition[] = [];
+  for (const conn of config.connectors) {
+    if (!conn.enabled) continue;
+    const r = runs.get(conn.id);
+    if (!r?.lastAttemptAt) continue; // never tried yet: nothing to call stale
+    const since = r.lastOkAt ?? null;
+    const hours = since ? (now.getTime() - since.getTime()) / 3_600_000 : Infinity;
+    if (hours < k.lag_factor * conn.everyHours) continue;
+    out.push({
+      check: "stale_source",
+      scope: pointScope(`source:${conn.id}`, `${conn.connector.describe.name} (${conn.id})`),
+      level: hours >= k.critical_hours ? Level.CRITICAL : Level.WARN,
+      text: `no good read from ${conn.id} for ${Number.isFinite(hours) ? `${hours.toFixed(0)} h` : "ever"}${r.lastError ? `; last error: ${r.lastError}` : ""}`,
+      evidence: { hours: Number.isFinite(hours) ? Math.round(hours) : null, lastError: r.lastError },
+      since: now,
+    });
+  }
+  return out;
+}

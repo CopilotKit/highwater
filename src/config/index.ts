@@ -1,0 +1,692 @@
+import { readFile } from "node:fs/promises";
+import { parse } from "yaml";
+import { connectorFor, connectorTypes } from "../connectors/registry.ts";
+import type { Connector } from "../connectors/types.ts";
+import { normalizeEmail } from "../email.ts";
+import { PRODUCT } from "../name.ts";
+import { BUILTIN_CATEGORIES, CATEGORY_GROUPS, CONTRIBUTOR_KINDS, COST_TYPES, UNCATEGORIZED, type Category } from "../taxonomy.ts";
+import {
+  ConfigError,
+  ID,
+  TIME,
+  boolean,
+  envName,
+  isoDate,
+  list,
+  number,
+  object,
+  optional,
+  record,
+  string,
+  type Issue,
+  type Schema,
+} from "./schema.ts";
+
+export const DEFAULT_CONFIG_PATH = "./config/highwater.yaml";
+
+/** Every threshold in spec section 8. A config only lists what it changes. */
+const checksSchema = object({
+  // Which scopes the trend checks (spike, week over week, month pace) run on.
+  scopes: list(string({ enum: ["company", "category", "service", "contributor"] }), { default: ["service", "contributor"] }),
+  // Contributor checks run on the top N contributors of each kind per service, by the last 28 days.
+  top_contributors: number({ default: 10, min: 1 }),
+  close_after_days_in_range: number({ default: 3, min: 1 }),
+  spike: object({
+    factor: number({ default: 2.5, min: 1 }),
+    urgent_factor: number({ default: 5, min: 1 }),
+    critical_factor: number({ default: 10, min: 1 }),
+    critical_over: number({ default: 2000, min: 0 }),
+    floor_service: number({ default: 250, min: 0 }),
+    floor_contributor: number({ default: 100, min: 0 }),
+    baseline_days: number({ default: 28, min: 3 }),
+    min_history_days: number({ default: 14, min: 1 }),
+    lookback_days: number({ default: 120, min: 7 }),
+    compare: string({ default: "list_price", enum: ["list_price", "net"] }),
+  }),
+  month_pace: object({
+    over_budget_factor: number({ default: 1.25, min: 1 }),
+    critical_factor: number({ default: 2, min: 1 }),
+    floor: number({ default: 500, min: 0 }),
+  }),
+  new_spender: object({
+    daily_floor: number({ default: 50, min: 0 }),
+    warmup_days: number({ default: 7, min: 0 }),
+    within_days: number({ default: 30, min: 1 }),
+  }),
+  week_over_week: object({
+    factor: number({ default: 1.5, min: 1 }),
+    floor: number({ default: 500, min: 0 }),
+  }),
+  budget: object({ warn_at: number({ default: 0.8, min: 0, max: 1 }) }),
+  card_limit: object({ warn_at: number({ default: 0.8, min: 0, max: 1 }), urgent_at: number({ default: 0.95, min: 0, max: 1 }) }),
+  stale_source: object({ lag_factor: number({ default: 2, min: 1 }), critical_hours: number({ default: 24, min: 1 }) }),
+  payment: object({ enabled: boolean(true) }),
+  // A card paying a connected vendor's account that highwater cannot read (spend/unseen.ts).
+  unseen_account: object({ enabled: boolean(true) }),
+  // The AI key monitor's runway levels (hours left on a key, balance or budget).
+  runway: object({
+    warn_used: number({ default: 0.5, min: 0, max: 1 }),
+    urgent_used: number({ default: 0.95, min: 0, max: 1 }),
+    warn_hours: number({ default: 168, min: 1 }),
+    urgent_hours: number({ default: 48, min: 1 }),
+    critical_hours: number({ default: 12, min: 1 }),
+    warn_spike_factor: number({ default: 2, min: 1 }),
+    urgent_spike_factor: number({ default: 3, min: 1 }),
+    urgent_spike_usd: number({ default: 300, min: 0 }),
+    critical_balance_usd: number({ default: 150, min: 0 }),
+    repeat_hours: number({ default: 24, min: 1 }),
+  }),
+});
+
+const personSchema = object({
+  name: string(),
+  email: optional(string()),
+  emails: list(string()),
+  slack_id: optional(string()),
+  team: optional(string()),
+});
+
+const tagsSchema = record(string());
+
+const serviceSchema = object({
+  name: optional(string()),
+  vendor: optional(string()),
+  category: string({ default: UNCATEGORIZED }),
+  cost_type: string({ default: "metered", enum: COST_TYPES }),
+  owner: optional(string()),
+  tags: tagsSchema,
+  // The spend source: the connector whose facts make this service's total. Facts from other connectors (a card
+  // charge paying a vendor read directly) are its payment, kept for reconciliation and never added.
+  primary_connector: optional(string()),
+  // Contributor kinds checked on their own, besides the service total.
+  check_kinds: list(string({ enum: CONTRIBUTOR_KINDS })),
+});
+
+const matchSchema = object({
+  connector: optional(string()),
+  service: optional(string()),
+  kind: optional(string({ enum: CONTRIBUTOR_KINDS })),
+  name: optional(string()),
+  id: optional(string()),
+});
+
+const contributorRuleSchema = object({
+  match: matchSchema,
+  set: object({ owner: optional(string()), team: optional(string()), slack_id: optional(string()), tags: tagsSchema }),
+});
+
+const budgetSchema = object({
+  scope: object({
+    total: boolean(false),
+    category: optional(string()),
+    service: optional(string()),
+    connector: optional(string()),
+    kind: optional(string({ enum: CONTRIBUTOR_KINDS })),
+    name: optional(string()),
+  }),
+  monthly: number({ min: 0 }),
+  daily_warn: optional(number({ min: 0 })),
+});
+
+const LEVELS = ["warn", "urgent", "critical"] as const;
+
+const alertsSchema = object({
+  // DRY-RUN until true (or env HIGHWATER_LIVE=true): nothing is posted to Slack or Notion; messages go to the log.
+  // The database is still written (facts, alert state), so a dry run shows what live would do.
+  live: boolean(false),
+  // A newly found alert posts only if its newest flagged day is this recent. Older ones are recorded quietly.
+  notify_window_days: number({ default: 2, min: 0 }),
+  default_route: optional(string()),
+  routes: list(
+    object({
+      match: object({
+        level: optional(string({ enum: LEVELS })),
+        category: optional(string()),
+        service: optional(string()),
+        check: optional(string()),
+      }),
+      to: list(string()),
+      mention: list(string()),
+    }),
+  ),
+  // People mentioned by level when no route says otherwise.
+  mentions: object({ warn: list(string()), urgent: list(string()), critical: list(string()) }),
+});
+
+const outputsSchema = object({
+  slack: object({ channels: record(object({ webhook_env: envName() }), { keyPattern: ID }) }),
+  notion: object({
+    token_env: envName("NOTION_TOKEN"),
+    spend_page_id: optional(string()),
+    alerts_database_id: optional(string()),
+    // Service id -> page id of its row in the service registry, for the computed properties.
+    service_pages: record(string()),
+    // The AI key monitor's daily history database.
+    history_database_id: optional(string()),
+  }),
+  digest: object({ time: string({ default: "08:00", pattern: TIME, hint: "HH:MM" }), weekly_on: string({ default: "monday", enum: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] }) }),
+  heartbeat: object({ url_env: optional(envName()) }),
+  // Links in alerts. Empty = no link.
+  dashboard_url: optional(string()),
+});
+
+/** Lowercase host names only: no "@", no wildcard, no scheme. */
+const DOMAIN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+/** Hosts where a plain-http public URL is allowed (a developer's machine). */
+/** An email address, after normalizeEmail: one @, a dotted domain, no spaces. */
+const EMAIL = /^[^\s@]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+/** Shortest session secret the web command accepts (HMAC key for the session cookie). */
+export const MIN_SESSION_SECRET_LENGTH = 32;
+
+/**
+ * Who may sign in to the web UI. Today: an OpenID Connect provider plus the Workspace domains it vouches for.
+ * Later restrictions (allowed_emails, groups) are new keys here and new rules in auth/policy.ts.
+ */
+const webAuthSchema = object({
+  provider: string({ default: "google", enum: ["google"] }),
+  // Required, non-empty: the provider's hosted-domain claim must be one of these (the email suffix alone is not trusted).
+  allowed_domains: list(string({ pattern: DOMAIN, hint: "a lowercase domain such as example.com" })),
+  client_id_env: envName("OIDC_CLIENT_ID"),
+  client_secret_env: envName("OIDC_CLIENT_SECRET"),
+  // HMAC key for the session cookie, at least 32 characters. Changing it signs everyone out.
+  session_secret_env: envName("WEB_SESSION_SECRET"),
+  session_hours: number({ default: 12, min: 1, max: 24 * 7 }),
+  // Google account emails, matched exactly after trimming and lowercasing (auth/policy.ts). SSO authenticates;
+  // authorized_users authorizes: nobody else gets in, admins included. authorized_admins: those of the authorized
+  // users who also see the admin-only parts (personal-looking charges and their cardholders, the Excluded row).
+  authorized_users: list(string()),
+  authorized_admins: list(string()),
+  cookie: object({
+    // __Host- makes the browser keep the cookie on this exact host, over HTTPS, for every path.
+    name: string({ default: `__Host-${PRODUCT}_session`, pattern: /^[A-Za-z0-9_-]+$/, hint: "letters, digits, _ and -" }),
+    secure: boolean(true),
+  }),
+});
+
+const webSchema = object({
+  // Where people reach the web UI, e.g. https://spend.example.com. The login callback is <public_url>/auth/callback.
+  public_url: optional(string()),
+  // No auth block: the web command binds 127.0.0.1 and serves /livez and /healthz only.
+  auth: optional(webAuthSchema),
+});
+
+const rootSchema = object({
+  version: number({ min: 1, max: 1 }),
+  org: object({
+    name: string(),
+    time_zone: string({ default: "UTC" }),
+    currency: string({ default: "USD", pattern: /^[A-Z]{3}$/, hint: "an ISO 4217 code such as USD" }),
+    week_start: string({ default: "monday", enum: ["monday", "sunday"] }),
+  }),
+  storage: object({ database_url_env: envName("DATABASE_URL") }),
+  // First vendor day to read on a fresh database. Later runs re-read a trailing window only.
+  // exclude_accounts: case-insensitive substrings of a line-item name (an account, a key, a repo); see spend/exclusions.ts.
+  collect: object({ backfill_from: optional(isoDate()), backfill_days: number({ default: 90, min: 1 }), exclude_accounts: list(string()) }),
+  connectors: record((v) => v as Record<string, unknown>, { keyPattern: ID }),
+  services: record(serviceSchema, { keyPattern: ID }),
+  taxonomy: object({
+    // A built-in category can be renamed or moved to another group; a new one needs both.
+    categories: record(object({ name: string(), group: optional(string({ enum: CATEGORY_GROUPS })) }), { keyPattern: ID }),
+    tags: record(object({ values: list(string()) })),
+  }),
+  people: record(personSchema, { keyPattern: ID }),
+  contributors: list(contributorRuleSchema),
+  budgets: list(budgetSchema),
+  checks: checksSchema,
+  alerts: alertsSchema,
+  outputs: outputsSchema,
+  fx: object({ provider: string({ default: "static", enum: ["static"] }), rates: record(number({ min: 0 })) }),
+  web: webSchema,
+});
+
+type Root = ReturnType<typeof rootSchema>;
+
+/** The checks block with every default filled in. */
+export function defaultChecks(): ChecksConfig {
+  return checksSchema({}, "checks", []);
+}
+export type ChecksConfig = Root["checks"];
+export type ServiceConfig = ReturnType<typeof serviceSchema> & { id: string };
+export type PersonConfig = ReturnType<typeof personSchema> & { id: string };
+export type ContributorRule = ReturnType<typeof contributorRuleSchema>;
+export type BudgetConfig = ReturnType<typeof budgetSchema>;
+export type AlertsConfig = Root["alerts"];
+export type OutputsConfig = Root["outputs"];
+export type WebAuthConfig = ReturnType<typeof webAuthSchema>;
+/** The web block after validation: public_url has no trailing slash, and is set whenever auth is. */
+export interface WebConfig {
+  public_url: string | null;
+  auth: WebAuthConfig | null;
+}
+
+/** A connector entry after validation. `options` is the connector's own block. */
+export interface ConnectorConfig {
+  id: string;
+  type: string;
+  enabled: boolean;
+  everyHours: number;
+  settleDays: number;
+  options: unknown;
+  /** auth option key -> env var name. */
+  auth: Record<string, string>;
+  connector: Connector;
+}
+
+export interface SpendConfig {
+  version: number;
+  org: Root["org"];
+  storage: Root["storage"];
+  collect: Root["collect"];
+  connectors: ConnectorConfig[];
+  services: ServiceConfig[];
+  categories: Category[];
+  tags: Root["taxonomy"]["tags"];
+  people: Record<string, PersonConfig>;
+  contributors: ContributorRule[];
+  budgets: BudgetConfig[];
+  checks: ChecksConfig;
+  alerts: AlertsConfig;
+  outputs: OutputsConfig;
+  fx: Root["fx"];
+  web: WebConfig;
+}
+
+const COMMON_CONNECTOR_KEYS = new Set(["type", "enabled", "every_hours", "settle_days"]);
+
+function validTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Values that look like a credential pasted into the file instead of an env var name. */
+const SECRET_SHAPES = [
+  /^gh[pousr]_[A-Za-z0-9]{20,}$/,
+  /^github_pat_/,
+  /^xox[abprs]-/,
+  /^https:\/\/hooks\.slack\.com\//,
+  /^sk-[A-Za-z0-9_-]{16,}/,
+  /^(sk|rk)_(live|test)_/,
+  /^AKIA[0-9A-Z]{16}$/,
+  /^(secret_|ntn_)[A-Za-z0-9]{20,}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /^https:\/\/uptime\.betterstack\.com\/api\/v1\/heartbeat\//,
+];
+
+export function rawSecrets(v: unknown, path: string): Issue[] {
+  if (typeof v === "string") return SECRET_SHAPES.some((re) => re.test(v.trim())) ? [{ path, message: "looks like a secret; put it in an env var and name the variable here" }] : [];
+  if (Array.isArray(v)) return v.flatMap((x, i) => rawSecrets(x, `${path}[${i}]`));
+  if (v && typeof v === "object") return Object.entries(v).flatMap(([k, x]) => rawSecrets(x, path ? `${path}.${k}` : k));
+  return [];
+}
+
+/** Parse and validate config text. Throws ConfigError with every issue. Does not read the environment. */
+export function parseConfig(text: string): SpendConfig {
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (e) {
+    throw new ConfigError([{ path: "(file)", message: `is not valid YAML: ${e instanceof Error ? e.message.split("\n")[0] : "parse error"}` }]);
+  }
+  const issues: Issue[] = [];
+  issues.push(...rawSecrets(raw, ""));
+  const root = rootSchema(raw, "", issues);
+
+  if (!validTimeZone(root.org.time_zone)) issues.push({ path: "org.time_zone", message: `is not an IANA time zone: "${root.org.time_zone}"` });
+
+  // Categories: built-ins, renamed or extended by config.
+  const categories = new Map<string, Category>(BUILTIN_CATEGORIES.map((c) => [c.id, { ...c }]));
+  for (const [id, c] of Object.entries(root.taxonomy.categories)) {
+    const b = categories.get(id);
+    const group = c.group as Category["group"] | null;
+    if (b) categories.set(id, { ...b, name: c.name, group: group ?? b.group });
+    else if (!group) issues.push({ path: `taxonomy.categories.${id}.group`, message: `is required for a new category (one of ${CATEGORY_GROUPS.join(", ")})` });
+    else categories.set(id, { id, name: c.name, group, builtin: false });
+  }
+
+  // Connectors: common keys here, the rest by the connector's own schema.
+  const connectors: ConnectorConfig[] = [];
+  const serviceRefs: { path: string; id: string; connector: string }[] = [];
+  for (const [id, block] of Object.entries(root.connectors)) {
+    const path = `connectors.${id}`;
+    if (block == null || typeof block !== "object" || Array.isArray(block)) {
+      issues.push({ path, message: "must be a map" });
+      continue;
+    }
+    const type = string()(block.type, `${path}.type`, issues);
+    const connector = connectorFor(type);
+    if (!connector) {
+      if (type) issues.push({ path: `${path}.type`, message: `unknown connector type "${type}" (known: ${connectorTypes().join(", ")})` });
+      continue;
+    }
+    const rest = Object.fromEntries(Object.entries(block).filter(([k]) => !COMMON_CONNECTOR_KEYS.has(k)));
+    const options = connector.options(rest, path, issues) as { auth?: Record<string, string | null> };
+    const auth: Record<string, string> = {};
+    for (const cred of connector.describe.credentials) {
+      const name = options.auth?.[cred.option];
+      if (name) auth[cred.option] = name;
+    }
+    issues.push(...credentialSetIssues(connector, auth, `${path}.auth`));
+    for (const r of connector.serviceRefs?.(options) ?? []) serviceRefs.push({ path: `${path}.${r.path}`, id: r.id, connector: id });
+    connectors.push({
+      id,
+      type,
+      enabled: boolean(true)(block.enabled, `${path}.enabled`, issues),
+      everyHours: number({ default: connector.describe.everyHours, min: 1 })(block.every_hours, `${path}.every_hours`, issues),
+      settleDays: number({ default: connector.describe.settleDays, min: 0 })(block.settle_days, `${path}.settle_days`, issues),
+      options,
+      auth,
+      connector,
+    });
+  }
+  if (connectors.length === 0) issues.push({ path: "connectors", message: "needs at least one connector" });
+  // One enabled connector per org-wide type (the AI providers): their key and console limits are global.
+  const enabledByType = new Map<string, string>();
+  for (const k of connectors) {
+    if (!k.enabled || !k.connector.describe.onePerType) continue;
+    const first = enabledByType.get(k.type);
+    if (first) issues.push({ path: `connectors.${k.id}`, message: `only one enabled ${k.type} connector is allowed ("${first}" is already enabled); disable or remove one` });
+    else enabledByType.set(k.type, k.id);
+  }
+
+  const people: Record<string, PersonConfig> = {};
+  for (const [id, p] of Object.entries(root.people)) people[id] = { ...p, id, emails: [...p.emails, ...(p.email ? [p.email] : [])].map((e) => e.toLowerCase()) };
+  const personRef = (id: string | null | undefined, path: string) => {
+    if (id && !people[id]) issues.push({ path, message: `"${id}" is not listed under people` });
+  };
+
+  const connectorIds = new Set(connectors.map((c) => c.id));
+  const connectorTypeSet = new Set(connectors.map((c) => c.type));
+  const services: ServiceConfig[] = Object.entries(root.services).map(([id, s]) => ({ ...s, id }));
+  for (const s of services) {
+    if (!categories.has(s.category)) issues.push({ path: `services.${s.id}.category`, message: `unknown category "${s.category}"` });
+    if (s.primary_connector && !connectorIds.has(s.primary_connector)) issues.push({ path: `services.${s.id}.primary_connector`, message: `no connector "${s.primary_connector}"` });
+    personRef(s.owner, `services.${s.id}.owner`);
+  }
+  const serviceIds = new Set(services.map((s) => s.id));
+  const serviceRef = (id: string | null | undefined, path: string) => {
+    if (id && !serviceIds.has(id)) issues.push({ path, message: `no service "${id}" under services` });
+  };
+  const connectorRef = (c: string | null | undefined, path: string) => {
+    if (c && !connectorIds.has(c) && !connectorTypeSet.has(c)) issues.push({ path, message: `no connector or connector type "${c}"` });
+  };
+for (const r of serviceRefs) serviceRef(r.id, r.path);
+// A service two connectors feed needs its spend source (primary_connector), or both would be added up.
+const feeders = new Map<string, Set<string>>();
+for (const r of serviceRefs) feeders.set(r.id, (feeders.get(r.id) ?? new Set()).add(r.connector));
+for (const s of services) {
+  const from = feeders.get(s.id);
+  if (from && from.size > 1 && !s.primary_connector) issues.push({ path: `services.${s.id}.primary_connector`, message: `is required: connectors ${[...from].join(", ")} all feed this service; name the one whose facts are its spend (the others are its payment)` });
+}
+  root.contributors.forEach((r, i) => {
+    personRef(r.set.owner, `contributors[${i}].set.owner`);
+    connectorRef(r.match.connector, `contributors[${i}].match.connector`);
+    serviceRef(r.match.service, `contributors[${i}].match.service`);
+  });
+  for (const lvl of ["warn", "urgent", "critical"] as const) root.alerts.mentions[lvl].forEach((p, i) => personRef(p, `alerts.mentions.${lvl}[${i}]`));
+  const channels = new Set(Object.keys(root.outputs.slack.channels));
+  const channelRef = (ch: string, path: string) => {
+    if (!channels.has(ch)) issues.push({ path, message: `no Slack channel "${ch}" under outputs.slack.channels` });
+  };
+  if (root.alerts.default_route) channelRef(root.alerts.default_route, "alerts.default_route");
+  root.alerts.routes.forEach((r, i) => {
+    r.to.forEach((ch, j) => channelRef(ch, `alerts.routes[${i}].to[${j}]`));
+    r.mention.forEach((p, j) => personRef(p, `alerts.routes[${i}].mention[${j}]`));
+  });
+  root.budgets.forEach((b, i) => {
+    const s = b.scope;
+    const n = [s.total, s.category != null, s.service != null, s.connector != null].filter(Boolean).length;
+    if (n !== 1) issues.push({ path: `budgets[${i}].scope`, message: "needs exactly one of total, category, service, connector" });
+    if (s.category && !categories.has(s.category)) issues.push({ path: `budgets[${i}].scope.category`, message: `unknown category "${s.category}"` });
+    serviceRef(s.service, `budgets[${i}].scope.service`);
+    connectorRef(s.connector, `budgets[${i}].scope.connector`);
+    // kind and name pick contributors, so they only go with a service or connector scope.
+    if ((s.kind || s.name) && !s.service && !s.connector) issues.push({ path: `budgets[${i}].scope`, message: "kind and name apply only with service or connector (a contributor budget)" });
+  });
+
+  const web = webIssues(root.web, issues);
+
+  if (issues.length) throw new ConfigError(issues);
+  return {
+    version: root.version,
+    org: root.org,
+    storage: root.storage,
+    collect: root.collect,
+    connectors,
+    services,
+    categories: [...categories.values()],
+    tags: root.taxonomy.tags,
+    people,
+    contributors: root.contributors,
+    budgets: root.budgets,
+    checks: root.checks,
+    alerts: root.alerts,
+    outputs: root.outputs,
+    fx: root.fx,
+    web,
+  };
+}
+
+/** Cross-field rules for the web block. Records issues and returns the normalized block. */
+function webIssues(w: Root["web"], issues: Issue[]): WebConfig {
+  let publicUrl: string | null = null;
+  if (w.public_url) {
+    let u: URL | null = null;
+    try {
+      u = new URL(w.public_url);
+    } catch {
+      issues.push({ path: "web.public_url", message: `must be an absolute URL such as https://spend.example.com; got "${w.public_url}"` });
+    }
+    if (u) {
+      if (u.protocol !== "https:" && !(u.protocol === "http:" && LOCAL_HOSTS.has(u.hostname))) issues.push({ path: "web.public_url", message: "must use https (http only for localhost)" });
+      if (u.pathname !== "/" || u.search || u.hash || u.username || u.password) issues.push({ path: "web.public_url", message: "must be an origin only, without a path, query or login" });
+      publicUrl = u.origin;
+    }
+  }
+  const a = w.auth;
+  if (a) {
+    if (!w.public_url) issues.push({ path: "web.public_url", message: "is required when web.auth is set" });
+    if (a.allowed_domains.length === 0) issues.push({ path: "web.auth.allowed_domains", message: "needs at least one domain" });
+    for (const key of ["authorized_users", "authorized_admins"] as const) a[key].forEach((e, i) => EMAIL.test(normalizeEmail(e)) || issues.push({ path: `web.auth.${key}[${i}]`, message: `must be an email address such as name@example.com; got "${e}"` }));
+    if (!a.cookie.secure && /^__(Host|Secure)-/.test(a.cookie.name)) issues.push({ path: "web.auth.cookie", message: `secure: false cannot go with a cookie name starting __Host- or __Secure- ("${a.cookie.name}")` });
+  }
+  // The lists as matched: trimmed, lowercased, each email once.
+  const emails = (l: string[]) => [...new Set(l.map(normalizeEmail))];
+  return { public_url: publicUrl, auth: a ? { ...a, authorized_users: emails(a.authorized_users), authorized_admins: emails(a.authorized_admins) } : null };
+}
+
+/** Issues for a connector's credential sets (see ConnectorDescription.credentialSets): one set named in full, none in part. */
+function credentialSetIssues(connector: Connector, auth: Record<string, string>, path: string): Issue[] {
+  const sets = connector.describe.credentialSets;
+  if (!sets) return [];
+  const out: Issue[] = [];
+  for (const set of sets) {
+    const missing = set.filter((o) => !auth[o]);
+    if (missing.length > 0 && missing.length < set.length) out.push({ path, message: `names ${set.filter((o) => auth[o]).join(", ")} but not ${missing.join(", ")}; they go together` });
+  }
+  if (!sets.some((set) => set.every((o) => auth[o]))) out.push({ path, message: `needs ${describeSets(sets)}` });
+  return out;
+}
+
+const describeSets = (sets: string[][]) => sets.filter((s) => s.length).map((s) => s.join(" and ")).join(", or ");
+
+/** Env issues for a connector's credential sets: one named set fully set, and no named set half set. */
+function credentialSetEnvIssues(k: ConnectorConfig, env: Record<string, string | undefined>): Issue[] {
+  const sets = k.connector.describe.credentialSets;
+  if (!sets) return [];
+  const isSet = (o: string) => Boolean(env[k.auth[o]]?.trim());
+  const named = sets.filter((set) => set.every((o) => k.auth[o]));
+  const path = `connectors.${k.id}.auth`;
+  const out: Issue[] = [];
+  for (const set of named) {
+    const unset = set.filter((o) => !isSet(o));
+    if (unset.length > 0 && unset.length < set.length) out.push({ path, message: `env vars ${unset.map((o) => k.auth[o]).join(", ")} are not set (${set.filter(isSet).map((o) => k.auth[o]).join(", ")} is)` });
+  }
+  if (!named.some((set) => set.every(isSet))) {
+    out.push({ path, message: `env vars not set: set ${named.filter((s) => s.length).map((s) => s.map((o) => k.auth[o]).join(" and ")).join(", or ")}` });
+  }
+  return out;
+}
+
+/** Env var names an enabled connector or output needs, with where they are named. Live follows isLive (config or env). */
+export function requiredEnv(c: SpendConfig, env: Record<string, string | undefined>): { name: string; path: string; required: boolean }[] {
+  const out: { name: string; path: string; required: boolean }[] = [{ name: c.storage.database_url_env, path: "storage.database_url_env", required: true }];
+  for (const k of c.connectors) {
+    if (!k.enabled) continue;
+    for (const cred of k.connector.describe.credentials) {
+      const name = k.auth[cred.option];
+      if (name) out.push({ name, path: `connectors.${k.id}.auth.${cred.option}`, required: cred.required });
+    }
+  }
+  if (isLive(c, env)) {
+    for (const [ch, v] of Object.entries(c.outputs.slack.channels)) out.push({ name: v.webhook_env, path: `outputs.slack.channels.${ch}.webhook_env`, required: true });
+    if (usesNotion(c)) out.push({ name: c.outputs.notion.token_env, path: "outputs.notion.token_env", required: true });
+    if (c.outputs.heartbeat.url_env) out.push({ name: c.outputs.heartbeat.url_env, path: "outputs.heartbeat.url_env", required: true });
+  }
+  return out;
+}
+
+/** Issues for env vars that are named but not set. Values are never returned. */
+export function checkEnv(c: SpendConfig, env: Record<string, string | undefined>): Issue[] {
+  const missing = requiredEnv(c, env)
+    .filter((r) => r.required && !env[r.name]?.trim())
+    .map((r) => ({ path: r.path, message: `env var ${r.name} is not set` }));
+  return [...missing, ...c.connectors.filter((k) => k.enabled).flatMap((k) => credentialSetEnvIssues(k, env))];
+}
+
+/** The web.auth keys that name env vars. */
+const WEB_AUTH_ENV_KEYS = ["client_id_env", "client_secret_env", "session_secret_env"] as const;
+
+/** "NAME (set)" or "NAME (not set)": an env var name with its status, never its value. */
+const envStatus = (name: string, env: Record<string, string | undefined>) => `${name} (${env[name] ? "set" : "not set"})`;
+
+/** Issues for the web command's login: its env vars set, and the session secret long enough. Values are never returned. */
+export function checkWebEnv(c: SpendConfig, env: Record<string, string | undefined>): Issue[] {
+  const a = c.web.auth;
+  if (!a) return [];
+  const out: Issue[] = [];
+  for (const key of WEB_AUTH_ENV_KEYS) {
+    if (!env[a[key]]?.trim()) out.push({ path: `web.auth.${key}`, message: `env var ${a[key]} is not set` });
+  }
+  const secret = env[a.session_secret_env]?.trim();
+  if (secret && secret.length < MIN_SESSION_SECRET_LENGTH) out.push({ path: "web.auth.session_secret_env", message: `env var ${a.session_secret_env} must be at least ${MIN_SESSION_SECRET_LENGTH} characters` });
+  return out;
+}
+
+/** Shortest push ingest key the web command accepts. */
+export const MIN_PUSH_KEY_LENGTH = 32;
+
+/** The enabled push sources (Connector.receive): the web service takes their pushes. */
+export const pushConnectors = (c: SpendConfig): ConnectorConfig[] => c.connectors.filter((k) => k.enabled && k.connector.receive);
+
+/**
+ * Why a push source cannot take pushes on this web service (its ingest key, at least 32 characters, or its database
+ * login is not set), or null when it can. Never a refusal to start: the web serves everything else and answers the
+ * source's path 503 (receive.ts pushDisabled). Values are never returned.
+ */
+export function pushEnvProblem(k: ConnectorConfig, env: Record<string, string | undefined>): string | null {
+  const rx = k.connector.receive;
+  if (!rx) return "not a push source";
+  const unset = [rx.keyOption, rx.databaseOption].map((o) => k.auth[o] ?? o).filter((name) => !env[name]?.trim());
+  if (unset.length) return `env vars not set: ${unset.join(", ")}`;
+  const name = k.auth[rx.keyOption] ?? rx.keyOption;
+  if ((env[name]?.trim() ?? "").length < MIN_PUSH_KEY_LENGTH) return `env var ${name} must be at least ${MIN_PUSH_KEY_LENGTH} characters`;
+  return null;
+}
+
+/** A push source's ingest key and database login, read from the env vars its auth block names. Call pushEnvProblem first. */
+export function pushSecrets(k: ConnectorConfig, env: Record<string, string | undefined>): { key: string; databaseUrl: string } {
+  const rx = k.connector.receive;
+  if (!rx) throw new Error(`connector ${k.id} does not receive pushes`);
+  return { key: env[k.auth[rx.keyOption] ?? ""]?.trim() ?? "", databaseUrl: env[k.auth[rx.databaseOption] ?? ""]?.trim() ?? "" };
+}
+
+/** The web login's secret values, read from the env vars web.auth names. Call checkWebEnv first. */
+export function webAuthSecrets(c: SpendConfig, env: Record<string, string | undefined>): { clientId: string; clientSecret: string; sessionSecret: string } {
+  const a = c.web.auth;
+  if (!a) throw new Error("web.auth is not configured");
+  const v = (name: string) => env[name]?.trim() ?? "";
+  return { clientId: v(a.client_id_env), clientSecret: v(a.client_secret_env), sessionSecret: v(a.session_secret_env) };
+}
+
+/** true when any Notion output is configured (the spend page, alerts database, service pages or the runway history). */
+export function usesNotion(c: SpendConfig): boolean {
+  const n = c.outputs.notion;
+  return Boolean(n.spend_page_id || n.alerts_database_id || n.history_database_id || Object.keys(n.service_pages).length);
+}
+
+/** Credential values for one connector, by auth option key. Missing ones are left out. */
+export function connectorSecrets(k: ConnectorConfig, env: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [opt, name] of Object.entries(k.auth)) {
+    const v = env[name]?.trim();
+    if (v) out[opt] = v;
+  }
+  return out;
+}
+
+export function configPath(env: Record<string, string | undefined>): string {
+  return env.HIGHWATER_CONFIG?.trim() || DEFAULT_CONFIG_PATH;
+}
+
+export async function loadConfig(path: string): Promise<SpendConfig> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (e) {
+    const code = (e as { code?: unknown }).code;
+    throw new ConfigError([{ path: "(file)", message: `cannot read ${path}${typeof code === "string" ? ` (${code})` : ""}` }]);
+  }
+  return parseConfig(text);
+}
+
+/** DRY-RUN unless the config or env says live. */
+export function isLive(c: SpendConfig, env: Record<string, string | undefined>): boolean {
+  if (env.HIGHWATER_DRY_RUN === "true") return false;
+  return c.alerts.live || env.HIGHWATER_LIVE === "true";
+}
+
+/** The resolved config with defaults filled in, for `config print`. Holds env var names only, never values. */
+export function printable(c: SpendConfig, env: Record<string, string | undefined>): Record<string, unknown> {
+  return {
+    version: c.version,
+    org: c.org,
+    storage: { ...c.storage, set: Boolean(env[c.storage.database_url_env]) },
+    collect: c.collect,
+    connectors: Object.fromEntries(
+      c.connectors.map((k) => [
+        k.id,
+        {
+          type: k.type,
+          enabled: k.enabled,
+          every_hours: k.everyHours,
+          settle_days: k.settleDays,
+          ...(k.options as object),
+          auth: Object.fromEntries(Object.entries(k.auth).map(([o, name]) => [o, envStatus(name, env)])),
+        },
+      ]),
+    ),
+    services: Object.fromEntries(c.services.map(({ id, ...s }) => [id, s])),
+    categories: Object.fromEntries(c.categories.map((x) => [x.id, { name: x.name, group: x.group, builtin: x.builtin }])),
+    people: Object.fromEntries(Object.entries(c.people).map(([id, p]) => [id, { name: p.name, team: p.team, slack_id: p.slack_id ? "(set)" : null }])),
+    contributors: c.contributors,
+    budgets: c.budgets,
+    checks: c.checks,
+    alerts: { ...c.alerts, live: isLive(c, env) },
+    outputs: c.outputs,
+    fx: c.fx,
+    web: {
+      public_url: c.web.public_url,
+      auth: c.web.auth && {
+        ...c.web.auth,
+        ...Object.fromEntries(WEB_AUTH_ENV_KEYS.map((k) => [k, envStatus(c.web.auth?.[k] ?? "", env)])),
+      },
+    },
+  };
+}
+
+export { ConfigError, type Issue, type Schema };

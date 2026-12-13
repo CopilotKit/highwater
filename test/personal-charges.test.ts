@@ -1,0 +1,302 @@
+/**
+ * Personal-looking card charges: the personal rules and their allow-list (classify.ts), who holds each card (a
+ * configured owner, else the Brex user), and the overview's last section, which lists the charges of the month shown,
+ * by cardholder, and appears on no other page. The section is read over real HTTP behind the real login gate from a
+ * real local Postgres seeded with SYNTHETIC charges through a read-only login.
+ */
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { brex, cardInfo, toBrexFacts, type BrexOptions } from "../src/connectors/brex/index.ts";
+import { classifyCharge, PERSONAL_REASON, type ClassifyOptions } from "../src/connectors/spend-source/classify.ts";
+import type { FetchLike } from "../src/types.ts";
+import { parseConfig } from "../src/config/index.ts";
+import { personalByHolder } from "../src/dashboard/v2/model.ts";
+import { connect, migrate, upsertHeldCharges, type Db } from "../src/db.ts";
+import { localToday } from "../src/local-day.ts";
+import type { HeldChargeInput } from "../src/connectors/types.ts";
+import { addDays, isoDay } from "../src/time.ts";
+import { DASH_YAML, seedDashboard } from "./dashboard-seed.ts";
+import { refuseUnlessTestDatabase } from "./helpers.ts";
+import { app, cookieHeader, cookiesOf, fakeIssuer, get, login, SESSION, type FakeIssuer } from "./web-helpers.ts";
+
+const personal: ClassifyOptions["personal"] = {
+  rules: [
+    { label: "drugstore", mcc: ["5912"], match: "^cvs|walgreens" },
+    { label: "groceries", mcc: ["5411"], match: "trader joe|whole foods" },
+    { label: "barber or beauty", mcc: ["7230"], match: null },
+  ],
+  allow: [{ note: "groceries for offsites", match: null, card: "offsite", mcc: ["5411"] }],
+};
+const rules: ClassifyOptions = {
+  merchants: [{ match: "^vercel", card: null, service: "vercel", items: [] }],
+  exclude: [{ reason: "meals", match: null, card: null, mcc: ["5411", "5812"] }],
+  personal,
+};
+const charge = (descriptor: string, mcc: string | null, cardName: string | null = "9999") => ({ descriptor, merchantName: "", mcc, cardName });
+
+describe("personal-looking rules", () => {
+  it("flags a drugstore by its code, a grocer by its name, and says why", () => {
+    assert.deepEqual(classifyCharge(charge("CVS/PHARMACY #01234", "5912"), rules), { disposition: "excluded", reason: PERSONAL_REASON, detail: "drugstore (MCC 5912)" });
+    assert.deepEqual(classifyCharge(charge("TRADER JOE S #123", null), rules), { disposition: "excluded", reason: PERSONAL_REASON, detail: "groceries (merchant)" });
+    assert.deepEqual(classifyCharge(charge("CORNER BARBER", "7230"), rules), { disposition: "excluded", reason: PERSONAL_REASON, detail: "barber or beauty (MCC 7230)" });
+  });
+
+  it("an allow-list exception clears a business use: groceries on an offsite card are meals, not personal", () => {
+    assert.deepEqual(classifyCharge(charge("TRADER JOE S #123", "5411", "Paris Offsite"), rules), { disposition: "excluded", reason: "meals" });
+    // The same grocer on another card is still flagged.
+    assert.equal((classifyCharge(charge("TRADER JOE S #123", "5411", "5858"), rules) as { reason: string }).reason, PERSONAL_REASON);
+  });
+
+  it("a merchant rule (a service) wins over the personal rules; without personal rules nothing is flagged", () => {
+    assert.equal(classifyCharge(charge("VERCEL INC.", "5912"), rules).disposition, "service");
+    assert.deepEqual(classifyCharge(charge("CVS/PHARMACY #01234", "5912"), { ...rules, personal: undefined }), { disposition: "unclassified" });
+  });
+
+  it("the config refuses an allow exception with no condition (it would clear every flagged charge)", () => {
+    const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  cards2:\n    type: brex\n    auth: { token_env: T }\n    personal:\n      rules: [{ label: drugstore, mcc: ['5912'] }]\n      allow: [{ note: everything }]\n");
+    assert.throws(() => parseConfig(yaml), /allow\[0\].*needs at least one of match, card, mcc/s);
+  });
+});
+
+describe("cardholders", () => {
+  const cards = [
+    { id: "c1", last_four: "4242", card_name: "", owner: { type: "USER", user_id: "cuuser_a" } },
+    { id: "c2", last_four: "5858", owner: { type: "USER", user_id: "cuuser_b" } },
+    { id: "c3", last_four: "1111", card_name: "Design", owner: { type: "USER", user_id: "cuuser_a" } },
+    { id: "c4", last_four: "4444", card_name: "Lunch", owner: { type: "USER", user_id: "cuuser_c" } },
+  ];
+  const users = [
+    { id: "cuuser_a", first_name: "Ada", last_name: "Lovelace" },
+    { id: "cuuser_c", first_name: "Grace", last_name: "Hopper" },
+  ];
+
+  it("names each card's holder: a configured last four, else a configured user, else the Brex user, else unknown", () => {
+    const info = cardInfo(cards, users, { "4242": "Configured Person", cuuser_b: "Bea User" });
+    assert.deepEqual(info.get("c1"), { name: "4242", last4: "4242", holder: "Configured Person" });
+    assert.deepEqual(info.get("c2"), { name: "5858", last4: "5858", holder: "Bea User" });
+    assert.deepEqual(info.get("c3"), { name: "Design", last4: "1111", holder: "Ada Lovelace" });
+    assert.equal(cardInfo(cards, [], {}).get("c4")?.holder, null, "no users readable and no config: unknown");
+  });
+
+  it("held charges carry the card's last four, its holder and why it was flagged; unknown holders group by card", () => {
+    const o: BrexOptions = { merchants: [], exclude: [], personal, auth: { token_env: "T" } };
+    const info = cardInfo(cards, users, {});
+    const { held } = toBrexFacts(
+      [
+        { id: "t1", card_id: "c1", amount: { amount: 419, currency: "USD" }, posted_at_date: "2026-12-02", type: "PURCHASE", merchant: { raw_descriptor: "CVS/PHARMACY #01234", mcc: "5912" } },
+        { id: "t2", card_id: "c2", amount: { amount: 9612, currency: "USD" }, posted_at_date: "2026-11-20", type: "PURCHASE", merchant: { raw_descriptor: "TRADER JOE S #123", mcc: "5411" } },
+      ],
+      o,
+      info,
+    );
+    assert.deepEqual(
+      held.map((h) => [h.reason, h.detail, h.cardLast4, h.cardholder, h.card]),
+      [
+        [PERSONAL_REASON, "drugstore (MCC 5912)", "4242", "Ada Lovelace", "4242"],
+        [PERSONAL_REASON, "groceries (MCC 5411)", "5858", null, "5858"],
+      ],
+    );
+    const groups = personalByHolder(held.map((h) => ({ day: h.date, merchant: h.merchant, amount: h.amount, card: h.card, cardLast4: h.cardLast4 ?? null, cardholder: h.cardholder ?? null, detail: h.detail ?? null })));
+    assert.deepEqual(groups.map((g) => [g.holder, g.known, g.total]), [["unknown (card ••5858)", false, 96.12], ["Ada Lovelace", true, 4.19]]);
+  });
+
+  it("collect reads Brex users for holders; a token without users.readonly falls back to card_owners and says so", async () => {
+    const respond = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+    const run = async (usersStatus: number) => {
+      const logs: Record<string, unknown>[] = [];
+      const fetchImpl: FetchLike = async (url) => {
+        const u = new URL(url);
+        if (u.pathname === "/v2/cards") return respond(200, { items: cards, next_cursor: null });
+        if (u.pathname === "/v2/users") return usersStatus === 200 ? respond(200, { items: users, next_cursor: null }) : respond(usersStatus, { message: "forbidden" });
+        if (u.pathname === "/v2/transactions/card/primary")
+          return respond(200, { items: [{ id: "t1", card_id: "c3", amount: { amount: 1450, currency: "USD" }, posted_at_date: "2026-12-02", type: "PURCHASE", merchant: { raw_descriptor: "CVS/PHARMACY", mcc: "5912" } }], next_cursor: null });
+        if (u.pathname === "/v1/expenses") return respond(200, { items: [], next_cursor: null });
+        return respond(404, {});
+      };
+      const out = await brex.collect!({ id: "cards", options: { merchants: [], exclude: [], personal, card_owners: { "4242": "Configured Person" }, auth: { token_env: "T" } }, secrets: { token_env: "t" }, window: { from: "2026-12-01", to: "2026-12-12", backfill: false }, now: new Date(), fetchImpl, log: (m) => logs.push(m) });
+      return { out, logs };
+    };
+    const ok = await run(200);
+    assert.equal(ok.out.held[0].cardholder, "Ada Lovelace");
+    assert.ok(ok.logs.some((l) => l.event === "brex_users_read" && l.users === 2));
+    assert.deepEqual(ok.logs.find((l) => l.event === "brex_classified")?.personal, { "Ada Lovelace": 1 });
+    const denied = await run(403);
+    assert.equal(denied.out.held[0].cardholder, null, "no users scope: the Design card's holder is unknown");
+    assert.ok(denied.logs.some((l) => l.event === "brex_users_unreadable" && l.status === 403));
+    assert.ok(denied.logs.some((l) => l.event === "brex_cardholders" && l.known === 1), "only the configured 4242 is known");
+  });
+});
+
+const URL_ = process.env.TEST_DATABASE_URL;
+const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+const RO_ROLE = "highwater_personal_ro_test";
+const RO_PASSWORD = "placeholder-ro-password";
+const TZ = "America/Los_Angeles";
+/** The synthetic set, with one charge reviewed as business. */
+const REVIEWED_YAML = DASH_YAML.replace(`cards: { type: brex, merchants: [{ match: "example hosting", service: hosting }] }`, `cards: { type: brex, merchants: [{ match: "example hosting", service: hosting }], reviewed_charges: [{ id: p6, verdict: business, category: gifts and rewards, note: a reward }] }`);
+
+describe("the overview's personal-looking charges", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let issuer: FakeIssuer;
+  let a: Awaited<ReturnType<typeof app>>;
+  let admin: Db;
+  let cookie = "";
+  const now = new Date();
+  const today = isoDay(now);
+  const m0 = `${localToday(now, TZ).slice(0, 7)}-01`;
+  const m1 = `${addDays(m0, -1).slice(0, 7)}-01`;
+  const held = (id: string, date: string, merchant: string, amount: number, last4: string, holder: string | null, detail: string, card: string = last4): HeldChargeInput => ({
+    externalId: id,
+    date,
+    merchant,
+    mcc: null,
+    card,
+    amount,
+    currency: "USD",
+    disposition: "excluded",
+    reason: PERSONAL_REASON,
+    detail,
+    cardLast4: last4,
+    cardholder: holder,
+  });
+
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    admin = connect(URL_!);
+    await admin.query("drop schema if exists public cascade; create schema public");
+    await migrate(admin, MIGRATIONS);
+    await admin.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = '${RO_ROLE}') then create role ${RO_ROLE} login password '${RO_PASSWORD}'; end if; end $$`);
+    await admin.query(`grant usage on schema public to ${RO_ROLE}; grant select on all tables in schema public to ${RO_ROLE}`);
+    await seedDashboard(admin, parseConfig(DASH_YAML), today, now);
+    await upsertHeldCharges(admin, "cards", [
+      // This month: one known holder with two charges, one unknown card.
+      held("p1", m0, "CVS/PHARMACY #01234", 4.19, "4242", "Ada Lovelace", "drugstore (MCC 5912)"),
+      held("p2", m0, "CORNER BARBER", 72, "1111", "Ada Lovelace", "barber or beauty (MCC 7230)", "Design"),
+      held("p3", m0, "TRADER JOE S #123", 96.12, "5858", null, "groceries (MCC 5411)"),
+      // Last month: a different holder only.
+      held("p4", addDays(m1, 4), "CIGAR SHOP", 318.20, "5555", "Grace Hopper", "tobacco (MCC 5993)"),
+      // Not personal-looking: never listed.
+      { ...held("p5", m0, "WEWORK", 900, "7777", "Ada Lovelace", ""), reason: "coworking and rent" },
+      // Reviewed as business: counted under the section, never listed in it.
+      { ...held("p6", m0, "CIGAR SHOP", 50, "4242", "Ada Lovelace", "reviewed: a reward"), reason: "gifts and rewards" },
+    ]);
+    const ro = new URL(URL_!);
+    ro.username = RO_ROLE;
+    ro.password = RO_PASSWORD;
+    issuer = await fakeIssuer();
+    a = await app(issuer, { dbUrl: ro.toString(), yaml: REVIEWED_YAML });
+    const { res } = await login(a);
+    cookie = cookieHeader({ [SESSION]: cookiesOf(res)[SESSION] });
+  });
+  after(async () => {
+    await a?.close();
+    issuer?.server.close();
+    await admin?.end();
+  });
+
+  const page = async (path: string) => {
+    const res = await get(`${a.url}${path}`, cookie);
+    return { status: res.status, body: await res.text() };
+  };
+  const section = (body: string) => {
+    const i = body.indexOf('id="pc"');
+    assert.ok(i > 0, "the section is on the page");
+    return body.slice(i);
+  };
+
+  it("P1: the current month lists its charges by cardholder, biggest total first, with subtotals, card and reason", async () => {
+    const o = await page("/");
+    assert.equal(o.status, 200);
+    const s = section(o.body);
+    assert.match(s, /<h2>Personal-looking charges, [^<]*<\/h2>/);
+    const unknown = s.indexOf("<b>unknown (card ••5858)</b>");
+    const ada = s.indexOf("<b>Ada Lovelace</b>");
+    assert.ok(unknown > 0 && ada > unknown, "unknown ($96.12) above Ada ($76.19)");
+    assert.ok(s.includes('data-personal-total="76.19"') && s.includes('data-personal-total="96.12"'), "per-person subtotals");
+    assert.ok(s.includes("••1111 Design"), "card: last four and name");
+    assert.ok(s.includes("drugstore (MCC 5912)") && s.includes("CORNER BARBER"));
+    assert.ok(!s.includes("CIGAR SHOP"), "last month's charge is not in this month");
+    assert.ok(!s.includes("WEWORK"), "other exclusions are not personal-looking");
+    assert.ok(!s.includes("CIGAR SHOP"), "a reviewed business charge is not listed");
+    assert.match(s, /data-reviewed="1">1 charge in [A-Z][a-z]{2} 1–\d+ reviewed as business/);
+    assert.ok(o.body.lastIndexOf('<div class="card"') <= o.body.indexOf('id="pc"') - '<div class="card" '.length, "it is the page's last card");
+  });
+
+  it("P2: ?month= shows that month's charges only", async () => {
+    const s = section((await page(`/?month=${m1.slice(0, 7)}`)).body);
+    assert.ok(s.includes("<b>Grace Hopper</b>") && s.includes("CIGAR SHOP"));
+    assert.ok(!s.includes("CVS/PHARMACY"), "this month's charges are not in last month");
+  });
+
+  it("P3: a month with none says so; sorting by name keeps holders together", async () => {
+    await admin.query("delete from held_charge where external_id = 'p4'");
+    const empty = section((await page(`/?month=${m1.slice(0, 7)}`)).body);
+    assert.match(empty, /No personal-looking charges in [A-Z][a-z]{2} 1–\d+\./);
+    const byName = section((await page("/?pc_sort=name")).body);
+    assert.ok(byName.indexOf("<b>Ada Lovelace</b>") < byName.indexOf("<b>unknown (card ••5858)</b>"), "A–Z");
+  });
+
+  it("P4: only on the overview", async () => {
+    for (const path of ["/service?id=ci-runner", "/contributors?service=ci-runner", "/alerts"]) {
+      const o = await page(path);
+      assert.equal(o.status, 200, path);
+      assert.ok(!o.body.includes("Personal-looking charges") && !o.body.includes('id="pc"'), `${path} has no personal section`);
+    }
+  });
+});
+
+describe("a delivery service is company lunches (allow by merchant, then meals)", () => {
+  // As the deploy config has it: DoorDash orders are team meals, never personal-looking, even from a pharmacy.
+  const o: ClassifyOptions = {
+    merchants: [],
+    exclude: [
+      { reason: "meals", match: "doordash|^dd \\*", card: null, mcc: [] },
+      { reason: "meals", match: null, card: null, mcc: ["5811-5814"] },
+      { reason: "personal services", match: null, card: null, mcc: ["5912"] },
+    ],
+    personal: { rules: [{ label: "drugstore", mcc: ["5912"], match: "^cvs|walgreens" }], allow: [{ note: "DoorDash is company lunches", match: "doordash|^dd \\*", card: null, mcc: [] }] },
+  };
+  const card = "Alex Example's Employee Card";
+
+  it("DD *DOORDASH CVS on an employee card is meals, not personal-looking; a plain CVS/PHARMACY still is", () => {
+    for (const mcc of ["5912", "5812"]) {
+      assert.deepEqual(classifyCharge({ descriptor: "DD *DOORDASH CVS", merchantName: "", mcc, cardName: card, amount: 9.87 }, o), { disposition: "excluded", reason: "meals" }, `MCC ${mcc}`);
+    }
+    assert.deepEqual(classifyCharge({ descriptor: "DOORDASH*SWEETGREEN", merchantName: "", mcc: "5814", cardName: card, amount: 30 }, o), { disposition: "excluded", reason: "meals" });
+    assert.deepEqual(classifyCharge({ descriptor: "CVS/PHARMACY #03210", merchantName: "", mcc: "5912", cardName: card, amount: 4.19 }, o), { disposition: "excluded", reason: PERSONAL_REASON, detail: "drugstore (MCC 5912)" });
+  });
+});
+
+describe("reviewed charges (one transaction's answer, by its card vendor id)", () => {
+  const o: BrexOptions = {
+    merchants: [],
+    exclude: [],
+    personal: { rules: [{ label: "tobacco", mcc: ["5993"], match: "cigar" }], allow: [] },
+    reviewed_charges: [{ id: "tx_reviewed", verdict: "business", category: "gifts and rewards", note: "a milestone reward" }],
+    auth: { token_env: "T" },
+  };
+  const cards = new Map([["c1", { name: "1234", last4: "1234", holder: "Alex Example" }]]);
+  const cigar = (id: string, day: string) => ({ id, card_id: "c1", amount: { amount: 31820, currency: "USD" }, posted_at_date: day, type: "PURCHASE", merchant: { raw_descriptor: "CIGARS", mcc: "5993" } });
+
+  it("the reviewed charge is business (gifts and rewards); another charge at the same merchant is still flagged", () => {
+    const { held, counts } = toBrexFacts([cigar("tx_reviewed", "2026-11-14"), cigar("tx_next", "2026-12-20")], o, cards);
+    assert.deepEqual(
+      held.map((h) => [h.externalId, h.reason, h.detail]),
+      [
+        ["tx_reviewed", "gifts and rewards", "reviewed: a milestone reward"],
+        ["tx_next", PERSONAL_REASON, "tobacco (MCC 5993)"],
+      ],
+    );
+    assert.deepEqual(counts.reviewed, { business: 1 });
+    assert.deepEqual(counts.personal, { "Alex Example": 1 });
+  });
+
+  it("a personal verdict flags a charge no rule would; a business verdict needs a category", () => {
+    const rules: ClassifyOptions = { merchants: [{ match: "^vercel", card: null, service: "vercel", items: [] }], exclude: [], reviewed: [{ id: "t9", verdict: "personal", category: null, note: "a personal plan" }] };
+    assert.deepEqual(classifyCharge({ id: "t9", descriptor: "VERCEL INC.", merchantName: "", mcc: "7372", cardName: "1234" }, rules), { disposition: "excluded", reason: PERSONAL_REASON, detail: "reviewed: a personal plan" });
+    assert.equal(classifyCharge({ id: "t10", descriptor: "VERCEL INC.", merchantName: "", mcc: "7372", cardName: "1234" }, rules).disposition, "service");
+    const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  cards2:\n    type: brex\n    auth: { token_env: T }\n    reviewed_charges: [{ id: t1, verdict: business, note: no category }]\n");
+    assert.throws(() => parseConfig(yaml), /reviewed_charges\[0\].*needs a category/s);
+  });
+});

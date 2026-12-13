@@ -1,0 +1,156 @@
+# Deploying highwater
+
+highwater is one image with several commands. A deployment has three parts:
+
+| Part | Command | How it runs |
+|---|---|---|
+| Collector | `collect` | Once an hour (cron), runs once and exits. Migrates the database first |
+| Web | `web` | Long-running. `/livez` (process up) and `/healthz` (data fresh) stay open; everything else is behind sign-in |
+| Database | | Postgres 16 or later |
+
+Optional: `runway` (the AI key runway monitor) on its own schedule.
+
+## Your config, outside the image
+
+The image holds no company config. Give it yours in one of two ways:
+
+- **Mount it** and point `HIGHWATER_CONFIG` at it:
+  ```sh
+  docker run --rm --env-file .env -v /srv/highwater:/config:ro -e HIGHWATER_CONFIG=/config/highwater.yaml highwater collect
+  ```
+- **Bake it** into your own image on top of this one (a private repository holds the config; this repository holds the code):
+  ```dockerfile
+  FROM ghcr.io/<you>/highwater:<version> AS engine   # or build this repository at a pinned commit
+  FROM node:22-slim
+  WORKDIR /app
+  ENV NODE_ENV=production HIGHWATER_CONFIG=/app/config/highwater.yaml
+  COPY --from=engine /app/dist ./dist
+  COPY config/highwater.yaml ./config/highwater.yaml
+  RUN node dist/highwater.mjs config check --no-env   # fail the build on a bad config
+  USER node
+  ENTRYPOINT ["node", "dist/highwater.mjs"]
+  CMD ["collect"]
+  ```
+
+Secrets are environment variables. The config names them (`token_env: BREX_TOKEN`); it never holds a value.
+
+## Database logins
+
+Use three logins, so each service can do only what it needs:
+
+- **Collector**: owner of the schema (runs migrations, writes facts and alerts).
+- **Web**: read-only.
+  ```sql
+  create role highwater_ro login password '<generate>';
+  grant connect on database <db> to highwater_ro;
+  grant usage on schema public to highwater_ro;
+  grant select on all tables in schema public to highwater_ro;
+  alter default privileges in schema public grant select on tables to highwater_ro;
+  ```
+- **Push ingest** (only if you use a push source such as `claude-code`): `OTLP_DATABASE_URL` on the web service, plus `HIGHWATER_OTLP_KEY` (the bearer key senders use). Row-level security keeps this login to its own connector's rows. Run after the collector has migrated:
+  ```sql
+  create role highwater_push login password '<generate>';
+  grant connect on database <db> to highwater_push;
+  grant usage on schema public to highwater_push;
+  grant select, insert, update on raw_record, push_state, reported_usage to highwater_push;
+  -- Row-level security: the push login sees and writes its own connector's rows only. Everyone else as before.
+  alter table raw_record enable row level security;      create policy everyone on raw_record using (true) with check (true);
+  alter table push_state enable row level security;      create policy everyone on push_state using (true) with check (true);
+  alter table reported_usage enable row level security;  create policy everyone on reported_usage using (true) with check (true);
+  create policy push_only on raw_record as restrictive to highwater_push using (connector = 'claude-code') with check (connector = 'claude-code');
+  create policy push_only on push_state as restrictive to highwater_push using (connector = 'claude-code') with check (connector = 'claude-code');
+  create policy push_only on reported_usage as restrictive to highwater_push using (connector = 'claude-code') with check (connector = 'claude-code');
+  ```
+
+
+The web service runs `node dist/schema-check.mjs` before it starts: it waits until the collector has applied every migration in the image.
+
+## Sign-in
+
+Set `web.auth` before the web service gets a public address. Without it, `web` listens on 127.0.0.1 and answers only the health checks. Register `<web.public_url>/auth/callback` as the redirect URI with your OpenID Connect provider, and set the client id, client secret and session secret env vars that `web.auth` names. Details: "Web login" in [reference.md](reference.md).
+
+## Going live
+
+Alerts start in dry run: every message goes to the log as `message_not_sent`. When the dry-run messages look right, set `alerts.live: true` (or `HIGHWATER_LIVE=true` on the collector). The first live run posts one summary of the alerts already open instead of one post each.
+
+## Monitoring
+
+- Point an uptime checker at `/healthz` on the web service: it fails when data is stale.
+- Set `outputs.heartbeat.url_env` to a heartbeat URL (Better Stack, Healthchecks.io and similar): the collector pings it after each good live run.
+- Every service logs one JSON object per line. The events are listed under "Logs" below.
+
+## Credentials and minimum scopes
+
+Give each connector the narrowest read-only access its vendor offers. The config names the env var; the value lives in your secret store.
+
+| Connector | Minimum access |
+|---|---|
+| `github` | A GitHub App installed on the organization with Organization > Administration (read), or a fine-grained token of a bot account with the same |
+| `aws-cost-explorer` | An IAM user or role allowed `ce:GetCostAndUsage` only |
+| `depot` | An organization API token (Depot has no read-only scope; rotate it) |
+| `brex` | A user token with `cards.readonly`, `transactions.card.readonly`, `users.readonly`, `expenses.card.readonly` |
+| `billing-mail` | An internal OAuth client and refresh token for the billing mailbox, scope `gmail.readonly` |
+| `openai`, `anthropic`, `openrouter` | The vendor's admin or management key (read usage and keys) |
+| Slack output | An incoming webhook per channel |
+| Notion output | An internal integration shared only with the spend page and its alerts database |
+
+## Railway (one worked example)
+
+1. Create a project with a Postgres service.
+2. **Collector**: a service from your repository (or this one plus your config), Dockerfile build, cron schedule `5 * * * *`, start command `node dist/highwater.mjs collect`, pre-deploy command `node dist/highwater.mjs migrate`, restart policy "never". Variables: `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HIGHWATER_CONFIG`, and each connector's token.
+3. **Web**: another service from the same source, start command `node dist/highwater.mjs web`, pre-deploy command `node dist/schema-check.mjs`, health check path `/livez`. Variables: `DATABASE_URL` (the read-only login), the sign-in variables. Railway sets `PORT`.
+4. Add the custom domain to the web service only after sign-in works on its Railway domain.
+
+Railway config-as-code files for both services:
+
+```json
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": { "builder": "DOCKERFILE", "dockerfilePath": "Dockerfile" },
+  "deploy": { "cronSchedule": "5 * * * *", "startCommand": "node dist/highwater.mjs collect", "preDeployCommand": ["node dist/highwater.mjs migrate"], "restartPolicyType": "NEVER" }
+}
+```
+
+```json
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": { "builder": "DOCKERFILE", "dockerfilePath": "Dockerfile" },
+  "deploy": {
+    "startCommand": "node dist/highwater.mjs web",
+    "preDeployCommand": ["node dist/schema-check.mjs"],
+    "healthcheckPath": "/livez",
+    "restartPolicyType": "ON_FAILURE"
+  }
+}
+```
+
+## Backups
+
+Back up the database the way your platform offers, and test a restore into a scratch database: compare `count(*)` and `sum(net_amount)` of `spend_fact` and the newest `schema_migrations` version with the live database.
+
+## Logs
+
+Every service logs one JSON object per line. Search for `"event":"<name>"` in your log tool. Secret values are never logged.
+
+| Event | When | Key fields |
+|---|---|---|
+| `run_start` | Start of `collect` and `runway` | `cmd`, `live`, `live_source`, `connectors_enabled`, `outputs`, `notion`, `heartbeat` |
+| `migrated` | After migrations run (`migrate`, `collect`, `runway`) | `applied`, `ms` |
+| `source_read` / `source_failed` | Each connector read in `collect` | `connector`, `from`, `to`, `backfill`, `inserted`, `updated`, `revised`, `removed`, `rejected`, `unreadable`, `duration_ms`; `error`, `name`, `code` on failure |
+| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
+| `http_retry` | Before each retry of a vendor, Slack or Notion request (429, 5xx, network error) | `source`, `path` (a Slack post names the channel, never the webhook), `status`, `attempt`, `wait_ms` |
+| `window_zeroing_skipped` | A read was not complete (unreadable rows, or refused facts): stored facts in its window are kept, not zeroed | `connector`, `window`, `reason`, `unreadable` or `rejected` |
+| `facts_written` | Each batch of spend facts stored | `connector`, `rows`, `inserted`, `updated`, `revised`, `removed`, `outcome` (commit or rollback) |
+| `alert_transition` | An alert changes state or sends a notice | `id`, `key`, `from`, `to`, `notice`, `reason` |
+| `go_live_decision` / `go_live_preview` / `go_live_posted` / `go_live_post_failed` | Each run until the first live run has posted its go-live summary: how many open alerts the summary covers; a dry run logs the summary (`message_not_sent`) as a preview | `live`, `quiet`, `open`, `channels`, `error` |
+| `delivery_markers_cleared` | An alert's close is stored: which channels got its notices is forgotten, so the same key can post again | `id`, `key`, `markers` |
+| `db_pool_error` | An idle database connection dropped (logged, not a crash) | `name`, `code` |
+| `alert_post_failed` / `alert_not_sent` | A notice did not reach every channel, or a live run has no channel for it | `alert`, `notice`, `failed` or `reason` |
+| `slack_post` | Each Slack post, after its retries | `channel`, `ok`, `status`, `ms` |
+| `message_not_sent` / `dry_run_message` | A message a live run would post (`collect` / `runway`) | the message |
+| `collect_done` / `runway_done` | End of a run | `good` (false when any due source failed or a post failed), `heartbeat`; `collect_done` adds `live`, per-source results and alert counts |
+| `schema_pending` / `schema_checked` | Web pre-deploy schema check | `pending`; `current` |
+| `push_endpoint` / `push_disabled` / `push_request` | A push source's endpoint at web start (or why it is off: env vars not set); each push it gets | `connector`, `path`; `status`, `outcome` (stored, duplicate, unauthorized, rate_limited, too_large, not_accepted, bad_request, store_failed), counts, `ms` (never the key, never a person) |
+| `claude_code_derived` / `reported_written` | Claude Code pushes summed (each push; rederive) | `pushes`, `rows`, `people` (a count), `models` |
+| `web_claude_code` / `claude_code_over_billed` | The Claude Team page's Claude Code section; reported cost above the billed extra usage | `reported`, `billed`, `unattributed`, `admin`; `over` |
+

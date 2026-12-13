@@ -1,0 +1,251 @@
+import type { SpendConfig } from "../config/index.ts";
+import type { RunInfo } from "../db.ts";
+import { localDayLabels, localDays, localToday } from "../local-day.ts";
+import { addDays, fmtLocal } from "../time.ts";
+import { Level, LEVEL_NAMES, type LevelValue } from "../types.ts";
+import { isOpen, UNSEEN_CHECK, type AlertRow, type PlannedAlert } from "./alerts.ts";
+import type { DayEval } from "./checks.ts";
+import { lastMonthTotal, monthProjection, monthToDate, scopeBilling, sumWindow, topOnDay, type SeriesSet } from "./series.ts";
+
+/** Money in words: whole dollars from $1,000 up, cents below. `cents`: always to the cent (an amount people look up). */
+export function money(n: number | null | undefined, currency = "USD", cents = false): string {
+  if (n == null || !Number.isFinite(n)) return "?";
+  const sym = currency === "USD" ? "$" : `${currency} `;
+  const abs = Math.abs(n);
+  const s = abs >= 1000 && !cents ? abs.toLocaleString("en-US", { maximumFractionDigits: 0 }) : abs.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${n < 0 ? "-" : ""}${sym}${s}`;
+}
+
+const CHECK_NAMES: Record<string, string> = {
+  spike: "Spike",
+  week_over_week: "Week over week",
+  month_pace: "Month running over",
+  budget: "Budget",
+  daily_budget: "Daily budget",
+  new_spender: "New spender",
+  payment_failed: "Payment problem",
+  card_limit: "Card near limit",
+  stale_source: "Stale source",
+  [UNSEEN_CHECK]: "Paying an account we can't see",
+};
+export const checkName = (c: string) => CHECK_NAMES[c] ?? c;
+
+/**
+ * An alert's title in Slack, Notion and the digest: the title its check wrote into the evidence (spend/unseen.ts), else
+ * the check's name and the scope.
+ */
+export function alertTitle(r: Pick<AlertRow, "check" | "scopeLabel" | "evidence">): string {
+  return typeof r.evidence.title === "string" && r.evidence.title ? r.evidence.title : `${checkName(r.check)}: ${r.scopeLabel}`;
+}
+
+/**
+ * "Notion Alerts", as a Slack link to the Alerts database when one is configured (its id, with or without
+ * dashes, is the page URL's last part); else, or when the id is not a Notion id, plain text. Every Slack
+ * message that names the database says it through this.
+ */
+export function notionAlertsLink(config: SpendConfig): string {
+  const id = config.outputs.notion.alerts_database_id?.replace(/-/g, "").toLowerCase();
+  return id && /^[0-9a-f]{32}$/.test(id) ? `<https://www.notion.so/${id}|Notion Alerts>` : "Notion Alerts";
+}
+
+export interface Route {
+  channels: string[];
+  mentions: string[];
+}
+
+/** First matching route wins; else the default route and the level's mentions (warn, urgent or critical). */
+export function routeFor(config: SpendConfig, a: { level: LevelValue; check: string; service: string | null; category: string | null }): Route {
+  const lvl = LEVEL_NAMES[a.level].toLowerCase();
+  for (const r of config.alerts.routes) {
+    const m = r.match;
+    if (m.level && m.level !== lvl) continue;
+    if (m.check && m.check !== a.check) continue;
+    if (m.service && m.service !== a.service) continue;
+    if (m.category && m.category !== a.category) continue;
+    return { channels: r.to.length ? r.to : config.alerts.default_route ? [config.alerts.default_route] : [], mentions: r.mention };
+  }
+  const byLevel = a.level >= Level.CRITICAL ? config.alerts.mentions.critical : a.level >= Level.URGENT ? config.alerts.mentions.urgent : config.alerts.mentions.warn;
+  return { channels: config.alerts.default_route ? [config.alerts.default_route] : [], mentions: byLevel };
+}
+
+/**
+ * The service and category an alert routes by. Episodes and conditions carry their scope. A row closed with
+ * nothing producing it any more has neither: its scope is looked up by key in the series, else read from the
+ * key itself, so its CLOSED notice goes where its OPENED one went.
+ */
+function routeScope(config: SpendConfig, p: PlannedAlert, set?: SeriesSet): { service: string | null; category: string | null } {
+  const categoryOf = (service: string | null) => (service ? config.services.find((s) => s.id === service)?.category ?? null : null);
+  const scope = p.episode?.scope ?? p.condition?.scope ?? set?.all.get(p.row.scopeKey)?.scope ?? null;
+  if (scope) return { service: scope.service, category: scope.category ?? categoryOf(scope.service) };
+  const [kind, a = null] = p.row.scopeKey.split(":");
+  if (kind === "category") return { service: null, category: a };
+  if (kind === "service" || kind === "contributor") return { service: a, category: categoryOf(a) };
+  return { service: null, category: null };
+}
+
+/** The route of a planned alert, from its scope (service and category). The one place alerts are routed. */
+export function alertRoute(config: SpendConfig, p: PlannedAlert, set?: SeriesSet): Route {
+  return routeFor(config, { level: p.row.level, check: p.row.check, ...routeScope(config, p, set) });
+}
+
+function mentionText(config: SpendConfig, ids: string[]): string {
+  return ids.map((id) => (config.people[id]?.slack_id ? `<@${config.people[id].slack_id}>` : `@${config.people[id]?.name ?? id}`)).join(" ");
+}
+
+function ownerName(config: SpendConfig, owner: string | null): string {
+  return owner ? config.people[owner]?.name ?? owner : "unowned";
+}
+
+/**
+ * Vendor days are UTC buckets; text names them on the local calendar (local-day.ts). The open bucket is
+ * "so far today", even after 4 PM Pacific when it began on the next UTC day.
+ */
+function dayWords(d: DayEval, ctx: MessageContext): string {
+  const t = shownDays(ctx);
+  return d.day === ctx.todayVendor ? `so far today (${t.label(d.day)})` : `on ${t.label(d.day)}`;
+}
+
+/** The local today and the day labels for one message, in the org time zone. */
+function shownDays(ctx: MessageContext): { today: string; label: (utcDay: string) => string; day: (utcDay: string) => string } {
+  const tz = ctx.config.org.time_zone;
+  const today = localToday(ctx.now, tz);
+  return { today, label: localDayLabels(tz, today), day: localDays(tz, today) };
+}
+
+export interface MessageContext {
+  config: SpendConfig;
+  set: SeriesSet;
+  todayVendor: string;
+  now: Date;
+}
+
+/**
+ * One alert in plain words: what was spent, what is usual, the multiple, top contributor, owner, month-end
+ * projection, and a cc of the route's mentions. Pass the route the message is posted to.
+ */
+export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route = alertRoute(ctx.config, p, ctx.set)): string {
+  const { config } = ctx;
+  const r = p.row;
+  const cur = config.org.currency;
+  const fmtDay = shownDays(ctx).label;
+  const head = `*${LEVEL_NAMES[r.level]}* ${alertTitle(r)}`;
+  if (p.notice === "closed") return `*CLOSED* ${alertTitle(r)}. ${r.closeReason ?? ""} (open since ${fmtDay(r.openedOn)}).`;
+  const lines: string[] = [];
+  const e = p.episode;
+  if (p.condition) {
+    lines.push(typeof r.evidence.title === "string" ? `${head}\n${p.condition.text}` : `${head}. ${p.condition.text}.`);
+  } else if (e) {
+    const last = e.days.at(-1)!;
+    const first = e.days[0];
+    const basis = config.checks.spike.compare === "net" ? "net" : "list price";
+    switch (e.check) {
+      case "spike":
+        lines.push(`${head}: ${money(last.value, cur)} ${dayWords(last, ctx)} at ${basis}; a usual day is ${money(last.baseline, cur)} (${last.ratio != null ? `${last.ratio.toFixed(1)}x` : "new"}).`);
+        if (e.days.length > 1) lines.push(`Open since ${fmtDay(e.openedOn)} (${money(first.value, cur)} against ${money(first.baseline, cur)}); ${e.days.length} days flagged.`);
+        break;
+      case "week_over_week":
+        lines.push(`${head}: last 7 days ${money(last.value, cur)} at ${basis} against ${money(last.baseline, cur)} the 7 before (${last.ratio?.toFixed(1) ?? "?"}x).`);
+        break;
+      case "month_pace":
+        if (e.billing === "monthly") lines.push(`${head}: ${money(last.value, cur)} net billed this month against ${money(last.baseline, cur)} (${last.ratio != null ? `${last.ratio.toFixed(1)}x` : "?x"}); a monthly bill, not extrapolated.`);
+        else lines.push(`${head}: this month is on pace for ${money(last.value, cur)} net against ${money(last.baseline, cur)} (${last.ratio != null ? `${last.ratio.toFixed(1)}x` : "?x"}).`);
+        break;
+      case "budget":
+        lines.push(`${head}: ${money(last.value, cur)} net this month, ${Math.round((last.ratio ?? 0) * 100)}% of the ${money(last.baseline, cur)} budget.`);
+        break;
+      case "daily_budget":
+        lines.push(`${head}: ${money(last.value, cur)} net ${dayWords(last, ctx)}, over the ${money(last.baseline, cur)} daily line.`);
+        break;
+      case "new_spender":
+        lines.push(`${head}: first seen recently, ${money(last.value, cur)} at ${basis} ${dayWords(last, ctx)}.`);
+        break;
+      default:
+        lines.push(`${head}.`);
+    }
+    if (e.scope.service) {
+      // The scope's own month: a contributor alert quotes the contributor, not the whole service.
+      const own = ctx.set.all.get(e.scope.key);
+      const top = e.scope.level === "service" ? topOnDay(ctx.set, e.scope.service, last.day) : null;
+      if (top) lines.push(`Top contributor: ${top.kind} ${top.name} (${money(top.list, cur)}).`);
+      if (own) lines.push(`Owner: ${ownerName(config, e.scope.owner)}. Month to date ${money(monthToDate(own.series, ctx.todayVendor), cur)} net; on pace for ${money(monthProjection(own.series, ctx.todayVendor, scopeBilling(ctx.set.services, e.scope)), cur)}.`);
+    }
+  }
+  if (p.notice === "raised" && !p.isNew) lines[0] = lines[0].replace(head, `${head} (level rose)`);
+  if (p.notice === "still critical") lines[0] = lines[0].replace(head, `${head} (still critical)`);
+  if (config.outputs.dashboard_url) lines.push(`Dashboard: ${config.outputs.dashboard_url}`);
+  if (route.mentions.length) lines.push(`cc ${mentionText(config, route.mentions)}`);
+  return lines.join("\n");
+}
+
+function pad(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n - 1)}~` : s.padEnd(n);
+}
+
+export interface DigestInput {
+  ctx: MessageContext;
+  alerts: AlertRow[];
+  runs: Map<string, RunInfo>;
+  localDate: string;
+}
+
+/** Open alerts, worst and most recently flagged first, one line each: the first `max`, then how many more. */
+function openAlertLines(open: AlertRow[], fmtDay: (utcDay: string) => string, max = 8): string[] {
+  const sorted = [...open].sort((a, b) => b.level - a.level || b.lastFlaggedOn.localeCompare(a.lastFlaggedOn));
+  const lines = sorted.slice(0, max).map((a) => `- ${LEVEL_NAMES[a.level]} ${alertTitle(a)} (since ${fmtDay(a.openedOn)}${a.state === "acknowledged" ? ", acknowledged" : ""})`);
+  if (sorted.length > max) lines.push(`- and ${sorted.length - max} more`);
+  return lines;
+}
+
+/**
+ * The one message the first live run posts instead of an "opened" notice for each alert that was already open
+ * (dry runs and the history backfill found them): what was open, and what posts from now on.
+ */
+export function formatGoLive(ctx: MessageContext, open: AlertRow[]): string {
+  const byLevel = [Level.CRITICAL, Level.URGENT, Level.WARN]
+    .map((l) => ({ l, n: open.filter((a) => a.level === l).length }))
+    .filter((x) => x.n)
+    .map((x) => `${x.n} ${LEVEL_NAMES[x.l].toLowerCase()}`);
+  const lines = [
+    `*highwater is live*. From now on this channel gets new alerts, an alert's level rising, a closing note for each alert posted here, and the spend digest each day at ${ctx.config.outputs.digest.time}.`,
+  ];
+  if (!open.length) {
+    lines.push("No alerts were open at go-live.");
+    return lines.join("\n");
+  }
+  const where = ctx.config.outputs.notion.alerts_database_id ? ` They are in the ${notionAlertsLink(ctx.config)} database.` : "";
+  lines.push(`${open.length} ${open.length === 1 ? "alert was" : "alerts were"} already open at go-live (${byLevel.join(", ")}). They are not posted one by one.${where}`);
+  lines.push(...openAlertLines(open, shownDays(ctx).label));
+  return lines.join("\n");
+}
+
+/** The morning digest: yesterday, 7 days and month to date by service; open alerts; source health. */
+export function formatDigest(d: DigestInput): string {
+  const { config, set, todayVendor } = d.ctx;
+  const fmtDay = shownDays(d.ctx).label;
+  const cur = config.org.currency;
+  const yesterday = addDays(todayVendor, -1);
+  const lines: string[] = [`*Spend digest* for ${d.localDate}. Money is net.`, "```"];
+  lines.push(`${pad("Service", 34)} ${"Yesterday".padStart(11)} ${"7 days".padStart(11)} ${"Month".padStart(11)} ${"Last month".padStart(11)}`);
+  const services = [...set.all.values()].filter((x) => x.scope.level === "service").sort((a, b) => monthToDate(b.series, todayVendor) - monthToDate(a.series, todayVendor));
+  for (const x of services) {
+    const s = x.series;
+    const y = sumWindow(s, s.net, yesterday, 1);
+    lines.push(`${pad(x.scope.label, 34)} ${money(y, cur).padStart(11)} ${money(sumWindow(s, s.net, yesterday, 7), cur).padStart(11)} ${money(monthToDate(s, todayVendor), cur).padStart(11)} ${money(lastMonthTotal(s, todayVendor), cur).padStart(11)}`);
+  }
+  const co = set.all.get("company")?.series;
+  if (co) lines.push(`${pad("Total", 34)} ${money(sumWindow(co, co.net, yesterday, 1), cur).padStart(11)} ${money(sumWindow(co, co.net, yesterday, 7), cur).padStart(11)} ${money(monthToDate(co, todayVendor), cur).padStart(11)} ${money(lastMonthTotal(co, todayVendor), cur).padStart(11)}`);
+  lines.push("```");
+  const open = d.alerts.filter((a) => isOpen(a.state));
+  lines.push(`*Open alerts: ${open.length}*`, ...openAlertLines(open, fmtDay));
+  // Runway-only connectors (no collect) are read by the runway command, not here.
+  const src = config.connectors.filter((k) => k.connector.collect).map((k) => {
+    if (!k.enabled) return `${k.id} off`;
+    const r = d.runs.get(k.id);
+    if (!r?.lastOkAt) return `${k.id} never read${r?.lastError ? ` (${r.lastError})` : ""}`;
+    return `${k.id} ok ${fmtLocal(r.lastOkAt, config.org.time_zone)}${r.newestDay ? `, newest day ${fmtDay(r.newestDay)}` : ""}`;
+  });
+  lines.push(`Sources: ${src.join("; ")}`);
+  const unparsed = [...d.runs.values()].reduce((s, r) => s + (r.unparsed ?? 0), 0);
+  if (unparsed) lines.push(`Billing mail not understood in the last read: ${unparsed}. Add a rule if it matters.`);
+  return lines.join("\n");
+}

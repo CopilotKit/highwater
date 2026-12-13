@@ -1,0 +1,18 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "object": "organization.project.api_key",
+      "redacted_value": "sk-proj-abc...def",
+      "name": "learning-rescoring",
+      "created_at": 1762000000,
+      "last_used_at": 1796840000,
+      "id": "key_rescore",
+      "owner": { "type": "user", "user": { "object": "organization.project.user", "id": "user_robin", "name": "Robin", "email": "robin@example.com", "role": "member", "added_at": 1760000000 } },
+      "spend_limit": { "threshold_amount": 150000, "interval": "month", "enforcement": { "status": "enforcing" } }
+    }
+  ],
+  "first_id": "key_rescore",
+  "last_id": "key_rescore",
+  "has_more": false
+}

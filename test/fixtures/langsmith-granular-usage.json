@@ -1,0 +1,23 @@
+{
+  "shortlived": {
+    "stride": { "days": 1, "hours": 0 },
+    "usage": [
+      { "time_bucket": "2026-11-01T00:00:00Z", "dimensions": { "project_id": "p-chat", "project_name": "chat-agent", "workspace_id": "w-prod", "workspace_name": "Production", "trace_tier": "shortlived" }, "traces": 8000, "nodes_executed": 0, "agent_runs": 0, "agent_uptime_seconds": 0 },
+      { "time_bucket": "2026-11-02T00:00:00Z", "dimensions": { "project_id": "p-chat", "project_name": "chat-agent", "workspace_id": "w-prod", "workspace_name": "Production", "trace_tier": "shortlived" }, "traces": 6000, "nodes_executed": 0, "agent_runs": 0, "agent_uptime_seconds": 0 },
+      { "time_bucket": "2026-11-02T00:00:00Z", "dimensions": { "project_id": "p-eval", "project_name": "evals", "workspace_id": "w-dev", "workspace_name": "Dev", "trace_tier": "shortlived" }, "traces": 2000, "nodes_executed": 0, "agent_runs": 0, "agent_uptime_seconds": 0 },
+      { "time_bucket": null, "dimensions": { "project_id": "p-chat", "project_name": "chat-agent", "workspace_id": "w-prod", "workspace_name": "Production", "trace_tier": "shortlived" }, "traces": 5, "nodes_executed": 0, "agent_runs": 0, "agent_uptime_seconds": 0 }
+    ]
+  },
+  "longlived": {
+    "stride": { "days": 1, "hours": 0 },
+    "usage": [
+      { "time_bucket": "2026-11-02T00:00:00Z", "dimensions": { "project_id": "p-chat", "project_name": "chat-agent", "workspace_id": "w-prod", "workspace_name": "Production", "trace_tier": "longlived" }, "traces": 1000, "nodes_executed": 0, "agent_runs": 0, "agent_uptime_seconds": 0 }
+    ]
+  },
+  "deployments": {
+    "stride": { "days": 1, "hours": 0 },
+    "usage": [
+      { "time_bucket": "2026-11-01T00:00:00Z", "dimensions": { "project_id": "p-chat", "project_name": "chat-agent", "workspace_id": "w-prod", "workspace_name": "Production", "trace_tier": null }, "traces": 0, "nodes_executed": 20000, "agent_runs": 400, "agent_uptime_seconds": 86400 }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+# Known fakes used in examples and tests. Exact strings only.
+U00000001
+U00000002
+U0CIOWNER
+019072d5-0000-0000-0000-000000000001
+000000000001
+0123456789abcdef0123456789abcdef

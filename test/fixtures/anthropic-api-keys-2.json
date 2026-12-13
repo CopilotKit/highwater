@@ -1,0 +1,8 @@
+{
+  "data": [
+    { "id": "apikey_01CCCCCCCCCCCCCCCCCCCCCCCC", "type": "api_key", "name": "personal-dev", "created_at": "2026-10-05T00:00:00Z", "created_by": { "id": "user_01YYYYYYYYYYYYYYYYYYYYYYYY", "type": "user" }, "expires_at": null, "partial_key_hint": "sk-ant-api03-B8B...qqAA", "scope": { "type": "organization" }, "status": "active" }
+  ],
+  "first_id": "apikey_01CCCCCCCCCCCCCCCCCCCCCCCC",
+  "has_more": false,
+  "last_id": "apikey_01CCCCCCCCCCCCCCCCCCCCCCCC"
+}

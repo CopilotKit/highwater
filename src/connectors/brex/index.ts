@@ -1,0 +1,236 @@
+import { envName, object } from "../../config/schema.ts";
+import { ApiError, listField } from "../../http.ts";
+import { bearer, fieldCursor, vendorClient } from "../client.ts";
+import { entityRecords, payloads } from "../raw.ts";
+import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
+import { cardInfo as ledgerCardInfo, spendSource, spendSourceOptions, toCards as ledgerCards, toLedgerFacts, type CardInfo, type LedgerCard, type LedgerCharge, type LedgerFacts, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
+
+/**
+ * Brex: the first SpendSource adapter (spend-source/index.ts holds the card rules, reviewed and personal-looking charges,
+ * the cash-basis facts, card rows and declines). This file holds only what is Brex: the API read and the map of Brex
+ * transactions, cards, users and declined expenses onto the normalized ledger.
+ */
+const API = "https://api.brex.com";
+const SOURCE = "brex";
+const MAX_PAGES = 100;
+
+/** The common spend source options, card_owners keyed by last four or Brex user id ("cuuser_..."), and the token. */
+export interface BrexOptions extends SpendSourceOptions {
+  auth: { token_env: string };
+}
+
+const optionsSchema = spendSourceOptions(/^(\d{4}|cuuser_[A-Za-z0-9]+)$/, object({ token_env: envName("BREX_TOKEN") }));
+
+interface Money {
+  amount?: number | null;
+  currency?: string | null;
+}
+
+/** CardTransaction from GET /v2/transactions/card/primary (Brex OpenAPI). */
+export interface BrexTransaction {
+  id: string;
+  card_id?: string | null;
+  description?: string;
+  amount?: Money;
+  initiated_at_date?: string;
+  posted_at_date?: string;
+  type?: string;
+  merchant?: { raw_descriptor?: string; mcc?: string; country?: string } | null;
+  usd_equivalent_amount?: Money | null;
+}
+
+/** Card from GET /v2/cards. */
+export interface BrexCard {
+  id: string;
+  card_name?: string;
+  last_four?: string;
+  status?: string;
+  owner?: { type?: string; user_id?: string | null } | null;
+  spend_controls?: { spend_limit?: Money | null; spend_available?: Money | null; spend_duration?: string | null } | null;
+}
+
+/** User from GET /v2/users (users.readonly). */
+export interface BrexUser {
+  id: string;
+  first_name?: string | null;
+  last_name?: string | null;
+}
+
+/** Expense from GET /v1/expenses (Brex Expenses API), as read for declines. */
+export interface BrexExpense {
+  id: string;
+  purchased_at?: string | null;
+  updated_at?: string;
+  payment_status?: string | null;
+  merchant?: { raw_descriptor?: string; mcc?: string } | null;
+  billing_amount?: Money | null;
+  usd_equivalent_amount?: Money | null;
+}
+
+const isUsd = (m: Money | null | undefined) => (m?.currency ?? "USD").toUpperCase() === "USD";
+
+/**
+ * The name card rules match (classify.ts `card`): the card's name, else its last four digits (an unnamed card), else
+ * its id. Brex leaves card_name empty on unnamed cards; their last four is how people refer to them ("card 5858").
+ */
+export function cardKey(c: BrexCard): string {
+  return c.card_name || c.last_four || c.id;
+}
+
+/** A Brex card on the ledger. */
+export function ledgerCard(c: BrexCard): LedgerCard {
+  return {
+    id: c.id,
+    ruleName: cardKey(c),
+    displayName: c.card_name || (c.last_four ? `card ending ${c.last_four}` : c.id),
+    last4: c.last_four ?? null,
+    userId: c.owner?.user_id ?? null,
+    active: c.status !== "TERMINATED",
+    limitCents: c.spend_controls?.spend_limit?.amount,
+    availableCents: c.spend_controls?.spend_available?.amount,
+    period: c.spend_controls?.spend_duration ?? null,
+    currency: c.spend_controls?.spend_limit?.currency ?? "USD",
+  };
+}
+
+/** A Brex user on the ledger: first and last name. */
+export const ledgerUser = (u: BrexUser): LedgerUser => ({ id: u.id, name: [u.first_name, u.last_name].filter(Boolean).join(" ") });
+
+/**
+ * A settled Brex card transaction on the ledger. PURCHASE is usage; REFUND and CHARGEBACK are refunds. The amount is the
+ * USD equivalent Brex settled, else the amount when it is in USD, else none (a non-USD charge with no USD equivalent).
+ */
+export function ledgerCharge(t: BrexTransaction): LedgerCharge {
+  const settled = t.usd_equivalent_amount?.amount != null ? t.usd_equivalent_amount : isUsd(t.amount) ? t.amount : null;
+  return {
+    id: t.id,
+    kind: t.type === "PURCHASE" ? "usage" : t.type === "REFUND" || t.type === "CHARGEBACK" ? "refund" : null,
+    date: t.posted_at_date?.slice(0, 10) ?? null,
+    usd: settled ? { cents: settled.amount } : null,
+    descriptor: t.merchant?.raw_descriptor || t.description || "(unknown merchant)",
+    merchantName: t.description ?? "",
+    mcc: t.merchant?.mcc ?? null,
+    cardId: t.card_id ?? null,
+  };
+}
+
+/** Each card's name, last four and holder (spend-source cardInfo over Brex cards and users). */
+export const cardInfo = (cards: BrexCard[], users: BrexUser[], owners: Record<string, string> = {}): Map<string, CardInfo> => ledgerCardInfo(cards.map(ledgerCard), users.map(ledgerUser), owners);
+
+/** Brex transactions -> charge facts and held charges (spend-source toLedgerFacts). */
+export const toBrexFacts = (txs: BrexTransaction[], o: SpendSourceOptions, cards: Map<string, CardInfo>): LedgerFacts => toLedgerFacts(txs.map(ledgerCharge), o, cards);
+
+/** Active Brex cards with their limits. */
+export const toCards = (cards: BrexCard[]) => ledgerCards(cards.map(ledgerCard));
+
+function pages<T>(ctx: CollectContext<BrexOptions>, path: string, query: Record<string, string>): Promise<T[]> {
+  const client = vendorClient({ source: SOURCE, base: API, headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log, maxPages: MAX_PAGES });
+  return client.pages<T, string>(path, async (cursor) => {
+    const q = new URLSearchParams({ limit: "100", ...query, ...(cursor ? { cursor } : {}) });
+    const res = await client.get(`${path}?${q}`);
+    const items = listField<T>(res, "items", SOURCE, path);
+    return { items, next: fieldCursor(res, "next_cursor") };
+  });
+}
+
+/**
+ * Declined card expenses since the window start, or null when not read. An API error here (403: a token without
+ * expenses.card.readonly) is logged (`brex_declines_unreadable`, with the status) and read as not read: declines are a
+ * side read, and the charges already read are still stored.
+ */
+async function readDeclines(ctx: CollectContext<BrexOptions>): Promise<BrexExpense[] | null> {
+  if (ctx.options.declines === false) {
+    ctx.log({ event: "brex_declines_skipped", reason: "declines: false" });
+    return null;
+  }
+  const started = Date.now();
+  const query = { "expense_type[]": "CARD", "payment_status[]": "DECLINED", "expand[]": "merchant", purchased_at_start: `${ctx.window.from}T00:00:00` };
+  try {
+    const expenses = await pages<BrexExpense>(ctx, "/v1/expenses", query);
+    ctx.log({ event: "brex_declines_read", from: ctx.window.from, to: ctx.window.to, expenses: expenses.length, ms: Date.now() - started });
+    return expenses;
+  } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    const reason = e.status === 403 ? "token lacks expenses.card.readonly; card declines are not read" : e.message;
+    ctx.log({ event: "brex_declines_unreadable", status: e.status, reason, ms: Date.now() - started });
+    return null;
+  }
+}
+
+/**
+ * Every Brex user, to name cardholders. An API error (403: a token without users.readonly) is logged
+ * (`brex_users_unreadable`) and read as none: holders then come from `card_owners` only.
+ */
+async function readUsers(ctx: CollectContext<BrexOptions>): Promise<BrexUser[]> {
+  const started = Date.now();
+  try {
+    const users = await pages<BrexUser>(ctx, "/v2/users", {});
+    ctx.log({ event: "brex_users_read", users: users.length, ms: Date.now() - started });
+    return users;
+  } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    const reason = e.status === 403 ? "token lacks users.readonly; cardholders come from card_owners only" : e.message;
+    ctx.log({ event: "brex_users_unreadable", status: e.status, reason, ms: Date.now() - started });
+    return [];
+  }
+}
+
+/** Raw record kinds (raw store): transactions by id on their posted day, declined expenses by id, cards and users by id. */
+export const BREX_KINDS = { transaction: "brex.transaction", expense: "brex.expense", card: "brex.card", user: "brex.user" } as const;
+
+/** The vendor read: cards, users, settled card transactions and declined expenses since the window start. No rule applies here. */
+async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput> {
+  const started = Date.now();
+  const cards = await pages<BrexCard>(ctx, "/v2/cards", {});
+  const users = await readUsers(ctx);
+  // Brex rejects a zone suffix on posted_at_start (HTTP 400); a bare date-time is accepted.
+  const txs = await pages<BrexTransaction>(ctx, "/v2/transactions/card/primary", { posted_at_start: `${ctx.window.from}T00:00:00` });
+  const expenses = await readDeclines(ctx);
+  const records = [
+    ...entityRecords(BREX_KINDS.card, cards, (c) => c.id),
+    ...entityRecords(BREX_KINDS.user, users, (u) => u.id),
+    ...entityRecords(BREX_KINDS.transaction, txs, (t) => t.id, (t) => t.posted_at_date?.slice(0, 10) ?? t.initiated_at_date?.slice(0, 10) ?? null),
+    ...entityRecords(BREX_KINDS.expense, expenses ?? [], (e) => e.id, (e) => (e.purchased_at ?? e.updated_at)?.slice(0, 10) ?? null),
+  ];
+  const complete: string[] = [BREX_KINDS.transaction, ...(expenses ? [BREX_KINDS.expense] : [])];
+  ctx.log({ event: "brex_read", from: ctx.window.from, to: ctx.window.to, cards: cards.length, users: users.length, transactions: txs.length, declined_expenses: expenses?.length ?? null, ms: Date.now() - started });
+  return { records, complete, unreadable: 0 };
+}
+
+/** Stored Brex records -> the normalized ledger. Only declined expenses are declines. */
+function normalizeBrex(records: RawRecord[]): LedgerRead {
+  return {
+    cards: payloads<BrexCard>(records, BREX_KINDS.card).map(ledgerCard),
+    users: payloads<BrexUser>(records, BREX_KINDS.user).map(ledgerUser),
+    charges: payloads<BrexTransaction>(records, BREX_KINDS.transaction).map(ledgerCharge),
+    declines: payloads<BrexExpense>(records, BREX_KINDS.expense)
+      .filter((e) => e.payment_status === "DECLINED")
+      .map((e) => {
+        const m = e.usd_equivalent_amount?.amount != null ? e.usd_equivalent_amount : isUsd(e.billing_amount) ? e.billing_amount : null;
+        return { id: e.id, descriptor: e.merchant?.raw_descriptor || "(unknown merchant)", mcc: e.merchant?.mcc ?? null, usdCents: m?.amount, seenAt: e.purchased_at ?? e.updated_at ?? 0 };
+      }),
+  };
+}
+
+export const brex: Connector<BrexOptions> = spendSource<BrexOptions>({
+  describe: {
+    type: "brex",
+    vendor: "brex",
+    name: "Brex",
+    defaultCategory: "payments-billing",
+    costType: "card",
+    kinds: ["sku", "other"],
+    credentials: [{ option: "token_env", what: "User token created by a Brex admin", scope: "cards.readonly, transactions.card.readonly, expenses.card.readonly (card declines; without it declines are not read), users.readonly (cardholder names; without it only card_owners names them)", readOnly: true, required: true }],
+    everyHours: 1,
+    settleDays: 3,
+    rereadDays: 10,
+    // Card charges post up to ~10 days after the swipe (pending -> posted).
+    lookback: { days: 10 },
+    // 1: per-charge card rows (card_charge) for the "paying an account we can't see" check; stored history is rebuilt once.
+    deriveVersion: 1,
+  },
+  options: optionsSchema,
+  fetch: fetchBrex,
+  normalize: normalizeBrex,
+});
+export type { CardInfo } from "../spend-source/index.ts";

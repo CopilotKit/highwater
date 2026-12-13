@@ -1,0 +1,10 @@
+{
+  "usageItems": [
+    { "date": "2026-11-07T00:00:00Z", "product": "actions", "sku": "Actions Linux", "quantity": 1200, "unitType": "Minutes", "pricePerUnit": 0.006, "grossAmount": 7.2, "discountAmount": 7.2, "netAmount": 0, "organizationName": "example-org", "repositoryName": "web" },
+    { "date": "2026-11-07T00:00:00Z", "product": "actions", "sku": "Actions Linux 16-core", "quantity": 5000, "unitType": "Minutes", "pricePerUnit": 0.042, "grossAmount": 210, "discountAmount": 30, "netAmount": 180, "organizationName": "example-org", "repositoryName": "api" },
+    { "date": "2026-11-07T00:00:00Z", "product": "actions", "sku": "Actions Linux 16-core", "quantity": 1000, "unitType": "Minutes", "pricePerUnit": 0.042, "grossAmount": 42, "discountAmount": 0, "netAmount": 42, "organizationName": "example-org", "repositoryName": "api" },
+    { "date": "2026-11-08T00:00:00Z", "product": "actions", "sku": "Actions storage", "quantity": 3.5, "unitType": "GigabyteHours", "pricePerUnit": 0.0003, "grossAmount": 0.00105, "discountAmount": 0.00105, "netAmount": 0, "organizationName": "example-org", "repositoryName": "web" },
+    { "date": "2026-11-08T00:00:00Z", "product": "git_lfs", "sku": "Git LFS storage", "quantity": 10, "unitType": "GigabyteHours", "pricePerUnit": 0.0001, "grossAmount": 0.001, "discountAmount": 0, "netAmount": 0.001, "organizationName": "example-org", "repositoryName": "assets" },
+    { "date": "2026-11-08T00:00:00Z", "product": "copilot", "sku": "Copilot Business", "quantity": 1, "unitType": "UserMonths", "pricePerUnit": 19, "grossAmount": 19, "discountAmount": 0, "netAmount": 19, "organizationName": "example-org" }
+  ]
+}

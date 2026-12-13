@@ -1,0 +1,166 @@
+# highwater
+
+**Catch a runaway bill the day it starts.**
+
+highwater reads what your team spends at every engineering vendor each hour, rolls it up to the services you pay for (down to the API key, account, repo and SKU), and tells you in Slack when something starts to climb. Not when the invoice lands.
+
+Website: [highwater.copilotkit.dev](https://highwater.copilotkit.dev)
+
+![highwater](docs/images/hero.png)
+
+## What it does
+
+- **Hourly collection.** Each source is read into Postgres at the lowest level the vendor reports, with list price, discount and net kept apart.
+- **A raw store.** Every vendor response is stored as it was read. All rules (service mapping, card rules, exclusions, pricing) run over the stored responses, so a rule change is `highwater rederive`, not a re-read from the vendor.
+- **Accrued and cash.** Accrued is what was used, on the day it was used. Cash is what was paid, on the day the charge or invoice posted. The dashboard shows both on one scale; they differ mostly by billing lag and prepaid credits.
+- **Checks and alerts.** Spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, and paying an account you cannot see (below). Slack posts when an alert opens, when its level rises, daily while critical, and when it closes. A morning digest. An optional Notion tracker and a heartbeat URL.
+- **Dashboard.** `highwater web` serves a services-first dashboard behind OpenID Connect sign-in, with an allow-list of users and a separate admin list.
+- **Card ledgers.** Card charges become line items of the services they pay for, are excluded with a reason (rent, travel, meals), or are held for review. Charges that look personal are listed for admins only.
+
+![dashboard](docs/images/dashboard.png)
+
+![alerts](docs/images/alerts.png)
+
+The screenshots come from the website and use invented figures.
+
+## Sources
+
+| Type | Reads |
+|---|---|
+| `aws-cost-explorer` | AWS Cost Explorer, by account and SKU |
+| `gcp-billing` | Google Cloud billing export in BigQuery, by project, service and SKU |
+| `azure-cost` | Azure Cost Management, by resource group, service and meter |
+| `github` | GitHub billing usage (Actions minutes, storage and more), by repo and runner type |
+| `depot` | Depot builds, cache and plan, priced at your plan's rates |
+| `datadog` | Datadog estimated and historical cost, by product |
+| `vercel` | Vercel billing charges, by project and product |
+| `neon` | Neon consumption, by project and metric, priced at your plan's list price |
+| `railway` | Railway usage by project, service and environment, plus invoices |
+| `cloudflare` | Cloudflare billable usage, subscriptions and billing history, by zone and service |
+| `expo` | Expo (EAS) builds and plan, by project |
+| `posthog` | PostHog billed spend, by project and product |
+| `langsmith` | LangSmith usage, by workspace and project, priced at your plan's rates |
+| `openai` | OpenAI costs, by project, API key and model |
+| `anthropic` | Anthropic Admin API cost, by API key and model |
+| `openrouter` | OpenRouter credit spend, by API key and model |
+| `claude-code` | Claude Code usage pushed over OpenTelemetry (OTLP/HTTP metrics) to `POST /otlp/v1/metrics`, by person and model; reported usage, never added to totals |
+| `brex` | Brex card charges, cards, limits and declines (a card ledger) |
+| `billing-mail` | Billing notices in a Gmail mailbox (invoices, failed payments, past due) |
+
+Seat plans that no vendor API reports, such as a Claude Team plan (the Anthropic Admin API covers API spend only), come from the card ledger: map the merchant to its own subscription service, so seats and extra usage never hide inside the API bill.
+
+Every connector is read-only. Each one documents its credentials and their minimum scope in [docs/reference.md](docs/reference.md).
+
+## Adding a source: Connector and SpendSource
+
+Every source is one `Connector` (`src/connectors/types.ts`), registered in `src/connectors/registry.ts`. A connector supplies:
+
+- `describe`: vendor, category, cost type, contributor kinds, credentials with their minimum scope, how often to read, and how long the vendor keeps changing its data;
+- `options`: the schema of its config block;
+- `fetch(ctx)`: the vendor read for a window, returned as raw records, with no rules applied;
+- `derive(records, ctx)`: raw records to spend facts. Pure, no vendor calls; every rule lives here;
+- `collect: viaRaw(fetch, derive)`.
+
+The core owns the rest: read windows, backfill, look-back and month-close restatement, retries and paging (`vendorClient`), the raw store and `rederive`, credentials from the environment, run bookkeeping and logs.
+
+A card or payment ledger is a `SpendSource` (`src/connectors/spend-source/`). The adapter implements only `fetch` and a pure `normalize` that maps raw records onto normalized charges, cards, cardholders and declines. Merchant rules, exclusions, reviewed charges, personal-looking charges, card limits and declines come from the abstraction. `brex` is the worked example; Ramp, Mercury or Plaid would fit the same shape.
+
+A push source (the vendor sends to highwater, like `claude-code`) implements `receive` instead of `fetch`.
+
+The step-by-step guide, shared helpers, test rules and worked examples: [docs/connectors.md](docs/connectors.md).
+
+## Alerts
+
+| Check | Fires when |
+|---|---|
+| Spike | A day is over 2.5x the median of the last 28 unflagged days and at least $250 above it ($100 for a single contributor) |
+| Week over week | The last 7 days are over 1.5x the 7 before and $500 higher |
+| Month running over | Month to date plus the 7-day pace passes 1.25x the budget, or last month, by $500 |
+| Budget | Month to date reaches 80% or 100% of a budget, with an optional daily line |
+| New spender | A repo, runner type, account or card first seen at least 7 days after history began passes $50 in a day within 30 days |
+| Payment problem | A failed, declined or past-due billing notice |
+| Card near limit | A card at 80% or 95% of its limit |
+| Stale source | No good read for twice a source's normal interval |
+| Paying an account we can't see | A card charge to a vendor that highwater reads matches no purchase or bill in that vendor account |
+
+The last check catches credits bought for an account you do not monitor. When highwater reads a vendor account that shows its own payments (prepaid credits, such as OpenRouter, or a monthly bill, such as Datadog), it matches your card charges to that vendor against those payments, allowing for the vendor's fee and rounding. A charge that matches nothing means your card is funding another account of that vendor, one highwater has no access to. You get one alert per vendor and card, updated as charges arrive. Turn it off with `checks.unseen_account.enabled: false`.
+
+Every threshold is a default under `checks:` in the config. Alerts stay in dry-run (logged, not posted) until you set `alerts.live: true` or `HIGHWATER_LIVE=true`. The first live run posts one summary instead of one message per alert already open. When each alert closes, and how people acknowledge, re-baseline or close one, is in [docs/reference.md](docs/reference.md).
+
+## Access control
+
+`highwater web` fails closed. With no `web.auth` block it listens on 127.0.0.1 only and serves only `/livez` and `/healthz`.
+
+With `web.auth`, every other route is behind one login gate:
+
+- **Sign-in:** OpenID Connect (authorization code with PKCE). Provider today: Google. The ID token is verified, `email_verified` must be true, and the hosted domain must be in `allowed_domains`.
+- **Authorized users:** `web.auth.authorized_users` decides who gets in. A signed-in account that is not on the list gets a 403 page. The list is checked on every request, so removing someone ends their session at their next request.
+- **Admins:** `web.auth.authorized_admins` (each also an authorized user) see the admin-only parts: the Excluded row, personal-looking charges, and charge review. Everyone else never sees them. Admin does not imply access.
+- **Session:** an encrypted, HttpOnly, Secure, host-only cookie, 12 hours by default.
+
+## Quick start
+
+You need Node.js 22.18 or later and Postgres 16 or later.
+
+```sh
+git clone https://github.com/CopilotKit/highwater && cd highwater
+npm ci
+cp config/highwater.example.yaml config/highwater.yaml   # then edit it
+export DATABASE_URL=postgres://...                      # and each connector's token env vars
+npx highwater config check     # validates; reports every problem at once, with its path
+npx highwater migrate
+npx highwater collect          # one run: read due sources, check, alert, digest
+npx highwater web              # the dashboard
+```
+
+Run `collect` once an hour (cron, a Kubernetes CronJob, a scheduled container). It applies pending migrations first.
+
+With Docker:
+
+```sh
+docker build -t highwater .
+docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=/config/highwater.yaml highwater config check
+docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=/config/highwater.yaml highwater collect
+```
+
+Other commands: `highwater rederive [--source id] [--from YYYY-MM-DD]` (re-apply rules to the raw store), `highwater runway` (the AI key runway monitor), `highwater alert <id> acknowledged|re-baselined|closed --by <name>`, `highwater backtest --scope service:<id>`, `highwater config print`.
+
+## Configuration
+
+One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CONFIG`. It holds only the **names** of environment variables, never secret values. [`config/highwater.example.yaml`](config/highwater.example.yaml) is a complete example with invented values: start from it.
+
+| Key | What |
+|---|---|
+| `org` | Name, time zone, currency |
+| `storage` | The env var that holds the Postgres URL |
+| `collect` | First day (or number of days) to backfill, accounts to exclude by name |
+| `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options |
+| `services` | What you pay for: name, vendor, category, cost type, owner, primary connector, which contributor kinds to check |
+| `taxonomy` | Extra service categories and their groups |
+| `people`, `contributors` | Owners and their Slack ids, for mentions and attribution |
+| `budgets` | Monthly budgets and daily warn lines, by service or category |
+| `checks` | Thresholds for every check, and `unseen_account.enabled` |
+| `alerts` | `live`, the default route, mentions by level, how recent a found alert must be to post (`notify_window_days`) |
+| `outputs` | Slack channels (webhook env vars), Notion, digest time, heartbeat |
+| `web` | Public URL and sign-in: provider, allowed domains, `authorized_users`, `authorized_admins` |
+
+`npx highwater config print` shows the resolved config. The full reference, every command and every log event: [docs/reference.md](docs/reference.md).
+
+## Deploy
+
+highwater is one image with two roles: `collect` (a job that runs once an hour and exits) and `web` (a long-running service with `/livez` and `/healthz` for health checks). Both need the same config and `DATABASE_URL`.
+
+- Keep your config outside the image: mount it and set `HIGHWATER_CONFIG`, or build your own image `FROM` this one with your config added.
+- Give each role its own database login: the collector writes, the web service reads, and the push-ingest endpoint (if you use one) is kept to its own connector's rows by row-level security.
+- Start in dry-run, watch the logged alerts for a few days, then set `HIGHWATER_LIVE=true`.
+- Turn on database backups: the raw store is your history.
+
+The full guide (database logins, sign-in setup, going live, monitoring, minimum credential scopes, and Railway as one worked example): [docs/deploy.md](docs/deploy.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

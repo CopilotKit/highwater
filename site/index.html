@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>highwater: catch a runaway bill the day it starts</title>
+    <meta name="description" content="highwater reads what you spend at every engineering vendor each hour, rolls it up to the services you pay for, and alerts in Slack when a bill starts to climb. Open source, MIT." />
+    <link rel="canonical" href="https://highwater.copilotkit.dev/" />
+    <meta name="theme-color" content="#0a0a0f" />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg?v=3" />
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png?v=3" />
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png?v=3" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="highwater" />
+    <meta property="og:url" content="https://highwater.copilotkit.dev/" />
+    <meta property="og:title" content="highwater: catch a runaway bill the day it starts" />
+    <meta property="og:description" content="highwater reads what you spend at every engineering vendor each hour, rolls it up to the services you pay for, and alerts in Slack when a bill starts to climb. Open source, MIT." />
+    <meta property="og:image" content="https://highwater.copilotkit.dev/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="highwater: catch a runaway bill the day it starts. A spend line climbs past a dashed high-water mark." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="highwater: catch a runaway bill the day it starts" />
+    <meta name="twitter:description" content="highwater reads what you spend at every engineering vendor each hour, rolls it up to the services you pay for, and alerts in Slack when a bill starts to climb. Open source, MIT." />
+    <meta name="twitter:image" content="https://highwater.copilotkit.dev/og.png" />
+    <meta name="twitter:image:alt" content="highwater: catch a runaway bill the day it starts. A spend line climbs past a dashed high-water mark." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="style.css?v=2" />
+</head>
+<body>
+    <a class="skip" href="#main">Skip to content</a>
+
+    <nav aria-label="Primary">
+        <div class="container">
+            <a href="/" class="nav-brand"><span>$</span> highwater</a>
+            <div class="nav-links">
+                <a href="#how">How it works</a>
+                <a href="#dashboard">Dashboard</a>
+                <a href="#sources">Sources</a>
+                <a href="#alerts">Alerts</a>
+                <a href="#config">Config</a>
+                <a href="#start">Quick start</a>
+                <a href="https://github.com/CopilotKit/highwater" class="gh-btn">GitHub</a>
+            </div>
+            <button class="hamburger" aria-label="Menu" aria-expanded="false">
+                <span></span>
+                <span></span>
+                <span></span>
+            </button>
+        </div>
+    </nav>
+
+    <div class="mobile-menu">
+        <a href="#how">How it works</a>
+        <a href="#dashboard">Dashboard</a>
+        <a href="#sources">Sources</a>
+        <a href="#alerts">Alerts</a>
+        <a href="#config">Config</a>
+        <a href="#start">Quick start</a>
+        <a href="https://github.com/CopilotKit/highwater" class="gh-btn">GitHub</a>
+    </div>
+
+    <main id="main">
+
+    <section class="hero" aria-labelledby="hero-title">
+        <div class="badge">
+            <span class="dot"></span> highwater &mdash; open source, MIT
+        </div>
+        <h1 id="hero-title">
+            Catch a <span class="accent">runaway bill</span><br class="hero-break" />
+            the day it starts
+        </h1>
+        <p class="subtitle">
+            highwater reads what you spend at every engineering vendor each
+            hour, rolls it up to the services you pay for, down to the API key,
+            account and SKU, and tells you in Slack when something starts to
+            climb. Not when the invoice lands.
+        </p>
+
+        <div class="install-box">
+            <div class="install-line">
+                <span class="prompt">$</span>
+                <span class="cmd">git clone https://github.com/CopilotKit/highwater &amp;&amp; cd highwater</span>
+            </div>
+            <div class="install-line">
+                <span class="prompt">$</span>
+                <span class="cmd">docker build -t highwater .</span>
+            </div>
+            <div class="install-divider">then, once an hour</div>
+            <div class="install-line">
+                <span class="prompt">$</span>
+                <span class="cmd">docker run --env-file .env highwater collect</span>
+            </div>
+        </div>
+
+        <div class="demo-grid">
+            <div class="demo-panel chart-panel">
+                <div class="demo-header">
+                    <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> ci spend, last 30 days
+                </div>
+                <div class="demo-body">
+                    <svg viewBox="0 0 652 280" role="img" aria-labelledby="gauge-title gauge-desc">
+                        <title id="gauge-title">Daily CI spend over 30 days, with a spike alert</title>
+                        <desc id="gauge-desc">Spend holds near a 228 dollar median for 24 days, then climbs past 2.5 times the median on day 26, when highwater posts an alert. It peaks at 760 dollars on day 29. All figures are invented.</desc>
+                        <defs>
+                            <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0" stop-color="#4488ff" stop-opacity=".55" />
+                                <stop offset="1" stop-color="#4488ff" stop-opacity=".04" />
+                            </linearGradient>
+                        </defs>
+                        <g transform="translate(52 10)">
+                            <g class="axis">
+                                <path d="M0 240h580" stroke="#222233" />
+                                <path d="M0 140h580M0 40h580" stroke="#222233" stroke-dasharray="2 6" />
+                                <text x="-8" y="244" text-anchor="end">$0</text>
+                                <text x="-8" y="144" text-anchor="end">$400</text>
+                                <text x="-8" y="44" text-anchor="end">$800</text>
+                            </g>
+                            <path d="M0 187.5L20 182.5L40 191.25L60 180L80 183.75L100 177.5L120 188.75L140 186.25L160 181.25L180 185L200 178.75L220 190L240 182.5L260 175L280 186.25L300 183.75L320 180L340 187.5L360 181.25L380 177.5L400 185L420 182.5L440 178.75L460 183.75L480 137.5L500 80L520 60L540 56.25L560 50L580 53.75V240H0Z" fill="url(#water)" />
+                            <path d="M0 187.5L20 182.5L40 191.25L60 180L80 183.75L100 177.5L120 188.75L140 186.25L160 181.25L180 185L200 178.75L220 190L240 182.5L260 175L280 186.25L300 183.75L320 180L340 187.5L360 181.25L380 177.5L400 185L420 182.5L440 178.75L460 183.75L480 137.5L500 80L520 60L540 56.25L560 50L580 53.75" fill="none" stroke="#e8e8f0" stroke-width="1.75" stroke-linejoin="round" />
+                            <path d="M0 183h580" stroke="#8888a0" stroke-dasharray="2 4" />
+                            <text class="note" x="8" y="174">28-day median $228</text>
+                            <path d="M0 97.5h580" stroke="#ffd23f" stroke-width="1.5" stroke-dasharray="7 5" />
+                            <text class="note flag" x="8" y="90">2.5&times; median: spike line</text>
+                            <text class="note" x="580" y="40" text-anchor="end">$760</text>
+                            <circle cx="500" cy="80" r="6" fill="#ff4466" stroke="#0a0a0f" stroke-width="2.5" />
+                            <path d="M500 73V24" stroke="#ff4466" stroke-width="1.5" />
+                            <text class="note" x="494" y="20" text-anchor="end" fill="#ff4466" style="fill: #ff4466">day 26: alert posted</text>
+                            <text class="note" x="0" y="262">day 1</text>
+                            <text class="note" x="580" y="262" text-anchor="end">day 30</text>
+                        </g>
+                    </svg>
+                </div>
+                <p class="chart-cap">A synthetic month. The invoice would arrive weeks after day 26; the alert does not wait for it.</p>
+            </div>
+            <div class="demo-panel">
+                <div class="demo-header">
+                    <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> #spend-alerts
+                </div>
+                <div class="demo-body">
+<pre><span class="prompt-line">highwater</span>  <span class="c">08:05</span>
+<span class="k">CRITICAL</span>  Spike: GitHub Actions
+Yesterday <span class="s">$640</span> list, 2.8&times; the 28-day
+median of $228, $412 above it.
+Top mover: web-e2e on linux-16-core,
+<span class="s">$384</span>, up from $31.
+<span class="c">owner: alex &middot; closes after 3 days in range</span>
+
+<span class="prompt-line">highwater</span>  <span class="c">08:05</span>
+<span class="k">WARNING</span>  Month running over: CI
+Month to date <span class="s">$3,910</span>. At the 7-day pace
+the month ends near <span class="s">$7,480</span>,
+1.5&times; the $5,000 budget.
+
+<span class="prompt-line">highwater</span>  <span class="c">08:00</span>
+<span class="c">Daily digest: 14 services, 2 open alerts,
+0 stale sources. Figures invented.</span></pre>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section" aria-labelledby="problem-title">
+        <h2 id="problem-title" class="fade-in">The bill is the slowest alarm you have</h2>
+        <p class="section-sub fade-in">Nothing breaks, so nobody looks.</p>
+        <div class="two-col fade-in">
+            <p>A test matrix gains a dimension. A cron job loses its schedule guard. A runner label flips from 2-core to 16-core. The first sign is a CI bill three times last month's.</p>
+            <p>Every vendor has a usage page, and none of them talk to each other. highwater reads them all on a schedule, keeps a daily history at the finest grain each vendor reports, and compares today against that history every hour.</p>
+        </div>
+    </section>
+
+    <section class="features" id="how" aria-labelledby="how-title">
+        <h2 id="how-title" class="fade-in">How it works</h2>
+        <p class="section-sub fade-in">One container, one Postgres database, run once an hour.</p>
+        <div class="feature-grid four">
+            <div class="feature-card fade-in">
+                <h3>Collect</h3>
+                <p>Each connector stores every vendor response as it was read, then fetches only what is new since its last good read, with a short look-back for late or corrected data. Up to 13 months of history where the vendor keeps it.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.08s">
+                <h3>Roll up</h3>
+                <p>Spend lands on the services you pay for, whatever the payment method. A card is how a service is paid, never a row. When a rule changes, totals are re-derived from the stored data without asking the vendors again.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.16s">
+                <h3>Check</h3>
+                <p>Every check replays over the stored history each run: spikes, week over week, month pace, budgets, new spenders, payment problems, cards near limit, stale sources.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.24s">
+                <h3>Tell people</h3>
+                <p>Alerts post to the Slack channel you choose when they open, get worse and close. A daily digest sums up yesterday. Optionally, each alert is also a row in a Notion tracker, and a heartbeat URL proves the collector ran.</p>
+            </div>
+        </div>
+    </section>
+
+    <section class="section" id="dashboard" aria-labelledby="dashboard-title">
+        <h2 id="dashboard-title" class="fade-in">The dashboard</h2>
+        <p class="section-sub fade-in">Services first, with the finest breakdown each vendor reports. Behind sign-in, always.</p>
+        <div class="demo-grid">
+            <div class="demo-panel fade-in">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> overview &middot; Nov &middot; 1 month &middot; Accrued</div>
+                <div class="demo-body" tabindex="0" aria-label="Example services breakdown">
+<pre><span class="c">&larr; Oct  Nov  Dec &rarr;    span 1 3 6 12 months</span>
+<span class="c">Daily Weekly Monthly    Accrued Cash</span>
+
+<span class="k">Service                           Nov vs Oct</span>
+AWS                         <span class="s">   $4,120</span>    +6%
+  account  prod                $3,310
+  account  staging               $810
+GitHub Actions              <span class="s">   $2,940</span>   +41%
+  repo web-e2e linux-16-core   $1,120
+LLM API                     <span class="s">   $1,880</span>   +12%
+  key  support-bot             $1,240
+    model  large                 $990
+  key  eval-runner               $640
+LLM subscription            <span class="s">     $600</span>     0%
+  seats                          $500
+  extra usage                    $100
+Excluded <span class="c">(admins only)</span>           $950
+<span class="c">Figures invented.</span></pre>
+                </div>
+            </div>
+            <div class="demo-panel fade-in" style="transition-delay: 0.08s">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> accrued vs cash</div>
+                <div class="demo-body">
+                    <p><b>Accrued</b> is what was used, on the day it was used. <b>Cash</b> is what was paid, on the day the charge or invoice posted.<br /><br />
+                    They differ mostly by billing lag: a vendor that bills a month in arrears shows up in Cash weeks later, and prepaid credits show up in Cash when they are topped up, not when they are spent.<br /><br />
+                    Both views share one chart scale, so you can compare them by eye. Hover any bar for its total and the services in it.</p>
+                </div>
+            </div>
+        </div>
+        <div class="feature-grid" style="margin-top: 2rem">
+            <div class="feature-card fade-in">
+                <h3>Finest breakdown</h3>
+                <p>Under each service, line items go as deep as the vendor reports: API keys, projects, accounts, repos, runner types, SKUs and models. API vendors break down by key, with models inside each key.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.08s">
+                <h3>API vs subscription</h3>
+                <p>Pay-per-use API spend and seat subscriptions are separate services, so seats and overage top-ups never hide inside an API bill.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.16s">
+                <h3>Any month, any span</h3>
+                <p>Step through months, or pick a span of 1, 3, 6 or 12 months at a Daily, Weekly or Monthly grain, in Accrued or Cash. Every view follows the same period.</p>
+            </div>
+            <div class="feature-card fade-in">
+                <h3>Exclusions, one row</h3>
+                <p>Spend that is not operating cost stays out of every total: accounts matching your exclusion patterns, one-time asset purchases, travel and meals. Admins see it as one Excluded row.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.08s">
+                <h3>Personal-looking charges</h3>
+                <p>Card charges that look personal by merchant type are listed for admins only, grouped by cardholder, with an allow-list and per-charge review. Everyone else never sees the section.</p>
+            </div>
+            <div class="feature-card fade-in" style="transition-delay: 0.16s">
+                <h3>SSO, two lists</h3>
+                <p>Google or any OpenID Connect provider proves who you are. <code>authorized_users</code> decides who gets in; <code>authorized_admins</code> decides who sees the admin parts. Admin does not imply access.</p>
+            </div>
+        </div>
+    </section>
+
+    <section class="section" id="sources" aria-labelledby="sources-title">
+        <h2 id="sources-title" class="fade-in">Sources</h2>
+        <p class="section-sub fade-in">Read-only connectors. Credentials come from environment variables; the config names the variables, never the values. A first run backfills up to 13 months where the vendor keeps that much.</p>
+        <ul class="source-list fade-in">
+            <li><strong>AWS</strong><span>Cost Explorer by account and SKU</span><span class="tag">ready</span></li>
+            <li><strong>Google Cloud</strong><span>BigQuery billing export by project and SKU</span><span class="tag">ready</span></li>
+            <li><strong>Azure</strong><span>Cost Management by resource group, service and meter</span><span class="tag">ready</span></li>
+            <li><strong>GitHub</strong><span>Billing usage: Actions minutes and storage, repo by runner type by day</span><span class="tag">ready</span></li>
+            <li><strong>Depot</strong><span>Build minutes, cache and plan, priced at your rate</span><span class="tag">ready</span></li>
+            <li><strong>Datadog</strong><span>Monthly totals and recent daily estimates by product</span><span class="tag">ready</span></li>
+            <li><strong>Vercel, Neon</strong><span>Usage by project and product</span><span class="tag">ready</span></li>
+            <li><strong>Railway</strong><span>Usage by project, service and environment, plus invoices</span><span class="tag">ready</span></li>
+            <li><strong>Cloudflare</strong><span>Billable usage, subscriptions and billing history</span><span class="tag">ready</span></li>
+            <li><strong>Expo</strong><span>EAS builds and plan</span><span class="tag">ready</span></li>
+            <li><strong>PostHog, LangSmith</strong><span>PostHog billed spend by project and product; LangSmith usage by project, priced at your plan&rsquo;s rates</span><span class="tag">ready</span></li>
+            <li><strong>OpenAI, Anthropic, OpenRouter</strong><span>API spend by key, with models inside each key; balances and budgets for the key runway monitor</span><span class="tag">ready</span></li>
+            <li><strong>Claude Code</strong><span>Usage pushed over OpenTelemetry (OTLP/HTTP metrics) to an ingest endpoint: usage per person and model, shown as reported usage and never added to totals</span><span class="tag">ready</span></li>
+            <li><strong>Seat plans</strong><span>Claude Team and other seat subscriptions come from the card ledger, as their own subscription service</span><span class="tag">ready</span></li>
+            <li><strong>Brex</strong><span>Card charges matched to services by merchant, never counted twice where a usage API exists; exclusion and personal-looking rules; card limits and declines</span><span class="tag">ready</span></li>
+            <li><strong>Billing email</strong><span>Read-only Gmail for invoices, failed payments and past-due notices</span><span class="tag">ready</span></li>
+        </ul>
+        <p class="section-sub fade-in" style="margin-top: 1.5rem">Missing one? A connector is a small adapter. See <a href="#adapters">Add a source</a>.</p>
+    </section>
+
+    <section class="section" id="alerts" aria-labelledby="alerts-title">
+        <h2 id="alerts-title" class="fade-in">What lands in Slack</h2>
+        <p class="section-sub fade-in">Each alert names the number, what it was compared against, and the contributor that moved it. The examples use invented figures.</p>
+
+        <div class="alert-grid">
+            <article class="demo-panel fade-in">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> spike <span class="sev crit">critical</span></div>
+                <div class="demo-body">
+                    <h3>Spike: GitHub Actions</h3>
+                    <p>Yesterday was <b>$640</b> list, <b>2.8&times;</b> its 28-day median of $228 and $412 above it.</p>
+                    <p>Top mover: repo <code>web-e2e</code> on <code>linux-16-core</code>, $384, up from $31.</p>
+                    <p class="meta">owner: alex kim &middot; closes after three days back in range</p>
+                </div>
+            </article>
+            <article class="demo-panel fade-in" style="transition-delay: 0.08s">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> month pace <span class="sev warn">warning</span></div>
+                <div class="demo-body">
+                    <h3>Month running over: CI</h3>
+                    <p>Month to date is <b>$3,910</b>. At the 7-day pace, the month ends near <b>$7,480</b>, 1.5&times; the $5,000 budget.</p>
+                    <p class="meta">closes at the end of the month</p>
+                </div>
+            </article>
+            <article class="demo-panel fade-in">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> new spender <span class="sev warn">warning</span></div>
+                <div class="demo-body">
+                    <h3>New spender: repo <code>data-backfill</code></h3>
+                    <p>First seen 9 days ago. Spent <b>$186</b> yesterday on <code>linux-8-core</code>.</p>
+                    <p class="meta">stays open until it is 30 days old or someone closes it</p>
+                </div>
+            </article>
+            <article class="demo-panel fade-in" style="transition-delay: 0.08s">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> payment <span class="sev crit">critical</span></div>
+                <div class="demo-body">
+                    <h3>Payment problem: Depot</h3>
+                    <p>Invoice for <b>$310</b> declined on the company card. Builds stop if the retry fails.</p>
+                    <p class="meta">closes when a paid notice arrives</p>
+                </div>
+            </article>
+            <article class="demo-panel fade-in" style="transition-delay: 0.08s">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> unseen account <span class="sev warn">warning</span></div>
+                <div class="demo-body">
+                    <h3>Paying an account we can&rsquo;t see: OpenRouter</h3>
+                    <p>Card <code>eng-tools</code> bought <b>$500</b> of credits on Nov 4. The OpenRouter account highwater reads shows no purchase that matches.</p>
+                    <p class="meta">your card is funding an account you do not monitor &middot; one alert per vendor and card</p>
+                </div>
+            </article>
+            <article class="demo-panel fade-in">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> stale source <span class="sev warn">warning</span></div>
+                <div class="demo-body">
+                    <h3>Stale source: Vercel</h3>
+                    <p>No good read for <b>3 hours</b>; it is read every hour. The dashboard shows the source as stale, with its last error.</p>
+                    <p class="meta">closes at the next good read</p>
+                </div>
+            </article>
+        </div>
+
+        <details class="checks">
+            <summary>All checks and their defaults &rarr;</summary>
+            <div class="comparison-wrap">
+                <table class="comp-matrix">
+                    <thead><tr><th scope="col">Check</th><th scope="col">Fires when</th></tr></thead>
+                    <tbody>
+                        <tr><th scope="row">Spike</th><td>A day is over 2.5&times; the median of the last 28 unflagged days and at least $250 above it ($100 for a single contributor).</td></tr>
+                        <tr><th scope="row">Week over week</th><td>The last 7 days are over 1.5&times; the 7 before and $500 higher.</td></tr>
+                        <tr><th scope="row">Month running over</th><td>Month to date plus the 7-day pace passes 1.25&times; the budget, or last month, by $500.</td></tr>
+                        <tr><th scope="row">Budget</th><td>Month to date reaches 80% or 100% of a budget, with an optional daily line.</td></tr>
+                        <tr><th scope="row">New spender</th><td>A repo, runner type, account or card first seen at least 7 days after history began passes $50 in a day within 30 days.</td></tr>
+                        <tr><th scope="row">Payment problem</th><td>A failed, declined or past-due billing notice.</td></tr>
+                        <tr><th scope="row">Card near limit</th><td>A card at 80% or 95% of its limit.</td></tr>
+                        <tr><th scope="row">Paying an account we can&rsquo;t see</th><td>A card buys credits for, or pays the bill of, a vendor highwater reads, and no purchase or bill in that account matches the charge: your card is funding an account you do not monitor.</td></tr>
+                        <tr><th scope="row">Stale source</th><td>No good read for twice a source's normal interval.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <p>Every threshold is a default you can change under <code>checks:</code> in the config.</p>
+        </details>
+    </section>
+
+    <section class="section split" id="config" aria-labelledby="config-title">
+        <div class="fade-in">
+            <h2 id="config-title">One file of config</h2>
+            <p class="section-sub">Connectors, services, owners, budgets, exclusions, who may sign in and where alerts go.</p>
+            <p><code>highwater config check</code> reports every problem at once, with its path.</p>
+            <p>It starts in dry-run: messages go to the log, and nothing posts to Slack until you set <code>alerts.live: true</code>. Collection and alert state still run, so you can watch it for a week before it says a word.</p>
+            <p>Going live is quiet: the first live run posts one summary (counts by level, the worst few, a link to the Notion tracker) instead of one message per alert already open. A heartbeat URL, such as a Better Stack monitor, is called after every good run, so a silent collector gets noticed.</p>
+        </div>
+        <div class="demo-panel fade-in">
+            <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> highwater.yaml</div>
+            <div class="demo-body short" tabindex="0" aria-label="Example highwater.yaml">
+<pre><span class="c"># invented values</span>
+<span class="k">version:</span> 1
+<span class="k">org:</span> { name: Acme Inc, time_zone: America/New_York, currency: USD }
+<span class="k">storage:</span> { database_url_env: DATABASE_URL }
+
+<span class="k">connectors:</span>
+  github-main:
+    type: github
+    orgs: <span class="s">[acme-inc]</span>
+    auth:
+      app_id_env: GITHUB_APP_ID
+      private_key_env: GITHUB_APP_KEY
+  cards:
+    type: brex
+    merchants:
+      - { match: <span class="s">"amazon web services"</span>, service: aws }
+    exclude:
+      - { reason: travel, mcc: <span class="s">["4511", "7011"]</span> }
+
+<span class="k">collect:</span>
+  exclude_accounts: <span class="s">[sandbox]</span>   <span class="c"># Excluded row</span>
+
+<span class="k">services:</span>
+  github-actions:
+    name: GitHub Actions
+    category: ci
+    owner: alex
+    primary_connector: github-main
+    check_kinds: <span class="s">[repo, sku]</span>
+
+<span class="k">budgets:</span>
+  - scope: { category: ci }
+    monthly: 5000
+    daily_warn: 400
+
+<span class="k">alerts:</span>
+  live: false   <span class="c"># dry-run until you flip it</span>
+  default_route: spend-alerts
+
+<span class="k">outputs:</span>
+  slack:
+    channels:
+      spend-alerts: { webhook_env: SLACK_WEBHOOK_SPEND }
+  notion: { alerts_database_id: <span class="s">"..."</span> }
+  digest: { time: <span class="s">"08:00"</span> }
+  heartbeat: { url_env: HEARTBEAT_URL }
+
+<span class="k">web:</span>
+  auth:
+    provider: google
+    allowed_domains: <span class="s">[example.com]</span>
+    authorized_users: <span class="s">[ada@example.com, bob@example.com]</span>
+    authorized_admins: <span class="s">[ada@example.com]</span></pre>
+            </div>
+        </div>
+    </section>
+
+    <section class="section split" id="adapters" aria-labelledby="adapters-title">
+        <div class="fade-in">
+            <h2 id="adapters-title">Add a source</h2>
+            <p class="section-sub">A connector is a small adapter. The core does everything else.</p>
+            <p>Every source is a <code>Connector</code>: a description (vendor, category, credentials and their minimum scope, how often to read, how long data keeps changing), a config schema, a <code>fetch</code> that reads the vendor into raw records, and a pure <code>derive</code> that turns raw records into spend facts.</p>
+            <p>The core owns the rest: read windows, backfill and look-back, retries and paging, the raw store, credentials from the environment, run bookkeeping and logs. Because every rule lives in <code>derive</code>, a rule change is a <code>highwater rederive</code> from the stored responses, not a fresh read from the vendor.</p>
+            <p>Card and payment ledgers are a <code>SpendSource</code>: the adapter reads the ledger and maps it onto normalized charges, cards, cardholders and declines. Merchant rules, exclusions, personal-looking charges and card limits come for free. Brex is the worked example; Ramp or Mercury would fit the same shape.</p>
+            <p><a href="https://github.com/CopilotKit/highwater/blob/main/docs/connectors.md">How to write a connector &rarr;</a></p>
+        </div>
+        <div class="demo-panel fade-in">
+            <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> src/connectors/acme/index.ts</div>
+            <div class="demo-body short" tabindex="0" aria-label="Example connector">
+<pre><span class="c">// a sketch; see docs/connectors.md</span>
+<span class="k">export const</span> acme: Connector&lt;AcmeOptions&gt; = {
+  describe: {
+    type: <span class="s">"acme"</span>, vendor: <span class="s">"acme"</span>, name: <span class="s">"Acme"</span>,
+    defaultCategory: <span class="s">"hosting"</span>, costType: <span class="s">"metered"</span>,
+    kinds: [<span class="s">"project"</span>, <span class="s">"sku"</span>],
+    credentials: [{ option: <span class="s">"token_env"</span>,
+      scope: <span class="s">"billing:read"</span>, readOnly: true, ... }],
+    everyHours: 1, settleDays: 3, rereadDays: 3,
+  },
+  options: acmeOptions,
+  fetch: fetchAcme,    <span class="c">// vendor -&gt; raw records</span>
+  derive: deriveAcme,  <span class="c">// raw records -&gt; facts, pure</span>
+  collect: viaRaw(fetchAcme, deriveAcme),
+};
+
+<span class="c">// a card ledger</span>
+<span class="k">export const</span> ramp = spendSource&lt;RampOptions&gt;({
+  describe, options,
+  fetch: fetchRamp,
+  normalize: normalizeRamp, <span class="c">// -&gt; charges, cards, users, declines</span>
+});</pre>
+            </div>
+        </div>
+    </section>
+
+    <section class="section" id="start" aria-labelledby="start-title">
+        <h2 id="start-title" class="fade-in">Quick start</h2>
+        <p class="section-sub fade-in">You need Postgres and a scheduler that can run a container once an hour.</p>
+        <div class="start-grid">
+            <div class="fade-in">
+                <div class="demo-panel">
+                    <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> docker</div>
+                    <div class="demo-body" tabindex="0" aria-label="Docker commands">
+<pre><span class="prompt-line">$</span> docker build -t highwater .
+<span class="prompt-line">$</span> cp config/highwater.example.yaml \
+    config/highwater.yaml
+
+<span class="prompt-line">$</span> docker run --rm --env-file .env \
+    -e HIGHWATER_CONFIG=/cfg/highwater.yaml \
+    -v "$PWD/config:/cfg:ro" \
+    highwater config check
+
+<span class="prompt-line">$</span> docker run --rm --env-file .env \
+    -e HIGHWATER_CONFIG=/cfg/highwater.yaml \
+    -v "$PWD/config:/cfg:ro" \
+    highwater collect</pre>
+                    </div>
+                </div>
+                <p class="start-note">The collector runs once and exits. Schedule it hourly with cron, a Kubernetes CronJob or your platform's equivalent. It applies migrations first. <code>highwater web</code> serves the dashboard; without a sign-in provider it listens on localhost only. Back up the database: it holds the raw vendor data every total is derived from.</p>
+            </div>
+            <div class="demo-panel fade-in" style="transition-delay: 0.08s">
+                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> railway</div>
+                <div class="demo-body">
+                    <ol class="steps-list">
+                        <li>Add a Postgres service.</li>
+                        <li>Add a service from your repo, built from the Dockerfile, with your config baked in.</li>
+                        <li>Set the start command to <code>node dist/highwater.mjs collect</code> and the cron schedule to <code>5 * * * *</code>.</li>
+                        <li>Set <code>DATABASE_URL</code> from the Postgres service, plus the variables your config names. Turn on database backups (daily, weekly, monthly).</li>
+                        <li>Run it once by hand and read the logs: one JSON line per event, <code>collect_done</code> at the end.</li>
+                        <li>When the dry-run alerts look right, set <code>HIGHWATER_LIVE=true</code>.</li>
+                    </ol>
+                </div>
+            </div>
+        </div>
+    </section>
+
+<section class="migration" aria-labelledby="oss-title">
+    <h2 id="oss-title" class="fade-in">Open source, MIT</h2>
+    <p class="section-sub fade-in">Run it for your team on your own Postgres. Your config, your credentials and your spend data never leave your infrastructure.</p>
+    <div class="cta-row fade-in">
+        <a href="https://github.com/CopilotKit/highwater" class="cta-btn">View on GitHub &#8594;</a>
+        <a href="#start" class="cta-btn ghost">Quick start</a>
+    </div>
+</section>
+
+    </main>
+
+    <div class="cross-nav-footer">
+        <div class="cross-nav-toolbar">
+            <span class="cn-label">copilotkit.dev /</span>
+            <a class="cn-pill" href="https://vscode.copilotkit.dev"><span class="cn-dot" style="background: #aa66ff"></span>vscode</a>
+            <a class="cn-pill" href="https://aimock.copilotkit.dev"><span class="cn-dot" style="background: #00ff88"></span>aimock</a>
+            <a class="cn-pill" href="https://oversight.copilotkit.dev"><span class="cn-dot" style="background: #ff6688"></span>oversight</a>
+            <a class="cn-pill" href="https://pathfinder.copilotkit.dev"><span class="cn-dot" style="background: #00ccff"></span>pathfinder</a>
+            <a class="cn-pill" href="https://outpost.copilotkit.dev"><span class="cn-dot" style="background: #f97316"></span>outpost</a>
+            <a class="cn-pill active" href="https://highwater.copilotkit.dev"><span class="cn-dot" style="background: #ffd23f"></span>highwater</a>
+        </div>
+    </div>
+
+    <footer>
+        <div class="container">
+            <div class="footer-brand">
+                <span class="prompt">$</span> highwater &middot; MIT license &middot; every figure on this page is invented
+            </div>
+            <ul class="footer-links">
+                <li><a href="#how">How it works</a></li>
+                <li><a href="#start">Quick start</a></li>
+                <li><a href="https://github.com/CopilotKit/highwater">GitHub</a></li>
+                <li><a href="https://copilotkit.ai" target="_blank" rel="noopener">CopilotKit</a></li>
+            </ul>
+        </div>
+    </footer>
+
+    <script>
+        (function () {
+            var btn = document.querySelector(".hamburger");
+            var menu = document.querySelector(".mobile-menu");
+            if (!btn || !menu) return;
+            btn.addEventListener("click", function () {
+                var open = menu.classList.toggle("open");
+                btn.classList.toggle("open", open);
+                btn.setAttribute("aria-expanded", open ? "true" : "false");
+            });
+            menu.addEventListener("click", function (e) {
+                if (e.target.tagName === "A") {
+                    btn.classList.remove("open");
+                    menu.classList.remove("open");
+                    btn.setAttribute("aria-expanded", "false");
+                }
+            });
+        })();
+        (function () {
+            var els = document.querySelectorAll(".fade-in");
+            if (!("IntersectionObserver" in window)) {
+                els.forEach(function (el) { el.classList.add("visible"); });
+                return;
+            }
+            var observer = new IntersectionObserver(function (entries) {
+                entries.forEach(function (entry) {
+                    if (entry.isIntersecting) {
+                        entry.target.classList.add("visible");
+                        observer.unobserve(entry.target);
+                    }
+                });
+            }, { threshold: 0.1, rootMargin: "0px 0px -40px 0px" });
+            els.forEach(function (el) { observer.observe(el); });
+        })();
+    </script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+{
+  "id": "query-1",
+  "name": "query-1",
+  "type": "Microsoft.CostManagement/query",
+  "properties": {
+    "nextLink": "https://management.azure.com/next-page?api-version=2023-11-01&$skiptoken=page2",
+    "columns": [
+      {
+        "name": "Cost",
+        "type": "Number"
+      },
+      {
+        "name": "UsageQuantity",
+        "type": "Number"
+      },
+      {
+        "name": "UsageDate",
+        "type": "Number"
+      },
+      {
+        "name": "ResourceGroupName",
+        "type": "String"
+      },
+      {
+        "name": "ServiceName",
+        "type": "String"
+      },
+      {
+        "name": "Meter",
+        "type": "String"
+      },
+      {
+        "name": "ChargeType",
+        "type": "String"
+      },
+      {
+        "name": "Currency",
+        "type": "String"
+      }
+    ],
+    "rows": [
+      [
+        12.5,
+        24,
+        20261130,
+        "rg-web",
+        "Virtual Machines",
+        "D2s v5",
+        "Usage",
+        "USD"
+      ],
+      [
+        0.75,
+        10,
+        20261130,
+        "rg-web",
+        "Bandwidth",
+        "Standard Data Transfer Out",
+        "Usage",
+        "USD"
+      ],
+      [
+        11.0,
+        24,
+        20261201,
+        "rg-web",
+        "Virtual Machines",
+        "D2s v5",
+        "Usage",
+        "USD"
+      ]
+    ]
+  }
+}

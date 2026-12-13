@@ -187,16 +187,16 @@ export async function fetchNeon(ctx: CollectContext<NeonOptions>): Promise<Fetch
     if (mFrom <= mTo) spans.push({ from: mFrom, to: mTo, granularity: "monthly" });
   }
   if (tiers.days.length) spans.push({ from: tiers.days[0], to, granularity: "daily" });
-  return readSpans<NeonUsage>(ctx, {
+  return readSpans<NeonUsage, (typeof spans)[number]>(ctx, {
     source: SOURCE,
     kind: NEON_KINDS.usage,
     spans,
     read: async (span) => {
-      const g = spans.find((s) => s.from === span.from && s.to === span.to)?.granularity ?? "daily";
-      const rows = (await readUsage(client, ctx, g, span.from, addDays(span.to, 1))).filter((u) => !u.start || (u.start >= span.from && u.start <= span.to));
-      return { rows, log: { granularity: g } };
+      const rows = await readUsage(client, ctx, span.granularity, span.from, addDays(span.to, 1));
+      return { rows, log: { granularity: span.granularity } };
     },
     dayOf: usageDay,
+    clip: true,
     // A timeframe can show in two billing periods (a plan change, a remainder): the period is part of the key.
     records: (rows) => entityRecords(NEON_KINDS.usage, rows, (u) => `${u.start}|${u.granularity}|${u.project_id}|${u.period}`, usageDay),
     meta: entityRecords(NEON_KINDS.project, projects, (p) => p.id),

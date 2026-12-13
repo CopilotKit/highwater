@@ -4,7 +4,7 @@ import { bearer, fieldCursor, lastIdCursor, nextOffset, nextPageCursor, oauthTok
 import { ConnectorError } from "../src/errors.ts";
 import { datedRows, derived, distinct, fact, FactMerger, FactRows, isDay, nonZeroNet, nonZeroNetOrList, pathKey } from "../src/connectors/facts.ts";
 import { focusDay, focusFacts, type FocusRow } from "../src/connectors/focus.ts";
-import { readSpans } from "../src/connectors/read-loop.ts";
+import { clipToSpan, readSpans, sideKind } from "../src/connectors/read-loop.ts";
 import { connectorFor, monitoredConnectors } from "../src/connectors/registry.ts";
 import { entityRecords } from "../src/connectors/raw.ts";
 import type { CollectContext } from "../src/connectors/types.ts";
@@ -192,6 +192,35 @@ describe("readSpans", () => {
     const read = logs.find((l) => l.event === "acme_read")!;
     assert.deepEqual([read.spans, read.rows, read.records, read.unreadable], [2, 2, 3, 1]);
     assert.equal(typeof read.ms, "number");
+  });
+});
+
+describe("readSpans options", () => {
+  it("clip drops rows outside their span (undated rows stay, counted); kinds, side kinds, covered and log extras reach the output", async () => {
+    const logs: Record<string, unknown>[] = [];
+    const ctx: CollectContext<unknown> = { id: "x", options: {}, secrets: {}, window: { from: "2026-12-02", to: "2026-12-03", backfill: false }, now: new Date(), fetchImpl: async () => { throw new Error("no fetch"); }, log: (m) => logs.push(m) };
+    const out = await readSpans<{ day: string; k: "a" | "b" }, { from: string; to: string; tag: string }>(ctx, {
+      source: "acme",
+      spanEvent: "acme_page_read",
+      kind: "acme.a",
+      kinds: ["acme.b"],
+      spans: [{ from: "2026-12-02", to: "2026-12-03", tag: "t1" }],
+      read: async (span) => ({ rows: [{ day: "2026-12-01", k: "a" }, { day: "2026-12-02", k: "a" }, { day: "2026-12-03", k: "b" }, { day: "", k: "a" }], log: { tag: span.tag } }),
+      dayOf: (r) => r.day,
+      clip: true,
+      records: (rows) => rows.map((r) => ({ kind: `acme.${r.k}`, key: r.day, day: r.day, payload: r })),
+      side: [sideKind("acme.invoice", [{ d: "2026-12-02" }, { d: "nope" }], (i) => i.d, (dated) => entityRecords("acme.invoice", dated, (i) => i.d, (i) => i.d))],
+      covered: { from: "2026-12-01", to: "2026-12-03" },
+      log: (rows) => ({ a_rows: rows.filter((r) => r.k === "a").length }),
+    });
+    assert.deepEqual(out.records.map((r) => `${r.kind}:${r.key}`), ["acme.a:2026-12-02", "acme.b:2026-12-03", "acme.invoice:2026-12-02"]);
+    assert.deepEqual(out.complete, ["acme.a", "acme.b", "acme.invoice"]);
+    assert.deepEqual(out.covered, { from: "2026-12-01", to: "2026-12-03" });
+    assert.equal(out.unreadable, 2); // the undated row, the undated invoice
+    assert.deepEqual(logs.filter((l) => l.event === "acme_page_read").map((l) => [l.rows, l.unreadable, l.tag]), [[3, 1, "t1"]]);
+    const read = logs.find((l) => l.event === "acme_read")!;
+    assert.deepEqual([read.rows, read.a_rows, read.records, read.unreadable, read.side], [2, 1, 3, 2, { "acme.invoice": { rows: 2, unreadable: 1 } }]);
+    assert.deepEqual(clipToSpan([{ d: "2026-12-01" }, { d: "x" }, { d: "2026-12-05" }], { from: "2026-12-01", to: "2026-12-04" }, (r) => r.d), [{ d: "2026-12-01" }, { d: "x" }]);
   });
 });
 

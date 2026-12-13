@@ -2,9 +2,10 @@ import { envName, number, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { addDays, addMonths, isoDay, monthStart } from "../../time.ts";
 import { vendorClient } from "../client.ts";
-import { datedRows, derived, fact as buildFact, FactRows } from "../facts.ts";
+import { derived, fact as buildFact, FactRows } from "../facts.ts";
 import { AmountCounter } from "../money.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
+import { readSpans } from "../read-loop.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
@@ -135,50 +136,66 @@ export function taxFacts(facts: FactInput[], service: string, rate: number): Fac
   return [...byDay].filter(([, d]) => Math.abs(d.usd) > 1e-9).map(([date, d]) => fact(service, date, d.basis, [{ kind: "other", ...SALES_TAX }], d.usd * rate, "tax"));
 }
 
-async function readCost(ctx: CollectContext<DatadogOptions>, endpoint: "estimated_cost" | "historical_cost", params: Record<string, string>): Promise<CostRow[]> {
+type Endpoint = "estimated_cost" | "historical_cost";
+
+/** One cost endpoint's rows for some params (one request). */
+async function readCost(ctx: CollectContext<DatadogOptions>, endpoint: Endpoint, params: Record<string, string>): Promise<CostRow[]> {
   const path = `/api/v2/usage/${endpoint}`;
-  const t0 = Date.now();
   const client = vendorClient({ source: SOURCE, base: `https://api.${ctx.options.site}`, headers: { "DD-API-KEY": ctx.secrets.api_key_env, "DD-APPLICATION-KEY": ctx.secrets.app_key_env, Accept: "application/json" }, fetchImpl: ctx.fetchImpl, log: ctx.log });
   const body = await client.get(`${path}?${new URLSearchParams(params)}`);
-  const rows = listField<CostRow>(body, "data", SOURCE, path);
-  ctx.log({ event: "datadog_cost_read", endpoint, ...params, rows: rows.length, ms: Date.now() - t0 });
-  return rows;
+  return listField<CostRow>(body, "data", SOURCE, path);
 }
 
 /** Raw record kinds (raw store): estimated cost rows by day (month-to-date totals), historical cost rows by month. */
 export const DATADOG_KINDS = { estimated: "datadog.estimated", historical: "datadog.historical" } as const;
 
+/** A cost row with the endpoint it came from (it decides its kind and key). */
+interface EndpointRow {
+  endpoint: Endpoint;
+  row: CostRow;
+}
+
 /**
- * The vendor read. Months older than the estimated range come from historical cost (final); the current and previous
- * month from estimated cost, read from the 1st of the window's first month so each day can be differenced.
+ * The vendor read, at most two spans through the shared read loop. Months older than the estimated range come from
+ * historical cost (final); the current and previous month from estimated cost, read from the 1st of the window's first
+ * month so each day can be differenced.
  */
 export async function fetchDatadog(ctx: CollectContext<DatadogOptions>): Promise<FetchOutput> {
-  const started = Date.now();
   const { from, to } = ctx.window;
   // The estimated range: this month and the ones before it (ESTIMATED_MONTHS in all).
   const estimatedFrom = addMonths(isoDay(ctx.now), 1 - ESTIMATED_MONTHS);
-  const historical: CostRow[] = [];
-  const estimated: CostRow[] = [];
+  const spans: { from: string; to: string; endpoint: Endpoint; params: Record<string, string> }[] = [];
   if (from < estimatedFrom) {
     const end = to < estimatedFrom ? addMonths(to, 1) : estimatedFrom;
-    historical.push(...(await readCost(ctx, "historical_cost", { start_month: monthStart(from).slice(0, 7), end_month: end.slice(0, 7) })));
+    spans.push({ from: monthStart(from), to: addDays(end, -1), endpoint: "historical_cost", params: { start_month: monthStart(from).slice(0, 7), end_month: end.slice(0, 7) } });
   }
   let coveredFrom = from;
   if (to >= estimatedFrom) {
     const start = monthStart(from > estimatedFrom ? from : estimatedFrom);
     if (start < coveredFrom) coveredFrom = start;
-    estimated.push(...(await readCost(ctx, "estimated_cost", { start_date: start, end_date: addDays(to, 1), cost_aggregation: "cumulative" })));
+    spans.push({ from: start, to, endpoint: "estimated_cost", params: { start_date: start, end_date: addDays(to, 1), cost_aggregation: "cumulative" } });
   }
-  const hist = datedRows(historical, rowDay);
-  const est = datedRows(estimated, rowDay);
-  const unreadable = hist.unreadable + est.unreadable;
-  const records = [
-    ...entityRecords(DATADOG_KINDS.historical, hist.dated, (r) => monthStart(rowDay(r)), (r) => monthStart(rowDay(r))),
-    ...entityRecords(DATADOG_KINDS.estimated, est.dated, rowDay, rowDay),
-  ];
-  ctx.log({ event: "datadog_read", from, to, estimated_from: estimatedFrom, historical_rows: historical.length, estimated_rows: estimated.length, records: records.length, unreadable, ms: Date.now() - started });
-  // A historical read covers whole months; estimated rows are only complete from the 1st they were read from.
-  return { records, complete: [DATADOG_KINDS.estimated, DATADOG_KINDS.historical], covered: { from: monthStart(coveredFrom), to }, unreadable };
+  const sent: Record<Endpoint, number> = { historical_cost: 0, estimated_cost: 0 };
+  const of = (rows: EndpointRow[], endpoint: Endpoint) => rows.filter((r) => r.endpoint === endpoint).map((r) => r.row);
+  return readSpans<EndpointRow, (typeof spans)[number]>(ctx, {
+    source: SOURCE,
+    kind: DATADOG_KINDS.estimated,
+    kinds: [DATADOG_KINDS.historical],
+    spans,
+    read: async (span) => {
+      const rows = await readCost(ctx, span.endpoint, span.params);
+      sent[span.endpoint] += rows.length;
+      return { rows: rows.map((row) => ({ endpoint: span.endpoint, row })), log: { endpoint: span.endpoint, ...span.params } };
+    },
+    dayOf: (r) => rowDay(r.row),
+    records: (rows) => [
+      ...entityRecords(DATADOG_KINDS.historical, of(rows, "historical_cost"), (r) => monthStart(rowDay(r)), (r) => monthStart(rowDay(r))),
+      ...entityRecords(DATADOG_KINDS.estimated, of(rows, "estimated_cost"), rowDay, rowDay),
+    ],
+    // A historical read covers whole months; estimated rows are only complete from the 1st they were read from.
+    covered: { from: monthStart(coveredFrom), to },
+    log: () => ({ estimated_from: estimatedFrom, historical_rows: sent.historical_cost, estimated_rows: sent.estimated_cost }),
+  });
 }
 
 /**

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { bearer, fieldCursor, lastIdCursor, nextOffset, nextPageCursor, vendorClient, VENDOR_TRIES } from "../src/connectors/client.ts";
+import { bearer, fieldCursor, lastIdCursor, nextOffset, nextPageCursor, oauthToken, vendorClient, VENDOR_TRIES } from "../src/connectors/client.ts";
+import { ConnectorError } from "../src/errors.ts";
 import { datedRows, derived, distinct, fact, FactMerger, FactRows, isDay, nonZeroNet, nonZeroNetOrList, pathKey } from "../src/connectors/facts.ts";
 import { readSpans } from "../src/connectors/read-loop.ts";
 import { connectorFor, monitoredConnectors } from "../src/connectors/registry.ts";
@@ -56,6 +57,25 @@ describe("vendorClient", () => {
     const c = vendorClient({ source: "acme", base: "https://api.acme.invalid", fetchImpl: r.fetchImpl, maxPages: 2 });
     assert.deepEqual(await c.pages<number, number>("/n", async (cur) => ({ items: [cur ?? 0], next: cur == null ? 1 : null })), [0, 1]);
     await assert.rejects(c.pages<number, number>("/n", async (cur) => ({ items: [1], next: (cur ?? 0) + 1 })), /more than 2 pages/);
+  });
+});
+
+describe("oauthToken", () => {
+  it("POSTs the form to the token endpoint, returns the access token and logs the grant (never a secret)", async () => {
+    const r = recorder(() => ({ status: 200, body: { access_token: "at-1", expires_in: 3600 } }));
+    const logs: Record<string, unknown>[] = [];
+    const tok = await oauthToken({ source: "acme", url: "https://login.acme.invalid/tenant-1/oauth2/token", path: "/oauth2/token", form: { grant_type: "client_credentials", client_id: "id", client_secret: "s3cret" }, fetchImpl: r.fetchImpl, log: (m) => logs.push(m) });
+    assert.equal(tok, "at-1");
+    assert.deepEqual(r.calls.map((c) => [c.method, c.url, c.headers["Content-Type"], c.body]), [["POST", "https://login.acme.invalid/tenant-1/oauth2/token", "application/x-www-form-urlencoded", "grant_type=client_credentials&client_id=id&client_secret=s3cret"]]);
+    assert.deepEqual(logs.map((l) => [l.event, l.source, l.grant]), [["oauth_token_read", "acme", "client_credentials"]]);
+    assert.ok(!JSON.stringify(logs).includes("s3cret"));
+  });
+
+  it("a body with no access token is a ConnectorError naming the source; an HTTP failure names the path, not the URL", async () => {
+    const none = recorder(() => ({ status: 200, body: { error: "invalid_grant" } }));
+    await assert.rejects(oauthToken({ source: "acme", url: "https://login.acme.invalid/token", form: { grant_type: "refresh_token" }, fetchImpl: none.fetchImpl }), (e: unknown) => e instanceof ConnectorError && e.message === "acme: no access token returned");
+    const down = recorder(() => ({ status: 401, body: {} }));
+    await assert.rejects(oauthToken({ source: "acme", url: "https://login.acme.invalid/tenant-1/oauth2/token", path: "/oauth2/token", form: { grant_type: "client_credentials" }, fetchImpl: down.fetchImpl }), (e: unknown) => e instanceof ApiError && e.message.includes("/oauth2/token") && !e.message.includes("tenant-1"));
   });
 });
 

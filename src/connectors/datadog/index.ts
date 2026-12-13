@@ -2,10 +2,10 @@ import { envName, number, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { addDays, isoDay } from "../../time.ts";
 import { vendorClient } from "../client.ts";
-import { datedRows, fact as buildFact, isDay } from "../facts.ts";
+import { datedRows, derived, fact as buildFact, FactRows } from "../facts.ts";
 import { AmountCounter } from "../money.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Datadog cost per product from the Usage Metering API (docs.datadoghq.com/api/latest/usage-metering), read only
@@ -68,6 +68,7 @@ const PRODUCTS: Record<string, string> = {
 const CHARGE_TYPES: Record<string, string> = { on_demand: "On demand", committed: "Committed" };
 export const SALES_TAX = { id: "sales tax", name: "Sales tax" };
 
+const rowDay = (r: CostRow) => r.attributes?.date?.slice(0, 10) ?? "";
 const label = (id: string, names: Record<string, string>) => names[id] ?? id.replace(/_/g, " ");
 const monthOf = (day: string) => `${day.slice(0, 7)}-01`;
 const nextMonth = (first: string) => monthOf(addDays(first, 32));
@@ -100,46 +101,33 @@ const fact = (service: string, date: string, basis: FactInput["basis"], path: Co
  * the same month. Only days in [from, to] are kept (earlier days of the month are read to take the difference).
  */
 export function dailyFacts(rows: CostRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
-  const money = new AmountCounter();
-  const facts: FactInput[] = [];
-  let unreadable = 0;
-  const sorted = rows.map((r) => ({ r, day: r.attributes?.date?.slice(0, 10) ?? "" })).sort((a, b) => a.day.localeCompare(b.day));
+  const b = new FactRows(null);
+  const sorted = rows.map((r) => ({ r, day: rowDay(r) })).sort((x, y) => x.day.localeCompare(y.day));
   let month = "";
   let prior = new Map<string, number>();
-  for (const { r, day } of sorted) {
-    if (!isDay(day)) {
-      unreadable++;
-      continue;
-    }
+  b.each(sorted, (x) => x.day, ({ r }, day) => {
     if (monthOf(day) !== month) {
       month = monthOf(day);
       prior = new Map();
     }
-    for (const [k, c] of charges(r, money)) {
+    for (const [k, c] of charges(r, b.money)) {
       const usd = c.cost - (prior.get(k) ?? 0);
       prior.set(k, c.cost);
-      if (day >= from && day <= to && Math.abs(usd) > 1e-9) facts.push(fact(service, day, "usage", c.path, usd));
+      if (day >= from && day <= to && Math.abs(usd) > 1e-9) b.push(fact(service, day, "usage", c.path, usd));
     }
-  }
-  return { facts, unreadable: unreadable + money.invalid };
+  });
+  return b.result();
 }
 
 /** Final monthly rows -> one invoice fact per charge on the month's 1st, for months whose 1st is in [from, to]. */
 export function monthlyFacts(rows: CostRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
-  const money = new AmountCounter();
-  const facts: FactInput[] = [];
-  let unreadable = 0;
-  for (const r of rows) {
-    const day = r.attributes?.date?.slice(0, 10) ?? "";
-    if (!isDay(day)) {
-      unreadable++;
-      continue;
-    }
+  const b = new FactRows(null);
+  b.each(rows, rowDay, (r, day) => {
     const first = monthOf(day);
-    if (first < from || first > to) continue;
-    for (const c of charges(r, money).values()) if (Math.abs(c.cost) > 1e-9) facts.push(fact(service, first, "invoice", c.path, c.cost));
-  }
-  return { facts, unreadable: unreadable + money.invalid };
+    if (first < from || first > to) return;
+    for (const c of charges(r, b.money).values()) if (Math.abs(c.cost) > 1e-9) b.push(fact(service, first, "invoice", c.path, c.cost));
+  });
+  return b.result();
 }
 
 /** Sales tax per day on the day's cost, one line of its own. */
@@ -162,8 +150,6 @@ async function readCost(ctx: CollectContext<DatadogOptions>, endpoint: "estimate
 
 /** Raw record kinds (raw store): estimated cost rows by day (month-to-date totals), historical cost rows by month. */
 export const DATADOG_KINDS = { estimated: "datadog.estimated", historical: "datadog.historical" } as const;
-
-const rowDay = (r: CostRow) => r.attributes?.date?.slice(0, 10) ?? "";
 
 /**
  * The vendor read. Months older than the estimated range come from historical cost (final); the current and previous
@@ -203,7 +189,6 @@ export async function fetchDatadog(ctx: CollectContext<DatadogOptions>): Promise
  * is one invoice on its 1st. Then the sales tax at today's `tax_rate`. No vendor call.
  */
 export function deriveDatadog(records: RawRecord[], ctx: DeriveContext<DatadogOptions>): CollectOutput {
-  const out = emptyOutput();
   const { from, to } = ctx.window;
   const service = ctx.options.service;
   const estimated = payloads<CostRow>(records, DATADOG_KINDS.estimated);
@@ -213,10 +198,7 @@ export function deriveDatadog(records: RawRecord[], ctx: DeriveContext<DatadogOp
   const m = monthlyFacts(historical, service, from, to);
   const facts = [...m.facts, ...d.facts];
   const tax = taxFacts(facts, service, ctx.options.tax_rate);
-  out.facts = [...facts, ...tax];
-  out.unreadable = d.unreadable + m.unreadable;
-  ctx.log({ event: "datadog_derived", from, to, daily_months: daily.size, historical_months: historical.length, facts: out.facts.length, products: new Set(facts.map((f) => f.path[0].id)).size, tax_facts: tax.length, tax_rate: ctx.options.tax_rate, unreadable: out.unreadable });
-  return out;
+  return derived(ctx, "datadog_derived", { facts: [...facts, ...tax], unreadable: d.unreadable + m.unreadable }, { daily_months: daily.size, historical_months: historical.length, products: new Set(facts.map((f) => f.path[0].id)).size, tax_facts: tax.length, tax_rate: ctx.options.tax_rate });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

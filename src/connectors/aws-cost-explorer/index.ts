@@ -3,10 +3,10 @@ import { ConnectorError } from "../../errors.ts";
 import { listField, paginate } from "../../http.ts";
 import { addDays } from "../../time.ts";
 import type { LogFn } from "../../types.ts";
-import { fact } from "../facts.ts";
+import { derived, fact } from "../facts.ts";
 import { AmountCounter, parseAmount } from "../money.ts";
 import { append, bucketRecords, bucketRows, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FactKind, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FactKind, type FetchOutput, type RawRecord } from "../types.ts";
 
 export interface AwsOptions {
   /** Service id the facts belong to. */
@@ -235,16 +235,13 @@ export function fetchWith(send: CeSend) {
 
 /** Stored Cost Explorer groups -> facts (toAwsFacts on pages rebuilt from them). No vendor call. */
 export function deriveAws(records: RawRecord[], ctx: DeriveContext<AwsOptions>): CollectOutput {
-  const out = emptyOutput();
   const money = new AmountCounter();
   const names: CeResponse[] = [{ ResultsByTime: [], DimensionValueAttributes: payloads<NonNullable<CeResponse["DimensionValueAttributes"]>[number]>(records, AWS_KINDS.account) }];
   const byAccount = groupBy(bucketRows<DayGroup>(records, AWS_KINDS.usage), (g) => g.account ?? "");
   const detail: AccountDetail[] = [...byAccount.entries()].map(([account, groups]) => ({ account, pages: pagesOf(groups) }));
   const special = pagesOf(bucketRows<DayGroup>(records, AWS_KINDS.special));
-  out.facts = toAwsFacts(names, detail, special, ctx.options, money).filter((f) => f.date >= ctx.window.from && f.date <= ctx.window.to);
-  out.unreadable = money.invalid;
-  ctx.log({ event: "aws_derived", from: ctx.window.from, to: ctx.window.to, accounts: detail.length, facts: out.facts.length, invalid_amounts: money.invalid, unreadable: out.unreadable });
-  return out;
+  const facts = toAwsFacts(names, detail, special, ctx.options, money).filter((f) => f.date >= ctx.window.from && f.date <= ctx.window.to);
+  return derived(ctx, "aws_derived", { facts, unreadable: money.invalid }, { accounts: detail.length, invalid_amounts: money.invalid });
 }
 
 /** One collect with a given sender (tests pass a fake): fetch, then derive, with no store between. */

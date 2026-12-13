@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { bearer, fieldCursor, lastIdCursor, nextOffset, nextPageCursor, vendorClient, VENDOR_TRIES } from "../src/connectors/client.ts";
-import { datedRows, fact, FactMerger, isDay, pathKey } from "../src/connectors/facts.ts";
+import { datedRows, derived, distinct, fact, FactMerger, FactRows, isDay, nonZeroNet, nonZeroNetOrList, pathKey } from "../src/connectors/facts.ts";
 import { readSpans } from "../src/connectors/read-loop.ts";
 import { connectorFor, monitoredConnectors } from "../src/connectors/registry.ts";
 import { entityRecords } from "../src/connectors/raw.ts";
@@ -104,6 +104,48 @@ describe("facts helpers", () => {
     assert.deepEqual([a.list, a.discount, a.net, a.quantity, a.unit], [7, 2, 5, 5, "Minutes"]);
     assert.equal(b.net, 9);
     assert.equal(pathKey("2026-12-01", path), "2026-12-01|r");
+  });
+
+  it("FactRows counts rows with no day, skips rows outside the window, counts unreadable amounts, merges by key and keeps per-row facts", () => {
+    const path = [{ kind: "sku" as const, id: "s", name: "s" }];
+    const rows = [{ d: "2026-12-01", v: 1 }, { d: "2026-12-01", v: "2" }, { d: "bad", v: 5 }, { d: "2026-11-30", v: 7 }, { d: "2026-12-02", v: "x" }, { d: "2026-12-02", v: 0 }];
+    const b = new FactRows({ from: "2026-12-01", to: "2026-12-02" });
+    const seen: string[] = [];
+    b.each(rows, (r) => r.d, (r, day) => {
+      seen.push(day);
+      const net = b.money.read(r.v);
+      if (net == null) return;
+      b.add(pathKey(day, path), fact({ service: "s", date: day, path, net }));
+    });
+    b.push(fact({ service: "s", date: "2026-12-02", path, net: 4 }));
+    b.unreadable(2);
+    assert.deepEqual(seen, ["2026-12-01", "2026-12-01", "2026-12-02", "2026-12-02"]);
+    const all = b.result();
+    assert.deepEqual(all.facts.map((f) => [f.date, f.net]), [["2026-12-01", 3], ["2026-12-02", 0], ["2026-12-02", 4]]);
+    // One row with no day, one unreadable amount, two counted by the connector.
+    assert.equal(all.unreadable, 4);
+    assert.deepEqual(b.result(nonZeroNet).facts.map((f) => f.net), [3, 4]);
+    // No window: every dated row.
+    const open = new FactRows(null);
+    open.each(rows, (r) => r.d, (r, day) => open.push(fact({ service: "s", date: day, path, net: 1 })));
+    assert.equal(open.result().facts.length, 5);
+  });
+
+  it("nonZeroNet and nonZeroNetOrList keep facts worth storing", () => {
+    const path = [{ kind: "sku" as const, id: "s", name: "s" }];
+    const credit = fact({ service: "s", date: "2026-12-01", path, net: 0, list: 2, discount: 2 });
+    const zero = fact({ service: "s", date: "2026-12-01", path, net: 1e-12 });
+    assert.deepEqual([nonZeroNet(credit), nonZeroNetOrList(credit), nonZeroNet(zero), nonZeroNetOrList(zero)], [false, true, false, false]);
+  });
+
+  it("derived() builds the output and logs one line: window, facts, the connector's counts, the net in cents, unreadable", () => {
+    const logs: Record<string, unknown>[] = [];
+    const facts = [fact({ service: "s", date: "2026-12-01", path: [{ kind: "project", id: "p1", name: "p1" }, { kind: "sku", id: "a", name: "a" }], net: 1.005 }), fact({ service: "s", date: "2026-12-02", path: [{ kind: "project", id: "p1", name: "p1" }, { kind: "sku", id: "b", name: "b" }], net: 2.333 })];
+    const out = derived({ id: "x", options: {}, window: { from: "2026-12-01", to: "2026-12-31", backfill: false }, now: new Date(), log: (m) => logs.push(m) }, "acme_derived", { facts, unreadable: 3 }, { projects: distinct(facts, 0), products: distinct(facts, 1) });
+    assert.equal(out.facts, facts);
+    assert.equal(out.unreadable, 3);
+    assert.deepEqual([out.held, out.paymentEvents, out.cards, out.unparsed], [[], [], [], 0]);
+    assert.deepEqual(logs, [{ event: "acme_derived", from: "2026-12-01", to: "2026-12-31", facts: 2, projects: 1, products: 2, net: 3.34, unreadable: 3 }]);
   });
 });
 

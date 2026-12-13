@@ -4,11 +4,11 @@ import { ConnectorError } from "../../errors.ts";
 import { listField } from "../../http.ts";
 import { daySpans } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, pathKey } from "../facts.ts";
-import { AmountCounter, parseAmount } from "../money.ts";
+import { derived, distinct, fact, FactRows, pathKey } from "../facts.ts";
+import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Google Cloud cost from the Cloud Billing detailed usage cost export in BigQuery
@@ -195,29 +195,23 @@ export function gcpPath(r: GcpRow): ContributorRef[] {
 
 /** Stored rows -> facts: net = cost + credits; tax rows are tax facts on the project. No vendor call. */
 export function deriveGcp(records: RawRecord[], ctx: DeriveContext<GcpOptions>): CollectOutput {
-  const out = emptyOutput();
-  const money = new AmountCounter();
-  const merger = new FactMerger();
-  const { from, to } = ctx.window;
+  const b = new FactRows(ctx.window);
   let credits = 0;
-  for (const r of bucketRows<GcpRow>(records, GCP_KINDS.cost)) {
-    if (r.day < from || r.day > to) continue;
-    const cost = money.read(r.cost);
-    const credit = money.read(r.credits ?? 0);
-    if (cost == null || credit == null) continue;
+  b.each(bucketRows<GcpRow>(records, GCP_KINDS.cost), (r) => r.day, (r, day) => {
+    const cost = b.money.read(r.cost);
+    const credit = b.money.read(r.credits ?? 0);
+    if (cost == null || credit == null) return;
     const net = cost + credit;
-    if (Math.abs(cost) < 1e-9 && Math.abs(credit) < 1e-9) continue;
+    if (Math.abs(cost) < 1e-9 && Math.abs(credit) < 1e-9) return;
     credits += credit;
     const tax = r.cost_type === "tax";
     const path = tax ? gcpPath(r).slice(0, 1) : gcpPath(r);
     const qty = tax || r.quantity == null ? null : parseAmount(r.quantity);
-    const f: FactInput = fact({ service: ctx.options.service, date: r.day, path, net, list: cost, discount: -credit, kind: tax ? "tax" : "usage", currency: r.currency || "USD", quantity: qty, unit: qty == null ? null : r.unit });
-    merger.add(`${pathKey(r.day, path)}|${f.kind}|${f.currency}`, f);
-  }
-  out.facts = merger.facts();
-  out.unreadable = money.invalid;
-  ctx.log({ event: "gcp_billing_derived", from, to, facts: out.facts.length, projects: new Set(out.facts.map((f) => f.path[0].id)).size, credits_usd: Math.round(credits * 100) / 100, invalid_amounts: money.invalid, unreadable: out.unreadable });
-  return out;
+    const f: FactInput = fact({ service: ctx.options.service, date: day, path, net, list: cost, discount: -credit, kind: tax ? "tax" : "usage", currency: r.currency || "USD", quantity: qty, unit: qty == null ? null : r.unit });
+    b.add(`${pathKey(day, path)}|${f.kind}|${f.currency}`, f);
+  });
+  const r = b.result();
+  return derived(ctx, "gcp_billing_derived", r, { projects: distinct(r.facts, 0), credits_usd: Math.round(credits * 100) / 100, invalid_amounts: b.money.invalid });
 }
 
 const optionsSchema = object({

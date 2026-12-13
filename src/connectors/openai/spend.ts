@@ -1,10 +1,9 @@
 import { addDays, daySpans } from "../../time.ts";
-import { fact, FactMerger, pathKey } from "../facts.ts";
+import { derived, fact, FactRows, pathKey } from "../facts.ts";
 import { keyLabel } from "../key-label.ts";
-import { AmountCounter } from "../money.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 import { listAll, openaiClient, readCosts, type CostBucket, type CostResult, type OpenAIKey, type OpenAIProject } from "./api.ts";
 
 export type { CostBucket, CostResult } from "./api.ts";
@@ -36,20 +35,17 @@ export function costPath(r: CostResult, keys: Map<string, OpenAIKey>): Contribut
  * A result whose amount is missing or not a number is counted, never stored as $0; a zero result is skipped.
  */
 export function toOpenAIFacts(buckets: CostBucket[], service: string, keys: Map<string, OpenAIKey>, from: string, to: string): { facts: FactInput[]; unreadable: number } {
-  const money = new AmountCounter();
-  const merged = new FactMerger();
-  for (const b of buckets) {
-    const date = bucketDay(b);
-    if (date < from || date > to) continue;
+  const rows = new FactRows({ from, to });
+  rows.each(buckets, bucketDay, (b, date) => {
     for (const r of b.results ?? []) {
-      const usd = money.read(r.amount?.value);
+      const usd = rows.money.read(r.amount?.value);
       if (usd == null || usd === 0) continue;
       const path = costPath(r, keys);
       const qty = typeof r.quantity === "number" ? r.quantity : null;
-      merged.add(pathKey(date, path), fact({ service, date, path, net: usd, currency: (r.amount?.currency ?? "usd").toUpperCase(), quantity: qty, unit: qty != null ? r.quantity_unit ?? null : null }));
+      rows.add(pathKey(date, path), fact({ service, date, path, net: usd, currency: (r.amount?.currency ?? "usd").toUpperCase(), quantity: qty, unit: qty != null ? r.quantity_unit ?? null : null }));
     }
-  }
-  return { facts: merged.facts(), unreadable: money.invalid };
+  });
+  return rows.result();
 }
 
 /** Every API key of every project (archived too, so old keys keep their names), by id. */
@@ -88,15 +84,11 @@ export async function fetchOpenAISpend(ctx: CollectContext<unknown>): Promise<Fe
 
 /** Stored buckets and keys -> facts at key > model > line item. No vendor call. */
 export function deriveOpenAISpend(records: RawRecord[], ctx: DeriveContext<{ service: string }>): CollectOutput {
-  const out = emptyOutput();
   const keys = new Map(payloads<OpenAIKey>(records, OPENAI_KINDS.key).map((k) => [k.id, k]));
   const r = toOpenAIFacts(payloads<CostBucket>(records, OPENAI_KINDS.cost), ctx.options.service, keys, ctx.window.from, ctx.window.to);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
   const named = new Set(r.facts.map((f) => f.path[0].id).filter((id) => keys.has(id))).size;
   const lines = new Set(r.facts.map((f) => f.path[0].id)).size;
-  ctx.log({ event: "openai_derived", from: ctx.window.from, to: ctx.window.to, facts: r.facts.length, keys_with_spend: lines, keys_unnamed: lines - named, unreadable: r.unreadable });
-  return out;
+  return derived(ctx, "openai_derived", r, { keys_with_spend: lines, keys_unnamed: lines - named });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

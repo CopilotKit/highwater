@@ -1,12 +1,12 @@
 import { envName, list, number, object, record, string } from "../../config/schema.ts";
 import { unexpectedShape } from "../../http.ts";
 import { bearer, nextOffset, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
+import { derived, fact, FactRows, isDay, nonZeroNetOrList, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
 import { fromCents } from "../money.ts";
 import { append, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { clipToSpan, readSpans, type Span } from "../read-loop.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Expo (EAS) spend per project and type for one Expo organization, from the GraphQL API (robot token, Viewer role):
@@ -183,12 +183,12 @@ const metricName = (m: string) => m.toLowerCase().replace(/_/g, " ");
 
 /** Builds, plan fees and overage -> facts at project > type > what, for days in [from, to]. */
 export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPeriod[], o: Pick<ExpoOptions, "service" | "account" | "build_prices" | "charged_priorities">, from: string, to: string): { facts: FactInput[]; unpriced: string[]; checks: { period: string; priced_after_credit: number; api_after_credit: number | null }[] } {
-  const merged = new FactMerger();
+  const merged = new FactRows(null);
   const unpriced = new Set<string>();
   const prices = { ...DEFAULT_BUILD_PRICES, ...o.build_prices };
   const names = new Map(apps.map((a) => [a.id, a.fullName]));
   const account: ContributorRef = { kind: "account", id: `account:${o.account}`, name: `Account (@${o.account})` };
-  const ordered = [...periods].sort((a, b) => a.start.localeCompare(b.start));
+  const ordered = [...periods].sort((x, y) => x.start.localeCompare(y.start));
   const periodOf = (iso: string) => ordered.find((p) => iso >= p.start && iso < p.end) ?? null;
   const creditLeft = new Map(ordered.map((p) => [p.start, buildCredit(p)]));
   const afterCredit = new Map<string, number>();
@@ -233,22 +233,18 @@ export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPer
     }
   }
   const checks = ordered.map((p) => ({ period: `${p.start.slice(0, 10)}..${p.end.slice(0, 10)}`, priced_after_credit: Math.round((afterCredit.get(p.start) ?? 0) * 100) / 100, api_after_credit: fromCents(p.usageCostAfterCreditCents) }));
-  return { facts: merged.facts().filter((f) => Math.abs(f.net) > 1e-9 || Math.abs(f.list) > 1e-9), unpriced: [...unpriced].sort(), checks };
+  return { facts: merged.result(nonZeroNetOrList).facts, unpriced: [...unpriced].sort(), checks };
 }
 
 /** Stored projects, builds and billing periods -> facts. No vendor call. */
 export function deriveExpo(records: RawRecord[], ctx: DeriveContext<ExpoOptions>): CollectOutput {
-  const out = emptyOutput();
   const apps = payloads<ExpoApp>(records, EXPO_KINDS.app);
   const builds = payloads<ExpoBuild>(records, EXPO_KINDS.build);
   const periods = payloads<ExpoPeriod>(records, EXPO_KINDS.period);
   const r = expoFacts(apps, builds, periods, ctx.options, ctx.window.from, ctx.window.to);
-  out.facts = r.facts;
   if (r.unpriced.length) ctx.log({ event: "expo_unpriced", builds: r.unpriced });
   for (const c of r.checks) ctx.log({ event: "expo_period_check", ...c });
-  const total = r.facts.reduce((t, f) => t + f.net, 0);
-  ctx.log({ event: "expo_derived", from: ctx.window.from, to: ctx.window.to, builds: builds.length, periods: periods.length, facts: r.facts.length, net: Math.round(total * 100) / 100 });
-  return out;
+  return derived(ctx, "expo_derived", { facts: r.facts, unreadable: 0 }, { builds: builds.length, periods: periods.length });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

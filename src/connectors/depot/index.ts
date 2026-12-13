@@ -1,6 +1,6 @@
 import { envName, number, object, optional, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, daysInMonth } from "../../time.ts";
+import { addDays, daysInMonth, monthEnd, monthStart, monthStarts } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
 import { derived, fact, FactMerger } from "../facts.ts";
 import { parseAmount } from "../money.ts";
@@ -195,8 +195,8 @@ function listDay<T>(client: VendorClient, method: string, field: string, day: st
 
 /** The daily series from the 1st of `day`'s month through `to` (or the month's end). */
 async function monthSeries(client: VendorClient, day: string, to: string): Promise<SeriesDay[]> {
-  const first = `${day.slice(0, 7)}-01`;
-  const last = addDays(first, daysInMonth(first) - 1);
+  const first = monthStart(day);
+  const last = monthEnd(first);
   const end = addDays(to < last ? to : last, 1);
   const body = JSON.stringify({ timeRange: { startAt: `${first}T00:00:00Z`, endAt: `${end}T00:00:00Z` } });
   const res = await client.post("/GetOrganizationUsageSeries", body);
@@ -225,7 +225,7 @@ async function fetchDepot(ctx: Ctx): Promise<FetchOutput> {
     buildRows += builds.length;
   }
   let seriesDays = 0;
-  for (let m = `${ctx.window.from.slice(0, 7)}-01`; m <= ctx.window.to; m = addDays(m, daysInMonth(m))) {
+  for (const m of monthStarts(ctx.window.from, ctx.window.to)) {
     const days = await monthSeries(client, m, ctx.window.to);
     const dated = days.filter((d) => d.date?.slice(0, 10));
     unreadable += days.length - dated.length;

@@ -71,6 +71,53 @@ export function daysInMonth(day: string): number {
   return new Date(Date.UTC(y, m, 0)).getUTCDate();
 }
 
+/** The 1st of `day`'s month (YYYY-MM-01). */
+export const monthStart = (day: string) => `${day.slice(0, 7)}-01`;
+
+/** The 1st of the month `n` months after `day`'s (n < 0: before). */
+export function addMonths(day: string, n: number): string {
+  const [y, m] = day.split("-").map(Number);
+  return isoDay(new Date(Date.UTC(y, m - 1 + n, 1)));
+}
+
+/** The last day of `day`'s month. */
+export function monthEnd(day: string): string {
+  const [y, m] = day.split("-").map(Number);
+  return isoDay(new Date(Date.UTC(y, m, 0)));
+}
+
+/** The 1st of every month that [from, to] touches, oldest first. */
+export function monthStarts(from: string, to: string): string[] {
+  const out: string[] = [];
+  for (let m = monthStart(from); m <= to; m = addMonths(m, 1)) out.push(m);
+  return out;
+}
+
+/** [from, to] cut at month ends: one span per calendar month, the first and last clipped to the range. */
+export function monthSpans(from: string, to: string): { from: string; to: string }[] {
+  const out: { from: string; to: string }[] = [];
+  for (let d = from; d <= to; ) {
+    const end = monthEnd(d) < to ? monthEnd(d) : to;
+    out.push({ from: d, to: end });
+    d = addDays(end, 1);
+  }
+  return out;
+}
+
+/**
+ * A window for a vendor that serves recent days one by one and older ones by the month: the days from `dailyFrom` (at
+ * the earliest `from`) through `to`, and before them the calendar months of the window (clipped to it and to the day
+ * before the first of those days).
+ */
+export function tieredSpans(from: string, to: string, dailyFrom: string): { months: { from: string; to: string }[]; days: string[] } {
+  const first = dailyFrom > from ? dailyFrom : from;
+  const beforeDaily = addDays(first, -1);
+  const months = monthSpans(from, beforeDaily < to ? beforeDaily : to);
+  const days: string[] = [];
+  for (let d = first; d <= to; d = addDays(d, 1)) days.push(d);
+  return { months, days };
+}
+
 /** "Nov 8" for a YYYY-MM-DD day. */
 export function fmtDay(day: string): string {
   return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(new Date(`${day}T00:00:00Z`));

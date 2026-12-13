@@ -1,6 +1,6 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, daySpans } from "../../time.ts";
+import { addDays, daySpans, monthStart } from "../../time.ts";
 import { vendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
@@ -134,7 +134,7 @@ export function langsmithFacts(rows: LangsmithUsageRow[], o: LangsmithOptions, f
                 unpriced.add(meter);
                 continue;
             }
-            const month = `${day.slice(0, 7)}|${meter}`;
+            const month = `${monthStart(day)}|${meter}`;
             const free = left.get(month) ?? included[meter] ?? 0;
             const billed = Math.max(0, qty - free);
             left.set(month, Math.max(0, free - qty));

@@ -1,6 +1,6 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, isoDay } from "../../time.ts";
+import { addDays, addMonths, isoDay, monthEnd, monthStart, tieredSpans } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
@@ -120,11 +120,6 @@ export interface NeonProject {
 /** Raw record kinds (raw store): usage by granularity, day and project; project names by id. */
 export const NEON_KINDS = { usage: "neon.usage", project: "neon.project" } as const;
 
-const monthOf = (day: string) => `${day.slice(0, 7)}-01`;
-const addMonths = (first: string, n: number) => {
-  const [y, m] = first.split("-").map(Number);
-  return isoDay(new Date(Date.UTC(y, m - 1 + n, 1)));
-};
 const usageDay = (u: NeonUsage) => u.start;
 
 /** Every project's usage rows of one response, flattened, with the period's plan on each. */
@@ -178,18 +173,20 @@ export async function fetchNeon(ctx: CollectContext<NeonOptions>): Promise<Fetch
   const { from, to } = ctx.window;
   const today = isoDay(ctx.now);
   const dailyFrom = maxDay(from, addDays(today, -DAILY_DAYS));
-  const monthlyFloor = addMonths(monthOf(today), -MONTHLY_MONTHS);
+  const monthlyFloor = addMonths(today, -MONTHLY_MONTHS);
   const client = neonClient(ctx);
   const projects = await readProjects(client, ctx);
   ctx.log({ event: "neon_projects_read", projects: projects.length, ms: Date.now() - started });
+  const tiers = tieredSpans(from, to, dailyFrom);
   const spans: { from: string; to: string; granularity: NeonUsage["granularity"] }[] = [];
-  if (from < dailyFrom) {
-    const mFrom = maxDay(monthOf(from), monthlyFloor);
-    const mTo = addMonths(monthOf(dailyFrom > to ? to : dailyFrom), 1);
-    if (monthOf(from) < monthlyFloor) ctx.log({ event: "neon_history_clipped", from, monthly_floor: monthlyFloor });
-    if (mFrom < mTo) spans.push({ from: mFrom, to: addDays(mTo, -1), granularity: "monthly" });
+  if (tiers.months.length) {
+    // Monthly totals are whole months: through the end of the month the daily range starts in.
+    const mFrom = maxDay(monthStart(from), monthlyFloor);
+    const mTo = monthEnd(dailyFrom > to ? to : dailyFrom);
+    if (monthStart(from) < monthlyFloor) ctx.log({ event: "neon_history_clipped", from, monthly_floor: monthlyFloor });
+    if (mFrom <= mTo) spans.push({ from: mFrom, to: mTo, granularity: "monthly" });
   }
-  if (dailyFrom <= to) spans.push({ from: dailyFrom, to, granularity: "daily" });
+  if (tiers.days.length) spans.push({ from: tiers.days[0], to, granularity: "daily" });
   return readSpans<NeonUsage>(ctx, {
     source: SOURCE,
     kind: NEON_KINDS.usage,
@@ -230,7 +227,7 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
   };
   const dailyByMonth = new Map<string, Map<string, number>>();
   for (const u of daily) {
-    const k = `${monthOf(usageDay(u))}|${u.project_id}|${u.plan}`;
+    const k = `${monthStart(usageDay(u))}|${u.project_id}|${u.plan}`;
     const acc = dailyByMonth.get(k) ?? new Map<string, number>();
     for (const [metric, q] of qty(u)) acc.set(metric, (acc.get(metric) ?? 0) + q);
     dailyByMonth.set(k, acc);
@@ -238,7 +235,7 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
   const used = new Map<string, number>();
   const push = (day: string, project: string, plan: string, metric: string, q: number) => {
     if (Math.abs(q) < 1e-12) return;
-    const key = `${monthOf(day)}|${project}|${metric}`;
+    const key = `${monthStart(day)}|${project}|${metric}`;
     const free = included[metric] ?? 0;
     const before = used.get(key) ?? 0;
     used.set(key, before + q);

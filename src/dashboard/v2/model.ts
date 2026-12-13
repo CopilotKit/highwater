@@ -9,7 +9,7 @@ import { isExcludedSource } from "../../spend/exclusions.ts";
 import { buildSeries, contributorOwner, denseDays, monthProjection, monthToDate, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
 import { unseenAlertText, unseenCardLabel, unseenTitle } from "../../spend/unseen.ts";
 import { localDays, localToday } from "../../local-day.ts";
-import { addDays, daysInMonth, fmtDay } from "../../time.ts";
+import { addDays, addMonths, daysInMonth, fmtDay, monthEnd, monthStart } from "../../time.ts";
 import { Level, type LevelValue } from "../../types.ts";
 import { cardLevel, kindOrder, weekStart } from "../model.ts";
 import type { ExcludedSpend, PersonalCharge } from "../../db.ts";
@@ -43,9 +43,9 @@ export function v2WindowStart(today: string, month: string = monthFirst(today), 
 
 // ---- day and month helpers ----
 
-export const monthFirst = (day: string) => `${day.slice(0, 7)}-01`;
-const prevMonth = (first: string) => monthFirst(addDays(first, -1));
-export const monthLast = (first: string) => addDays(first, daysInMonth(first) - 1);
+export const monthFirst = monthStart;
+const prevMonth = (first: string) => addMonths(first, -1);
+export const monthLast = monthEnd;
 export const monthName = (first: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long" }).format(new Date(`${first}T00:00:00Z`));
 const minDay = (a: string, b: string) => (a < b ? a : b);
 const maxDay = (a: string, b: string) => (a > b ? a : b);

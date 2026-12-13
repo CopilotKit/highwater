@@ -9,6 +9,7 @@ import type { CollectContext } from "../src/connectors/types.ts";
 import { ownerFields, watch } from "../src/connectors/watch.ts";
 import { ApiError } from "../src/http.ts";
 import type { FetchLike } from "../src/types.ts";
+import { addMonths, monthEnd, monthSpans, monthStart, monthStarts, tieredSpans } from "../src/time.ts";
 import { noSleep } from "./helpers.ts";
 
 type Call = { url: string; method: string; headers: Record<string, string>; body?: string };
@@ -187,5 +188,36 @@ describe("one connector interface", () => {
   it("the runway monitors are Connector members, in run order (anthropic a stub)", () => {
     assert.deepEqual(monitoredConnectors().map((c) => `${c.describe.type}${c.monitor?.stub ? ":stub" : ""}`), ["openrouter", "openai", "anthropic:stub"]);
     assert.ok(connectorFor("openai")?.fetch && connectorFor("openai")?.derive && connectorFor("openai")?.monitor);
+  });
+});
+
+describe("time: month helpers", () => {
+  it("monthStart, addMonths and monthEnd across years and leap Februaries", () => {
+    assert.equal(monthStart("2026-12-31"), "2026-12-01");
+    assert.deepEqual([addMonths("2026-12-15", 1), addMonths("2026-01-31", -1), addMonths("2026-03-01", -13), addMonths("2026-05-09", 0)], ["2027-01-01", "2025-12-01", "2025-02-01", "2026-05-01"]);
+    assert.deepEqual([monthEnd("2028-02-03"), monthEnd("2026-02-28"), monthEnd("2026-12-01")], ["2028-02-29", "2026-02-28", "2026-12-31"]);
+  });
+
+  it("monthStarts and monthSpans cover [from, to] month by month", () => {
+    assert.deepEqual(monthStarts("2026-11-15", "2027-01-02"), ["2026-11-01", "2026-12-01", "2027-01-01"]);
+    assert.deepEqual(monthStarts("2026-12-01", "2026-12-01"), ["2026-12-01"]);
+    assert.deepEqual(monthStarts("2027-01-02", "2026-12-31"), []);
+    assert.deepEqual(monthSpans("2026-11-15", "2027-01-02"), [
+      { from: "2026-11-15", to: "2026-11-30" },
+      { from: "2026-12-01", to: "2026-12-31" },
+      { from: "2027-01-01", to: "2027-01-02" },
+    ]);
+    assert.deepEqual(monthSpans("2026-12-03", "2026-12-02"), []);
+  });
+
+  it("tieredSpans: calendar months before the daily range (clipped), single days from it", () => {
+    assert.deepEqual(tieredSpans("2026-10-20", "2026-12-12", "2026-12-05"), {
+      months: [{ from: "2026-10-20", to: "2026-10-31" }, { from: "2026-11-01", to: "2026-11-30" }, { from: "2026-12-01", to: "2026-12-04" }],
+      days: ["2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12"],
+    });
+    // The window starts inside the daily range: days only.
+    assert.deepEqual(tieredSpans("2026-12-10", "2026-12-12", "2026-12-05"), { months: [], days: ["2026-12-10", "2026-12-11", "2026-12-12"] });
+    // The window ends before the daily range: months only.
+    assert.deepEqual(tieredSpans("2026-08-20", "2026-09-10", "2026-12-05"), { months: [{ from: "2026-08-20", to: "2026-08-31" }, { from: "2026-09-01", to: "2026-09-10" }], days: [] });
   });
 });

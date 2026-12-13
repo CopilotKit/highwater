@@ -1,0 +1,4 @@
+{"success": true, "errors": [], "messages": [], "result": [
+  {"ChargePeriodStart": "2026-11-20T00:00:00Z", "ChargePeriodEnd": "2026-11-21T00:00:00Z", "ServiceName": "Workers", "ChargeDescription": "Workers Standard requests", "ZoneName": null, "BilledCost": 1.25, "ConsumedQuantity": 5000000, "ConsumedUnit": "requests", "BillingCurrency": "USD"},
+  {"ChargePeriodStart": "2026-11-20T00:00:00Z", "ChargePeriodEnd": "2026-11-21T00:00:00Z", "ServiceName": "R2", "ChargeDescription": "R2 storage", "ZoneName": "alpha.test", "BilledCost": "0.75", "ConsumedQuantity": 50, "ConsumedUnit": "GB-month", "BillingCurrency": "USD"}
+]}

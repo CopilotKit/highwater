@@ -1,0 +1,4 @@
+{"data": {"projects": {"pageInfo": {"hasNextPage": false, "endCursor": "c1"}, "edges": [
+  {"node": {"id": "p-web", "name": "website", "services": {"edges": [{"node": {"id": "s-api", "name": "api"}}, {"node": {"id": "s-pg", "name": "Postgres"}}]}, "environments": {"edges": [{"node": {"id": "e-prod", "name": "production"}}, {"node": {"id": "e-stg", "name": "staging"}}]}}},
+  {"node": {"id": "p-idle", "name": "idle", "services": {"edges": []}, "environments": {"edges": [{"node": {"id": "e-i", "name": "production"}}]}}}
+]}}}

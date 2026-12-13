@@ -1,0 +1,282 @@
+import { envName, list, number, object, record, string } from "../../config/schema.ts";
+import { unexpectedShape } from "../../http.ts";
+import { bearer, nextOffset, vendorClient, type VendorClient } from "../client.ts";
+import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
+import { graphql } from "../graphql.ts";
+import { fromCents } from "../money.ts";
+import { entityRecords, payloads, viaRaw } from "../raw.ts";
+import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+
+/**
+ * Expo (EAS) spend per project and type for one Expo organization, from the GraphQL API (robot token, Viewer role):
+ *   POST https://api.expo.dev/graphql
+ *     account.byName { appsPaginated }                          the projects
+ *     app.byId { builds(offset, limit) }                         every build, newest first (platform, priority, resource class)
+ *     account.byName { billingPeriodUsage(date), usageMetrics.byBillingPeriod(date) }
+ *                                                                each billing period: the plan fee, usage cost before and
+ *                                                                after the plan's credit, and the overage per service metric
+ * Builds are priced per build at Expo's published flat fee (docs.expo.dev/billing/usage-based-pricing: a build at higher
+ * priority, by platform and resource class); the plan's build credit is taken off in build order within its billing
+ * period (list = the fee, net = what the credit did not cover). Updates and other services are the period's overage cost
+ * from the API, on the period's first day. The plan fee is the period's recurring cost, on its first day.
+ * Line items: project > type (Builds, Updates, ...) > what (iOS medium, unique updaters, ...); the plan is the account's.
+ */
+const SOURCE = "expo";
+const DEFAULT_SERVICE = "expo";
+const PATH = "/graphql";
+const BUILD_PAGE = 50;
+/** Billing periods walked back from the window's end at most (a year and a bit). */
+const MAX_PERIODS = 14;
+
+export interface ExpoOptions {
+  service: string;
+  /** The Expo organization (account name), e.g. "acme". */
+  account: string;
+  /** Per "<PLATFORM>:<RESOURCE CLASS>": the fee of one build. Merged over DEFAULT_BUILD_PRICES. */
+  build_prices: Record<string, number>;
+  /** Build priorities that are charged (a normal-priority build on the free tier is not). */
+  charged_priorities: string[];
+  auth: { token_env: string };
+}
+
+/** Published per-build fees (expo.dev/pricing, Dec 2026). */
+export const DEFAULT_BUILD_PRICES: Record<string, number> = { "ANDROID:MEDIUM": 1, "ANDROID:LARGE": 2, "IOS:MEDIUM": 2, "IOS:LARGE": 4 };
+
+export interface ExpoApp {
+  id: string;
+  fullName: string;
+}
+
+export interface ExpoBuild {
+  id: string;
+  app_id: string;
+  platform?: string | null;
+  status?: string | null;
+  priority?: string | null;
+  resourceClassDisplayName?: string | null;
+  isWaived?: boolean | null;
+  createdAt?: string | null;
+}
+
+interface Metric {
+  service?: string | null;
+  serviceMetric?: string | null;
+  value?: number | null;
+  limit?: number | null;
+  totalCost?: number | null;
+}
+
+/** One billing period: its dates and what the API says it costs. */
+export interface ExpoPeriod {
+  start: string;
+  end: string;
+  planCode: string | null;
+  totalCostCents: number | null;
+  usageCostCents: number | null;
+  usageCostAfterCreditCents: number | null;
+  recurringCostCents: number | null;
+  planMetrics: Metric[];
+  overageMetrics: Metric[];
+}
+
+/** Raw record kinds: projects and billing periods (metadata), builds (dated by their UTC creation day). */
+export const EXPO_KINDS = { app: "expo.app", build: "expo.build", period: "expo.period" } as const;
+
+const buildDay = (b: ExpoBuild) => b.createdAt?.slice(0, 10) ?? "";
+
+const APPS_Q = `query($n: String!, $a: String) { account { byName(accountName: $n) { id appsPaginated(first: 50, after: $a) { pageInfo { hasNextPage endCursor } edges { node { id fullName } } } } } }`;
+const BUILDS_Q = `query($id: String!, $o: Int!, $l: Int!) { app { byId(appId: $id) { builds(offset: $o, limit: $l) { id platform status priority resourceClassDisplayName isWaived createdAt } } } }`;
+const PERIOD_Q = `query($n: String!, $d: DateTime!) { account { byName(accountName: $n) {
+  billingPeriod(date: $d) { start end }
+  billingPeriodUsage(date: $d) { planCode totalCostCents usageCostCents usageCostAfterCreditCents recurringCostCents }
+  usageMetrics { byBillingPeriod(date: $d) { planMetrics { service serviceMetric value limit } overageMetrics { service serviceMetric value totalCost } } }
+} } }`;
+
+function expoClient(ctx: CollectContext<ExpoOptions>): VendorClient {
+  return vendorClient({ source: SOURCE, base: "https://api.expo.dev", headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log });
+}
+
+async function readApps(client: VendorClient, account: string): Promise<ExpoApp[]> {
+  type Conn = { pageInfo?: { hasNextPage?: boolean; endCursor?: string }; edges?: { node: ExpoApp }[] };
+  const edges = await client.pages<{ node: ExpoApp }, string>("apps", async (after) => {
+    const d = await graphql<{ account?: { byName?: { appsPaginated?: Conn } } }>(client, PATH, "apps", APPS_Q, { n: account, a: after });
+    const c = d.account?.byName?.appsPaginated;
+    if (!Array.isArray(c?.edges)) throw unexpectedShape(SOURCE, `${PATH} apps`);
+    return { items: c.edges, next: c.pageInfo?.hasNextPage ? (c.pageInfo.endCursor ?? null) : null };
+  });
+  return edges.map((e) => ({ id: e.node.id, fullName: e.node.fullName }));
+}
+
+/** One project's builds created on or after `from` (newest first; stops at the first page that reaches before it). */
+async function readBuilds(client: VendorClient, app: ExpoApp, from: string): Promise<ExpoBuild[]> {
+  return client.pages<ExpoBuild, number>(`builds ${app.fullName}`, async (offset) => {
+    const d = await graphql<{ app?: { byId?: { builds?: Omit<ExpoBuild, "app_id">[] } } }>(client, PATH, "builds", BUILDS_Q, { id: app.id, o: offset ?? 0, l: BUILD_PAGE });
+    const page = d.app?.byId?.builds;
+    if (!Array.isArray(page)) throw unexpectedShape(SOURCE, `${PATH} builds`);
+    const items = page.map((b) => ({ ...b, app_id: app.id }));
+    const reachedFrom = items.some((b) => isDay(buildDay(b)) && buildDay(b) < from);
+    return { items: items.filter((b) => !isDay(buildDay(b)) || buildDay(b) >= from), next: reachedFrom ? null : nextOffset(offset, page.length, BUILD_PAGE) };
+  });
+}
+
+/** The billing periods that overlap the window, newest first, back to the first one with no paid plan. */
+async function readPeriods(client: VendorClient, account: string, from: string, to: string): Promise<ExpoPeriod[]> {
+  type Usage = { planCode?: string | null; totalCostCents?: number | null; usageCostCents?: number | null; usageCostAfterCreditCents?: number | null; recurringCostCents?: number | null };
+  type Body = { account?: { byName?: { billingPeriod?: { start: string; end: string }; billingPeriodUsage?: Usage | null; usageMetrics?: { byBillingPeriod?: { planMetrics?: Metric[]; overageMetrics?: Metric[] } | null } } } };
+  const out: ExpoPeriod[] = [];
+  let date = `${to}T12:00:00.000Z`;
+  for (let i = 0; i < MAX_PERIODS; i++) {
+    const d = await graphql<Body>(client, PATH, "billingPeriod", PERIOD_Q, { n: account, d: date });
+    const a = d.account?.byName;
+    if (!a?.billingPeriod?.start) throw unexpectedShape(SOURCE, `${PATH} billingPeriod`);
+    const u = a.billingPeriodUsage;
+    if (!u) break; // no paid plan in this period (and none before it)
+    const m = a.usageMetrics?.byBillingPeriod;
+    out.push({ start: a.billingPeriod.start, end: a.billingPeriod.end, planCode: u.planCode ?? null, totalCostCents: u.totalCostCents ?? null, usageCostCents: u.usageCostCents ?? null, usageCostAfterCreditCents: u.usageCostAfterCreditCents ?? null, recurringCostCents: u.recurringCostCents ?? null, planMetrics: m?.planMetrics ?? [], overageMetrics: m?.overageMetrics ?? [] });
+    if (a.billingPeriod.start.slice(0, 10) <= from) break;
+    date = new Date(Date.parse(a.billingPeriod.start) - 1000).toISOString();
+  }
+  return out;
+}
+
+/** The vendor read: projects, each project's builds in the window, and the billing periods that overlap it. */
+export async function fetchExpo(ctx: CollectContext<ExpoOptions>): Promise<FetchOutput> {
+  const started = Date.now();
+  const client = expoClient(ctx);
+  const apps = await readApps(client, ctx.options.account);
+  const builds: ExpoBuild[] = [];
+  for (const app of apps) {
+    const t0 = Date.now();
+    const got = (await readBuilds(client, app, ctx.window.from)).filter((b) => !isDay(buildDay(b)) || buildDay(b) <= ctx.window.to);
+    builds.push(...got);
+    ctx.log({ event: "expo_builds_read", project: app.fullName, from: ctx.window.from, to: ctx.window.to, builds: got.length, ms: Date.now() - t0 });
+  }
+  const t1 = Date.now();
+  const periods = await readPeriods(client, ctx.options.account, ctx.window.from, ctx.window.to);
+  ctx.log({ event: "expo_periods_read", periods: periods.length, plans: [...new Set(periods.map((p) => p.planCode))], ms: Date.now() - t1 });
+  const dated = builds.filter((b) => isDay(buildDay(b)));
+  const unreadable = builds.length - dated.length;
+  const records = [...entityRecords(EXPO_KINDS.app, apps, (a) => a.id), ...entityRecords(EXPO_KINDS.period, periods, (p) => p.start), ...entityRecords(EXPO_KINDS.build, dated, (b) => b.id, buildDay)];
+  ctx.log({ event: "expo_read", from: ctx.window.from, to: ctx.window.to, projects: apps.length, builds: dated.length, periods: periods.length, records: records.length, unreadable, ms: Date.now() - started });
+  return { records, complete: [EXPO_KINDS.build], unreadable };
+}
+
+const TITLE: Record<string, string> = { IOS: "iOS", ANDROID: "Android" };
+const resourceClass = (b: ExpoBuild) => (/large/i.test(b.resourceClassDisplayName ?? "") ? "LARGE" : "MEDIUM");
+/** A build the fee applies to: it ran (finished or errored), at a charged priority, and was not waived. */
+const charged = (b: ExpoBuild, priorities: string[]) => (b.status === "FINISHED" || b.status === "ERRORED") && !b.isWaived && priorities.includes(b.priority ?? "");
+const buildCredit = (p: ExpoPeriod) => (p.planMetrics.find((m) => m.service === "BUILDS" && m.serviceMetric === "BUILDS")?.limit ?? 0) / 100;
+const metricName = (m: string) => m.toLowerCase().replace(/_/g, " ");
+
+/** Builds, plan fees and overage -> facts at project > type > what, for days in [from, to]. */
+export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPeriod[], o: Pick<ExpoOptions, "service" | "account" | "build_prices" | "charged_priorities">, from: string, to: string): { facts: FactInput[]; unpriced: string[]; checks: { period: string; priced_after_credit: number; api_after_credit: number | null }[] } {
+  const merged = new FactMerger();
+  const unpriced = new Set<string>();
+  const prices = { ...DEFAULT_BUILD_PRICES, ...o.build_prices };
+  const names = new Map(apps.map((a) => [a.id, a.fullName]));
+  const account: ContributorRef = { kind: "account", id: `account:${o.account}`, name: `Account (@${o.account})` };
+  const ordered = [...periods].sort((a, b) => a.start.localeCompare(b.start));
+  const periodOf = (iso: string) => ordered.find((p) => iso >= p.start && iso < p.end) ?? null;
+  const creditLeft = new Map(ordered.map((p) => [p.start, buildCredit(p)]));
+  const afterCredit = new Map<string, number>();
+  for (const b of [...builds].sort((x, y) => (x.createdAt ?? "").localeCompare(y.createdAt ?? "") || x.id.localeCompare(y.id))) {
+    const day = buildDay(b);
+    if (!isDay(day) || !charged(b, o.charged_priorities)) continue;
+    const key = `${b.platform ?? "?"}:${resourceClass(b)}`;
+    const fee = prices[key];
+    if (fee == null) {
+      unpriced.add(key);
+      continue;
+    }
+    const p = periodOf(b.createdAt ?? "");
+    const left = p ? (creditLeft.get(p.start) ?? 0) : 0;
+    const credit = Math.min(fee, left);
+    if (p) {
+      creditLeft.set(p.start, left - credit);
+      afterCredit.set(p.start, (afterCredit.get(p.start) ?? 0) + fee - credit);
+    }
+    if (day < from || day > to) continue;
+    const what = `${TITLE[b.platform ?? ""] ?? b.platform} ${resourceClass(b).toLowerCase()}`;
+    const path: ContributorRef[] = [
+      { kind: "project", id: b.app_id, name: names.get(b.app_id) ?? b.app_id },
+      { kind: "sku", id: "builds", name: "Builds" },
+      { kind: "other", id: key, name: what },
+    ];
+    merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: fee - credit, list: fee, discount: credit, quantity: 1, unit: "build" }));
+  }
+  for (const p of ordered) {
+    const day = p.start.slice(0, 10);
+    if (!isDay(day) || day < from || day > to) continue;
+    const fee = fromCents(p.recurringCostCents) ?? 0;
+    if (fee > 0) {
+      const path: ContributorRef[] = [account, { kind: "sku", id: "plan", name: "Plan" }, { kind: "other", id: p.planCode ?? "plan", name: p.planCode ?? "plan" }];
+      merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: fee }));
+    }
+    for (const m of p.overageMetrics) {
+      if (m.service === "BUILDS" || !m.totalCost) continue; // builds are priced per build above
+      const usd = (m.totalCost ?? 0) / 100;
+      const path: ContributorRef[] = [account, { kind: "sku", id: (m.service ?? "other").toLowerCase(), name: m.service === "UPDATES" ? "Updates" : metricName(m.service ?? "other") }, { kind: "other", id: m.serviceMetric ?? "metric", name: metricName(m.serviceMetric ?? "metric") }];
+      merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: m.value ?? null }));
+    }
+  }
+  const checks = ordered.map((p) => ({ period: `${p.start.slice(0, 10)}..${p.end.slice(0, 10)}`, priced_after_credit: Math.round((afterCredit.get(p.start) ?? 0) * 100) / 100, api_after_credit: fromCents(p.usageCostAfterCreditCents) }));
+  return { facts: merged.facts().filter((f) => Math.abs(f.net) > 1e-9 || Math.abs(f.list) > 1e-9), unpriced: [...unpriced].sort(), checks };
+}
+
+/** Stored projects, builds and billing periods -> facts. No vendor call. */
+export function deriveExpo(records: RawRecord[], ctx: DeriveContext<ExpoOptions>): CollectOutput {
+  const out = emptyOutput();
+  const apps = payloads<ExpoApp>(records, EXPO_KINDS.app);
+  const builds = payloads<ExpoBuild>(records, EXPO_KINDS.build);
+  const periods = payloads<ExpoPeriod>(records, EXPO_KINDS.period);
+  const r = expoFacts(apps, builds, periods, ctx.options, ctx.window.from, ctx.window.to);
+  out.facts = r.facts;
+  if (r.unpriced.length) ctx.log({ event: "expo_unpriced", builds: r.unpriced });
+  for (const c of r.checks) ctx.log({ event: "expo_period_check", ...c });
+  const total = r.facts.reduce((t, f) => t + f.net, 0);
+  ctx.log({ event: "expo_derived", from: ctx.window.from, to: ctx.window.to, builds: builds.length, periods: periods.length, facts: r.facts.length, net: Math.round(total * 100) / 100 });
+  return out;
+}
+
+/** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */
+export const collectExpo = viaRaw(fetchExpo, deriveExpo);
+
+const optionsSchema = object({
+  service: string({ default: DEFAULT_SERVICE }),
+  account: string({ pattern: /^[a-z0-9][a-z0-9_-]*$/, hint: "the Expo organization name" }),
+  build_prices: record(number({ min: 0 })),
+  charged_priorities: list(string(), { default: ["HIGH"] }),
+  auth: object({ token_env: envName("EXPO_TOKEN") }),
+});
+
+/** Expo: builds per project priced per build, plan fees and overage per billing period (EAS GraphQL API). */
+export const expo: Connector<ExpoOptions> = {
+  describe: {
+    type: "expo",
+    vendor: "expo",
+    name: "Expo",
+    defaultCategory: "hosting",
+    costType: "metered",
+    kinds: ["project", "account", "sku", "other"],
+    credentials: [
+      {
+        option: "token_env",
+        what: "Robot access token",
+        scope: "access token of a robot user with the Viewer role (VIEW permission) in the one organization",
+        readOnly: true,
+        required: true,
+      },
+    ],
+    everyHours: 6,
+    settleDays: 1,
+    rereadDays: 3,
+    lookback: { days: 3 },
+    onePerType: true,
+  },
+  options: optionsSchema as Connector<ExpoOptions>["options"],
+  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  fetch: fetchExpo,
+  derive: deriveExpo,
+  collect: collectExpo,
+};
+

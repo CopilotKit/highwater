@@ -1,0 +1,1 @@
+{"data": {"account": {"byName": {"id": "acct-1", "appsPaginated": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "edges": [{"node": {"id": "app-1", "fullName": "@acme/mobile"}}]}}}}}

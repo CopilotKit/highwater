@@ -1,0 +1,296 @@
+import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseConfig } from "../src/config/index.ts";
+import { cloudflare, type CloudflareOptions } from "../src/connectors/cloudflare/index.ts";
+import { expo, type ExpoOptions } from "../src/connectors/expo/index.ts";
+import { invoiceChecks, railway, railwaySpans, type RailwayInvoice, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
+import type { CollectContext, FactInput } from "../src/connectors/types.ts";
+import { connect, loadFacts, loadServices, migrate, type Db } from "../src/db.ts";
+import { ApiError } from "../src/http.ts";
+import { LogOutputs } from "../src/outputs/sinks.ts";
+import { rederive } from "../src/spend/derive.ts";
+import { collectOnce } from "../src/spend/run.ts";
+import { countsTowardTotal } from "../src/spend/series.ts";
+import type { FetchLike } from "../src/types.ts";
+import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
+
+/**
+ * The Railway (GraphQL usage per project, service and environment, priced at the published rates), Cloudflare (account
+ * invoices attributed to zone and product, pay-as-you-go FOCUS rows) and Expo (builds priced per build, plan fee and
+ * overage per billing period) connectors, against synthetic fixtures shaped like the live responses. None is a spend
+ * source: the Brex charges stay the spend and these are each service's breakdown.
+ */
+
+type Json = Record<string, unknown>;
+interface Call {
+  url: string;
+  headers: Record<string, string>;
+  body: Json | null;
+}
+
+const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+const missing = { ok: false, status: 404, json: async () => ({}) };
+
+/** Railway usage rows for one project query (the same every day): what a day of p-web looks like. */
+const WEB_DAY = [
+  { measurement: "CPU_USAGE", value: 43_200, tags: { serviceId: "s-api", environmentId: "e-prod" } },
+  { measurement: "MEMORY_USAGE_GB", value: 4_320, tags: { serviceId: "s-api", environmentId: "e-prod" } },
+  { measurement: "DISK_USAGE_GB", value: 43_200, tags: { serviceId: "s-pg", environmentId: "e-prod" } },
+  { measurement: "NETWORK_TX_GB", value: 2, tags: { serviceId: "s-old", environmentId: "e-stg" } },
+  { measurement: "BACKUP_USAGE_GB", value: 0, tags: { serviceId: "s-pg", environmentId: "e-prod" } },
+];
+/** Workspace-wide by project: p-web used things, p-gone is a deleted project, p-idle used nothing. */
+const BY_PROJECT = [
+  { measurement: "CPU_USAGE", value: 43_200, tags: { projectId: "p-web" } },
+  { measurement: "MEMORY_USAGE_GB", value: 43_200, tags: { projectId: "p-gone" } },
+  { measurement: "CPU_USAGE", value: 0, tags: { projectId: "p-idle" } },
+];
+
+/** Expo billing periods by the date asked: Dec (paid plan, $5 build credit, updates overage), Nov (free), before: none. */
+function expoPeriod(date: string): Json {
+  const period = (start: string, end: string, usage: Json | null, metrics: Json | null) => ({ data: { account: { byName: { billingPeriod: { start, end }, billingPeriodUsage: usage, usageMetrics: { byBillingPeriod: metrics } } } } });
+  if (date >= "2026-12-02T22:28:56.000Z")
+    return period(
+      "2026-12-02T22:28:56.000Z",
+      "2027-01-02T22:28:56.000Z",
+      { planCode: "production_plus", totalCostCents: 20550, usageCostCents: 700, usageCostAfterCreditCents: 200, recurringCostCents: 19900 },
+      {
+        planMetrics: [{ service: "BUILDS", serviceMetric: "BUILDS", value: 700, limit: 500 }, { service: "UPDATES", serviceMetric: "UNIQUE_UPDATERS", value: 50_700, limit: 50_000 }],
+        overageMetrics: [{ service: "BUILDS", serviceMetric: "BUILDS", value: 1, totalCost: 200 }, { service: "UPDATES", serviceMetric: "UNIQUE_UPDATERS", value: 700, totalCost: 350 }],
+      },
+    );
+  if (date >= "2026-11-02T22:28:56.000Z") return period("2026-11-02T22:28:56.000Z", "2026-12-02T22:28:56.000Z", { planCode: "free", totalCostCents: 0, usageCostCents: 0, usageCostAfterCreditCents: 0, recurringCostCents: 0 }, { planMetrics: [], overageMetrics: [] });
+  return period("2026-10-02T22:28:56.000Z", "2026-11-02T22:28:56.000Z", null, null);
+}
+
+function fakeVendors(calls: Call[], extra?: (u: URL, body: Json | null) => unknown): FetchLike {
+  return async (url, init) => {
+    const u = new URL(url);
+    const body = init?.body ? (JSON.parse(init.body) as Json) : null;
+    calls.push({ url, headers: init?.headers ?? {}, body });
+    const x = extra?.(u, body);
+    if (x !== undefined) return ok(x);
+    const q = String(body?.query ?? "");
+    const v = (body?.variables ?? {}) as Json;
+    if (u.host === "backboard.railway.com") {
+      if (q.includes("projects(")) return ok(fixture("railway-projects.json"));
+      if (q.includes("workspace(")) return ok(fixture("railway-invoices.json"));
+      if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: BY_PROJECT } });
+      if (q.includes("usage(") && v.p === "p-web") return ok({ data: { usage: WEB_DAY } });
+      if (q.includes("usage(")) return ok({ errors: [{ message: "Project not found" }], data: null });
+    }
+    if (u.host === "api.cloudflare.com") {
+      if (u.pathname.endsWith("/subscriptions")) return ok(fixture("cloudflare-subscriptions.json"));
+      if (u.pathname.endsWith("/billing/history")) return ok(fixture("cloudflare-billing-history.json"));
+      if (u.pathname.endsWith("/billable-usage")) return ok(u.searchParams.get("from")! <= "2026-11-20" && u.searchParams.get("to")! >= "2026-11-20" ? fixture("cloudflare-billable-usage.json") : { success: true, errors: [], messages: [], result: [] });
+    }
+    if (u.host === "api.expo.dev") {
+      if (q.includes("appsPaginated")) return ok(fixture("expo-apps.json"));
+      if (q.includes("builds(")) return ok(fixture("expo-builds.json"));
+      if (q.includes("billingPeriod(")) return ok(expoPeriod(String(v.d)));
+    }
+    return missing;
+  };
+}
+
+const R_OPTIONS: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan", prod_topup: "Committed spend top-up" }, daily_days: 7, auth: { token_env: "RAILWAY_USAGE_TOKEN" } };
+const C_OPTIONS: CloudflareOptions = { service: "cloudflare", account_id: "0123456789abcdef0123456789abcdef", match_seconds: 120, auth: { token_env: "CLOUDFLARE_API_TOKEN" } };
+const E_OPTIONS: ExpoOptions = { service: "expo", account: "acme", build_prices: {}, charged_priorities: ["HIGH"], auth: { token_env: "EXPO_TOKEN" } };
+
+function ctx<O>(options: O, fetchImpl: FetchLike, logs: Json[], from: string, to: string, now: string): CollectContext<O> {
+  return { id: "x", options, secrets: { token_env: "placeholder-token" }, window: { from, to, backfill: false }, now: new Date(now), fetchImpl, log: (m) => logs.push(m) };
+}
+
+const line = (f: FactInput) => `${f.date} ${f.kind} ${f.basis} ${f.path.map((p) => p.name).join(" > ")} net ${f.net.toFixed(2)} list ${f.list.toFixed(2)}${f.quantity != null ? ` qty ${f.quantity}` : ""}`;
+const total = (facts: FactInput[]) => Math.round(facts.reduce((t, f) => t + f.net, 0) * 100) / 100;
+
+describe("railway usage connector", () => {
+  it("reads the last week day by day and older days a calendar month per span", () => {
+    assert.deepEqual(railwaySpans("2026-10-20", "2026-12-12", "2026-12-12", 7), [
+      { from: "2026-10-20", to: "2026-10-31" },
+      { from: "2026-11-01", to: "2026-11-30" },
+      { from: "2026-12-01", to: "2026-12-04" },
+      ...["05", "06", "07", "08", "09", "10", "11", "12"].map((d) => ({ from: `2026-12-${d}`, to: `2026-12-${d}` })),
+    ]);
+    // An incremental window inside the daily range is all days.
+    assert.deepEqual(railwaySpans("2026-12-10", "2026-12-12", "2026-12-12", 7).length, 3);
+  });
+
+  it("prices each project's usage per service and environment, keeps a deleted project whole, and books the invoice's plan and top-up", async () => {
+    const calls: Call[] = [];
+    const logs: Json[] = [];
+    const out = await railway.collect!(ctx(R_OPTIONS, fakeVendors(calls), logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
+    assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
+    // Only read queries; the deleted and the idle projects are never queried by id.
+    assert.ok(calls.every((c) => !/mutation/i.test(String(c.body?.query))));
+    assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web"]);
+    assert.deepEqual(out.facts.map(line).sort(), [
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 163.54 list 163.54",
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 20.00 list 20.00",
+      "2026-11-13 usage usage p-gone (deleted) > (no service) > (no environment) > Memory net 10.00 list 10.00 qty 43200",
+      "2026-11-13 usage usage website > Postgres > production > Volume storage net 0.15 list 0.15 qty 43200",
+      "2026-11-13 usage usage website > api > production > Memory net 1.00 list 1.00 qty 4320",
+      "2026-11-13 usage usage website > api > production > vCPU net 20.00 list 20.00 qty 43200",
+      "2026-11-13 usage usage website > s-old (deleted) > staging > Network egress net 0.10 list 0.10 qty 2",
+    ]);
+    assert.equal(out.unreadable, 0);
+    assert.ok(logs.some((l) => l.event === "railway_meta_read" && l.projects === 2 && l.invoices === 2));
+    assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.projects === 2 && l.deleted_projects === 1));
+    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 214.79));
+  });
+
+it("checks an invoice's metered lines against the priced usage only when every day of its period was read day by day", () => {
+  const u = (day: string, to: string, measurement: string, value: number): RailwayUsage => ({ day, to, project_id: "p", service_id: "s", environment_id: "e", measurement, value });
+  const inv = (start: string, end: string, usd: number): RailwayInvoice => ({ invoiceId: start, periodStart: `${start}T23:09:58.000Z`, periodEnd: `${end}T23:09:58.000Z`, total: null, status: "paid", spendCommitmentPrepayment: false, items: [{ productId: "m", priceDollars: 1e-6, quantity: usd * 1e6 }, { productId: "plan", priceDollars: 20, quantity: 1 }] });
+  const usage = [u("2026-11-13", "2026-11-13", "CPU_USAGE", 43_200), u("2026-11-14", "2026-11-14", "MEMORY_USAGE_GB", 43_200), u("2026-10-01", "2026-10-31", "CPU_USAGE", 43_200)];
+  assert.deepEqual(invoiceChecks(usage, [inv("2026-11-13", "2026-11-15", 30), inv("2026-10-13", "2026-11-13", 999)], {}), [{ period: "2026-11-13..2026-11-15", invoice_usage: 30, priced: 30 }]);
+});
+
+  it("a GraphQL error is a failed read, never no rows", async () => {
+    const f = fakeVendors([], (u, b) => (u.host === "backboard.railway.com" && String(b?.query).includes("projects(") ? { errors: [{ message: "Not Authorized" }], data: null } : undefined));
+    await assert.rejects(railway.fetch!(ctx(R_OPTIONS, f, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z")), (e: unknown) => e instanceof ApiError && /projects failed \(HTTP 200\): Not Authorized/.test(e.message));
+  });
+});
+
+describe("cloudflare billing connector", () => {
+  it("attributes each invoice to the subscription it bought or renewed, keeps Registrar charges as one line, and adds pay-as-you-go rows", async () => {
+    const calls: Call[] = [];
+    const logs: Json[] = [];
+    const out = await cloudflare.collect!(ctx(C_OPTIONS, fakeVendors(calls), logs, "2026-11-01", "2026-11-30", "2026-12-01T20:00:00Z"));
+    assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
+    assert.deepEqual(out.facts.map(line).sort(), [
+      "2026-11-09 usage invoice Account (no zone) > Registrar and other charges net 171.17 list 171.17",
+      // The renewal on the 19th: the two subscriptions that renew then and existed before it, split by price ($10 + $25).
+      "2026-11-19 usage invoice beta.test > Advanced Certificate Manager net 10.00 list 10.00",
+      "2026-11-19 usage invoice gamma.test > Cloudflare Pro Plan net 25.00 list 25.00",
+      "2026-11-20 usage usage Account (no zone) > Workers > Workers Standard requests net 1.25 list 1.25 qty 5000000",
+      "2026-11-20 usage usage alpha.test > R2 > R2 storage net 0.75 list 0.75 qty 50",
+      // Two subscriptions were bought minutes apart: each invoice is the one created seconds after it.
+      "2026-11-21 usage invoice alpha.test > Advanced Certificate Manager net 10.88 list 10.88",
+      "2026-11-21 usage invoice alpha.test > Cloudflare Pro Plan net 21.80 list 21.80",
+      "2026-11-25 refund invoice Account (no zone) > Registrar and other charges net -5.00 list -5.00",
+    ]);
+    // The invoice without a date is counted; March is outside the window.
+    assert.equal(out.unreadable, 1);
+    assert.equal(total(out.facts), 235.85);
+    assert.ok(logs.some((l) => l.event === "cloudflare_billing_read" && l.subscriptions === 5));
+    assert.ok(logs.some((l) => l.event === "cloudflare_derived" && l.invoices_attributed === 3 && l.invoices_other === 3));
+  });
+
+  it("reads pay-as-you-go usage 31 days per request", async () => {
+    const calls: Call[] = [];
+    await cloudflare.fetch!(ctx(C_OPTIONS, fakeVendors(calls), [], "2026-10-01", "2026-12-12", "2026-12-12T20:00:00Z"));
+    const spans = calls.filter((c) => c.url.includes("/billable-usage")).map((c) => `${new URL(c.url).searchParams.get("from")}..${new URL(c.url).searchParams.get("to")}`);
+    assert.deepEqual(spans, ["2026-10-01..2026-10-31", "2026-11-01..2026-12-01", "2026-12-02..2026-12-12"]);
+  });
+});
+
+describe("expo connector", () => {
+  it("prices charged builds per project, takes the plan's build credit off in order, and books the plan and updates overage per period", async () => {
+    const calls: Call[] = [];
+    const logs: Json[] = [];
+    const out = await expo.collect!(ctx(E_OPTIONS, fakeVendors(calls), logs, "2026-11-01", "2026-12-12", "2026-12-12T20:00:00Z"));
+    assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
+    assert.deepEqual(out.facts.map(line).sort(), [
+      // $5 of build credit: the Android ($1) and the iOS medium ($2) are covered, $2 of the iOS large's $4 is not.
+      "2026-12-02 usage usage Account (@acme) > Plan > production_plus net 199.00 list 199.00",
+      "2026-12-02 usage usage Account (@acme) > Updates > unique updaters net 3.50 list 3.50 qty 700",
+      "2026-12-04 usage usage @acme/mobile > Builds > Android medium net 0.00 list 1.00 qty 1",
+      "2026-12-04 usage usage @acme/mobile > Builds > iOS medium net 0.00 list 2.00 qty 1",
+      "2026-12-06 usage usage @acme/mobile > Builds > iOS large net 2.00 list 4.00 qty 1",
+    ]);
+    // Not charged: the waived errored build, the canceled one, the normal-priority one; Oct 30 is before the window.
+    assert.ok(logs.some((l) => l.event === "expo_builds_read" && l.builds === 6));
+    assert.ok(logs.some((l) => l.event === "expo_periods_read" && l.periods === 2));
+    // The priced builds after credit equal what the API says the period's usage costs after credit.
+    assert.ok(logs.some((l) => l.event === "expo_period_check" && l.priced_after_credit === 2 && l.api_after_credit === 2));
+    assert.equal(total(out.facts), 204.5);
+  });
+});
+
+const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+const URL_ = process.env.TEST_DATABASE_URL;
+
+describe("railway, cloudflare and expo on Postgres: raw store, rederive, Brex stays the spend", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+    await db.query("drop schema if exists public cascade; create schema public");
+    await migrate(db, MIGRATIONS);
+  });
+  after(async () => db?.end());
+
+  it("stores raw records, keeps the vendor facts out of every total, rederives them unchanged, and opens no alert from them", async () => {
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-11-01 }
+connectors:
+  railway: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, invoice_items: { prod_plan: Pro plan, prod_topup: Committed spend top-up }, auth: { token_env: TEST_RAILWAY } }
+  cloudflare: { type: cloudflare, account_id: 0123456789abcdef0123456789abcdef, auth: { token_env: TEST_CF } }
+  expo: { type: expo, account: acme, auth: { token_env: TEST_EXPO } }
+  brex:
+    type: brex
+    auth: { token_env: TEST_BREX }
+    merchants:
+      - { match: "^railway", service: railway }
+      - { match: "^cloudflare", service: cloudflare }
+      - { match: "^650 industries", service: expo }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting, cost_type: card, primary_connector: brex }
+  cloudflare: { name: Cloudflare, vendor: cloudflare, category: network-domains, cost_type: card, primary_connector: brex }
+  expo: { name: Expo, vendor: expo, category: hosting, cost_type: card, primary_connector: brex }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const brex = (u: URL): Json | undefined => {
+      if (u.host !== "api.brex.com") return undefined;
+      if (u.pathname === "/v2/cards") return { items: [{ id: "card_ops", card_name: "Ops tools", status: "ACTIVE" }], next_cursor: null };
+      if (u.pathname === "/v2/transactions/card/primary")
+        return {
+          items: [
+            { id: "tx-r", card_id: "card_ops", description: "Railway", amount: { amount: 200000, currency: "USD" }, posted_at_date: "2026-11-05", type: "PURCHASE", merchant: { raw_descriptor: "RAILWAY", mcc: "7372" } },
+            { id: "tx-c", card_id: "card_ops", description: "Cloudflare", amount: { amount: 17117, currency: "USD" }, posted_at_date: "2026-11-10", type: "PURCHASE", merchant: { raw_descriptor: "CLOUDFLARE", mcc: "7372" } },
+            { id: "tx-e", card_id: "card_ops", description: "Expo", amount: { amount: 19900, currency: "USD" }, posted_at_date: "2026-12-03", type: "PURCHASE", merchant: { raw_descriptor: "650 INDUSTRIES (EXPO)", mcc: "7372" } },
+          ],
+          next_cursor: null,
+        };
+      if (u.pathname === "/v2/users" || u.pathname === "/v1/expenses") return { items: [], next_cursor: null };
+      return undefined;
+    };
+    const outputs = new LogOutputs(() => {});
+    const logs: Json[] = [];
+    const env = { TEST_RAILWAY: "r", TEST_CF: "c", TEST_EXPO: "e", TEST_BREX: "b", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+    const now = new Date("2026-12-12T21:00:00Z");
+    const s = await collectOnce({ config, db, env, now, fetchImpl: fakeVendors([], (u) => brex(u)), log: (m) => logs.push(m), outputs, notion: null });
+    assert.deepEqual(Object.fromEntries(s.sources.map((x) => [x.connector, x.state])), { railway: "ok", cloudflare: "ok", expo: "ok", brex: "ok" });
+
+    const raw = await db.query<{ connector: string; kind: string; n: string }>("select connector, kind, count(*) n from raw_record group by 1, 2 order by 1, 2");
+    const kinds = raw.rows.filter((r) => r.connector !== "brex").map((r) => `${r.connector} ${r.kind}`);
+    assert.deepEqual(kinds, ["cloudflare cloudflare.invoice", "cloudflare cloudflare.subscription", "cloudflare cloudflare.usage", "expo expo.app", "expo expo.build", "expo expo.period", "railway railway.invoice", "railway railway.project", "railway railway.usage"]);
+
+    const services = new Map((await loadServices(db)).map((x) => [x.id, x]));
+    const facts = await loadFacts(db, "2026-11-01");
+    const sum = (svc: string, counted: boolean) => Math.round(facts.filter((f) => f.service === svc && countsTowardTotal(f, services.get(svc)) === counted).reduce((a, f) => a + f.net, 0) * 100) / 100;
+    // Counted: the card charges only. The vendor facts are stored, and not counted.
+    assert.equal(sum("railway", true), 2000);
+    assert.equal(sum("cloudflare", true), 171.17);
+    assert.equal(sum("expo", true), 199);
+    assert.ok(sum("railway", false) > 0);
+    assert.equal(sum("cloudflare", false), 235.85);
+    assert.equal(sum("expo", false), 204.5);
+
+    // Rederive from the raw store: the same facts.
+    const mine = (rows: typeof facts) => rows.filter((f) => ["railway", "cloudflare", "expo"].includes(f.connector)).map((f) => `${f.connector} ${f.day} ${f.net.toFixed(6)}`).sort();
+    const before = mine(facts);
+    await rederive({ config, db, log: () => {}, now });
+    assert.deepEqual(mine(await loadFacts(db, "2026-11-01")), before);
+
+    // The vendor facts open no alert: only counted spend feeds the checks.
+    const alerts = await db.query<{ scope_key: string }>("select scope_key from alert");
+    assert.deepEqual(alerts.rows.filter((r) => /railway|cloudflare|expo/.test(r.scope_key) && !/brex/.test(r.scope_key)), []);
+  });
+});

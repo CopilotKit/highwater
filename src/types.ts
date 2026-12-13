@@ -1,0 +1,116 @@
+/** Connector type of an AI provider, e.g. "openai". Names come from the connector registry. */
+export type Platform = string;
+
+export type WatchKind = "key" | "balance" | "project_limit" | "org_limit";
+
+/** One thing that can run dry: a key, a prepaid balance, a project budget or an org limit. */
+export interface Watch {
+  /** Stable id used for alert dedupe, e.g. `openrouter#key#<hash>`. Never a key value. */
+  id: string;
+  platform: Platform;
+  kind: WatchKind;
+  name: string;
+  /** Key hash / key id / project id / "org". Never a key value. */
+  ref: string;
+  owner: string | null;
+  /** Person id from the config's `people`. */
+  ownerPersonId: string | null;
+  /** Slack member id of the owner, for mentions. */
+  ownerSlackId: string | null;
+  /** OpenAI project / Anthropic workspace name. null when none. */
+  project: string | null;
+  team: string | null;
+  /** Spend limit in USD. null = no limit. For a balance: null. */
+  limitUsd: number | null;
+  /** USD left before the limit or balance is used up. null = unknown. */
+  remainingUsd: number | null;
+  /** Spend in the last 24 h, USD. null = unknown. */
+  spend24hUsd: number | null;
+  /** Spend in the last 7 days (total), USD. null = unknown. */
+  spend7dUsd: number | null;
+  /** When the limit resets. null = never (balance) or unknown. */
+  resetAt: Date | null;
+  resetLabel: string | null;
+  /** false = alert-only limit: passing it does not stop requests. */
+  enforced: boolean;
+  disabled: boolean;
+  source: "api" | "config";
+  consoleUrl: string;
+  notes: string[];
+}
+
+/** Level numbers. Higher is worse. */
+export const Level = {
+  OK: 0,
+  WARN: 1,
+  URGENT: 2,
+  CRITICAL: 3,
+} as const;
+export type LevelValue = (typeof Level)[keyof typeof Level];
+
+export const LEVEL_NAMES: Record<LevelValue, string> = {
+  0: "OK",
+  1: "WARN",
+  2: "URGENT",
+  3: "CRITICAL",
+};
+
+export interface Reason {
+  level: LevelValue;
+  text: string;
+}
+
+export interface Evaluation {
+  watch: Watch;
+  level: LevelValue;
+  reasons: Reason[];
+  burnPerDayUsd: number | null;
+  hoursLeft: number | null;
+  pctUsed: number | null;
+  resetBeforeEmpty: boolean;
+}
+
+/** Hourly snapshot of a cumulative usage counter, used for a true rolling 24 h spend. */
+export interface UsageSnapshot {
+  usageUsd: number;
+  at: string;
+}
+
+export interface AlertState {
+  level: LevelValue;
+  sentLevel: LevelValue;
+  sentAt: string | null;
+}
+
+export interface StateStore {
+  getAlert(watchId: string): Promise<AlertState | null>;
+  putAlert(watchId: string, state: AlertState): Promise<void>;
+  /** Consecutive failures per source: a provider or "notion". */
+  getFailures(source: string): Promise<number>;
+  putFailures(source: string, count: number): Promise<void>;
+  getSnapshot(watchId: string, hourIso: string): Promise<UsageSnapshot | null>;
+  putSnapshot(watchId: string, hourIso: string, snap: UsageSnapshot): Promise<void>;
+  /** Once-only markers, e.g. `digest#2026-12-09`, `leaderboard#2026-12-14`, `history#2026-12-09`. */
+  getMarker(name: string): Promise<boolean>;
+  putMarker(name: string): Promise<void>;
+}
+
+export interface SlackMessage {
+  text: string;
+}
+
+export interface MessageSink {
+  post(message: SlackMessage): Promise<void>;
+}
+
+/** Structured log line: one JSON object, `event` first. Never secret values. */
+export type LogFn = (m: Record<string, unknown>) => void;
+
+export type FetchLike = (url: string, init?: { headers?: Record<string, string>; method?: string; body?: string }) => Promise<{
+  ok: boolean;
+  status: number;
+  headers?: { get(name: string): string | null };
+  json(): Promise<unknown>;
+  /** The body as text, for responses that are not one JSON document (JSONL). */
+  text?(): Promise<string>;
+}>;

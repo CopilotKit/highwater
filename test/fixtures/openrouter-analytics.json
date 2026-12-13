@@ -1,0 +1,15 @@
+{
+  "data": {
+    "data": [
+      { "date__day": "2026-12-10T00:00:00.000Z", "api_key_id": "robin-learning-rescore", "model": "anthropic/claude-sonnet-4.5", "credits_usage": 41.25, "byok_usage": 0, "request_count": "812" },
+      { "date__day": "2026-12-10T00:00:00.000Z", "api_key_id": "robin-learning-rescore", "model": "openai/gpt-5-mini", "credits_usage": 3.5, "byok_usage": 0, "request_count": 2210 },
+      { "date__day": "2026-12-11T00:00:00.000Z", "api_key_id": "eval-harness", "model": "google/gemini-3-pro", "credits_usage": 9.75, "byok_usage": 0, "request_count": "95" },
+      { "date__day": "2026-12-11T00:00:00.000Z", "api_key_id": "deleted-batch-key", "model": "deepseek/deepseek-v3.2", "credits_usage": 0.42, "byok_usage": 0, "request_count": "40" },
+      { "date__day": "2026-12-11T00:00:00.000Z", "api_key_id": null, "model": "openai/gpt-5", "credits_usage": 1.1, "byok_usage": 0, "request_count": "3" },
+      { "date__day": "2026-12-12T00:00:00.000Z", "api_key_id": "docs-bot", "model": "mistralai/mistral-large", "credits_usage": 0, "byok_usage": 2.5, "request_count": "17" },
+      { "date__day": "2026-12-12T00:00:00.000Z", "api_key_id": "ci-runner", "model": "openai/gpt-5-mini", "credits_usage": "n/a", "byok_usage": 0, "request_count": "1" }
+    ],
+    "metadata": { "query_time_ms": 14, "row_count": 7, "truncated": false },
+    "cachedAt": 1797120000000
+  }
+}

@@ -1,0 +1,10 @@
+{"success": true, "errors": [], "messages": [], "result_info": {"page": 1, "per_page": 50, "next_page": false}, "result": [
+  {"id": "inv-reg-1", "type": "invoice", "occurred_at": "2026-11-09T22:57:23Z", "amount": 160, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-reg-2", "type": "invoice", "occurred_at": "2026-11-09T22:52:41Z", "amount": 11.17, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-renew", "type": "invoice", "occurred_at": "2026-11-19T10:20:36Z", "amount": 35, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-pro-a", "type": "invoice", "occurred_at": "2026-11-21T17:24:56Z", "amount": 21.80, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-acm-a", "type": "invoice", "occurred_at": "2026-11-21T17:26:43Z", "amount": 10.88, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-refund", "type": "refund", "occurred_at": "2026-11-25T08:00:00Z", "amount": -5, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-old", "type": "invoice", "occurred_at": "2026-03-03T16:58:28Z", "amount": 36.6, "currency": "usd", "status": "CLOSED"},
+  {"id": "inv-nodate", "type": "invoice", "occurred_at": null, "amount": 1, "currency": "usd", "status": "CLOSED"}
+]}

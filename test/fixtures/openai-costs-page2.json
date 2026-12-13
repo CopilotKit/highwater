@@ -1,0 +1,195 @@
+{
+ "object": "page",
+ "data": [
+  {
+   "object": "bucket",
+   "start_time": 1796515200,
+   "end_time": 1796601600,
+   "results": [
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 20,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_learning",
+     "api_key_id": "key_rescore"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 30,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_ci"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 2,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_alex"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 5,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": null
+    }
+   ]
+  },
+  {
+   "object": "bucket",
+   "start_time": 1796601600,
+   "end_time": 1796688000,
+   "results": [
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 20,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_learning",
+     "api_key_id": "key_rescore"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 30,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_ci"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 2,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_alex"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 5,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": null
+    }
+   ]
+  },
+  {
+   "object": "bucket",
+   "start_time": 1796688000,
+   "end_time": 1796774400,
+   "results": [
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 800,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_learning",
+     "api_key_id": "key_rescore"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 30,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_ci"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 2,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_alex"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 5,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": null
+    }
+   ]
+  },
+  {
+   "object": "bucket",
+   "start_time": 1796774400,
+   "end_time": 1796860800,
+   "results": [
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 90,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_learning",
+     "api_key_id": "key_rescore"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 21,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_ci"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 1.4,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": "key_alex"
+    },
+    {
+     "object": "organization.costs.result",
+     "amount": {
+      "value": 3.5,
+      "currency": "usd"
+     },
+     "line_item": null,
+     "project_id": "proj_platform",
+     "api_key_id": null
+    }
+   ]
+  }
+ ],
+ "has_more": false,
+ "next_page": null
+}

@@ -1,9 +1,10 @@
 import type { BudgetConfig, SpendConfig } from "../config/index.ts";
 import type { CardRow, PaymentEventRow, RunInfo } from "../db.ts";
-import { DAY_MS } from "../time.ts";
+import { DAY_MS, fmtDay } from "../time.ts";
 import { Level, type LevelValue } from "../types.ts";
 import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
 import { connectorMatches, globMatch, scopeBilling, topContributors, type ScopedSeries, type SeriesSet } from "./series.ts";
+import { unseenCardLabel } from "./unseen.ts";
 
 /**
  * The budget that applies to a scope, if any. `{service}` alone is the service total; `{service}` with a
@@ -92,20 +93,70 @@ export function cardUsedShare(c: Pick<CardRow, "limit" | "available">): number |
   return (c.limit - c.available) / c.limit;
 }
 
-export function paymentConditions(events: PaymentEventRow[], now: Date, keepDays = 7): Condition[] {
+/** How a card decline is levelled (config `checks.payment`): the amount line, and how long a run of declines may last. */
+export interface DeclineRule {
+  decline_critical_at: number;
+  decline_repeat_days: number;
+}
+
+export const DEFAULT_DECLINE_RULE: DeclineRule = { decline_critical_at: 100, decline_repeat_days: 7 };
+
+/** The same merchant on the same card: declines that share this key are one run. */
+const declineRun = (e: PaymentEventRow) => `${e.connector}|${e.vendor}|${e.cardLast4 ?? e.card ?? ""}`;
+
+/**
+ * When the run of declines that `e` belongs to began: the first decline from the same merchant on the same card after the
+ * vendor's last successful payment before `e`. `e` itself when it starts the run; null when it is not a decline.
+ */
+export function declineRunStart(e: PaymentEventRow, events: PaymentEventRow[]): Date | null {
+  if (e.type !== "declined") return null;
+  const paid = Math.max(-Infinity, ...events.filter((x) => x.type === "succeeded" && x.vendor === e.vendor && x.seenAt < e.seenAt).map((x) => x.seenAt.getTime()));
+  const run = declineRun(e);
+  const first = Math.min(e.seenAt.getTime(), ...events.filter((x) => x.type === "declined" && declineRun(x) === run && x.seenAt.getTime() > paid && x.seenAt <= e.seenAt).map((x) => x.seenAt.getTime()));
+  return new Date(first);
+}
+
+/**
+ * A payment problem's level. Failed and past due: CRITICAL. A card decline: CRITICAL at `decline_critical_at` or more (the
+ * amount the merchant tried), or when its amount is unknown, or when the same merchant and card have kept declining for
+ * more than `decline_repeat_days`; WARN otherwise. Shared with the dashboard.
+ */
+export function paymentLevel(e: PaymentEventRow, events: PaymentEventRow[], rule: DeclineRule = DEFAULT_DECLINE_RULE): LevelValue {
+  if (e.type !== "declined") return Level.CRITICAL;
+  if (e.amount == null || e.amount >= rule.decline_critical_at) return Level.CRITICAL;
+  const start = declineRunStart(e, events);
+  return start && e.seenAt.getTime() - start.getTime() > rule.decline_repeat_days * DAY_MS ? Level.CRITICAL : Level.WARN;
+}
+
+const usd = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/**
+ * A decline in plain words: the amount tried, why, the card (last four, name, holder) and, for a run that has gone on
+ * past the repeat line, since when. The card and holder are admin only: this text goes to Slack and Notion, never to
+ * the dashboard (which shows the event with the card redacted for non-admins).
+ */
+function declineText(e: PaymentEventRow, start: Date | null, rule: DeclineRule): string {
+  const card = e.cardLast4 || e.card ? ` on card ${unseenCardLabel({ card: e.card, cardLast4: e.cardLast4 })} (${e.cardholder ?? "holder unknown"})` : "";
+  const why = e.reason ? ` (${e.reason})` : "";
+  const run = start && e.seenAt.getTime() - start.getTime() > rule.decline_repeat_days * DAY_MS ? `. Declining since ${fmtDay(start.toISOString().slice(0, 10))}` : "";
+  return `${e.vendor}: declined${e.amount != null ? ` ${usd(e.amount)}` : ""}${why}${card}${run}. "${e.summary}"`;
+}
+
+export function paymentConditions(events: PaymentEventRow[], now: Date, rule: DeclineRule = DEFAULT_DECLINE_RULE, keepDays = 7): Condition[] {
   const out: Condition[] = [];
   const bad = new Set(["failed", "declined", "past_due"]);
   for (const e of events) {
     if (now.getTime() - e.seenAt.getTime() > keepDays * DAY_MS) continue;
     if (isSettled(e, events)) continue;
-    const amount = e.amount != null ? ` $${e.amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "";
+    const amount = e.amount != null ? ` ${usd(e.amount)}` : "";
     if (bad.has(e.type)) {
+      const start = declineRunStart(e, events);
       out.push({
         check: "payment_failed",
         scope: pointScope(`payment:${e.connector}:${e.externalId}`, `${e.vendor} payment`),
-        level: Level.CRITICAL,
-        text: `${e.vendor}: ${e.type.replace("_", " ")}${amount}. "${e.summary}"`,
-        evidence: { vendor: e.vendor, type: e.type, amount: e.amount },
+        level: paymentLevel(e, events, rule),
+        text: e.type === "declined" ? declineText(e, start, rule) : `${e.vendor}: ${e.type.replace("_", " ")}${amount}. "${e.summary}"`,
+        evidence: { vendor: e.vendor, type: e.type, amount: e.amount, ...(e.type === "declined" ? { reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null } : {}) },
         since: e.seenAt,
       });
     } else if (e.type === "limit_warning") {

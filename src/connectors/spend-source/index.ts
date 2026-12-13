@@ -59,8 +59,15 @@ export interface LedgerDecline {
   id: string;
   descriptor: string;
   mcc: string | null;
-  /** USD cents, when known. */
-  usdCents: unknown;
+  /**
+   * What the merchant tried to charge, in USD cents, when known. Not the billed amount: a ledger bills nothing on a
+   * decline. A decline is never spend; this amount is for the alert and its level only.
+   */
+  attemptedUsdCents: unknown;
+  /** Why it was declined, in plain words ("card budget limit reached"), when the ledger says. */
+  reason: string | null;
+  /** The ledger card it was tried on, when the ledger says. */
+  cardId: string | null;
   /** When it was attempted (ISO date-time; 0 when unknown). */
   seenAt: string | number;
 }
@@ -191,15 +198,29 @@ export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, ca
 }
 
 /**
- * Declines -> "declined" payment events, one each. The vendor is the service the merchant maps to (classify.ts,
- * without a card: a decline names no card), else the cleaned descriptor.
+ * Declines -> "declined" payment events, one each, with the amount the merchant tried to charge, the reason, and the
+ * card (name, last four, holder) when the ledger names it. The vendor is the service the merchant maps to (classify.ts,
+ * by merchant only, so a decline maps the same whichever card it was tried on), else the cleaned descriptor.
  */
-export function toDeclines(declines: LedgerDecline[], o: ClassifyOptions): PaymentEventInput[] {
+export function toDeclines(declines: LedgerDecline[], o: ClassifyOptions, cards: Map<string, CardInfo> = new Map()): PaymentEventInput[] {
   return declines.map((d) => {
-    const amount = fromCents(d.usdCents);
+    const amount = fromCents(d.attemptedUsdCents);
     const cls = classifyCharge({ descriptor: d.descriptor, merchantName: "", mcc: d.mcc, cardName: null, amount }, o);
     const vendor = cls.disposition === "service" ? cls.service : cleanDescriptor(d.descriptor) || d.descriptor;
-    return { externalId: `decline:${d.id}`, vendor, type: "declined", amount, currency: amount != null ? "USD" : null, card: null, seenAt: new Date(d.seenAt), summary: `card declined at ${d.descriptor}` };
+    const card = d.cardId ? cards.get(d.cardId) : undefined;
+    return {
+      externalId: `decline:${d.id}`,
+      vendor,
+      type: "declined",
+      amount,
+      currency: amount != null ? "USD" : null,
+      card: card?.name ?? null,
+      cardLast4: card?.last4 ?? null,
+      cardholder: card?.holder ?? null,
+      reason: d.reason,
+      seenAt: new Date(d.seenAt),
+      summary: `card declined at ${d.descriptor}`,
+    };
   });
 }
 
@@ -233,7 +254,7 @@ export function deriveLedger(source: string, read: LedgerRead, ctx: DeriveContex
   out.held = r.held;
   out.cardCharges = r.charges;
   out.cards = toCards(read.cards);
-  out.paymentEvents = toDeclines(read.declines, ctx.options);
+  out.paymentEvents = toDeclines(read.declines, ctx.options, info);
   // Charges with no USD amount or an unreadable amount are not stored: the read is not complete.
   out.unreadable = r.nonUsd + r.invalidAmounts;
   ctx.log({ event: `${source}_classified`, from: ctx.window.from, to: ctx.window.to, transactions: read.charges.length, facts: out.facts.length, services: r.counts.services, excluded: r.counts.excluded, unclassified: r.counts.unclassified, personal: r.counts.personal, reviewed: r.counts.reviewed, held: r.held.length, card_charges: r.charges.length, declines: out.paymentEvents.length, skipped_non_usd: r.nonUsd, invalid_amounts: r.invalidAmounts, unreadable: out.unreadable });

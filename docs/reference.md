@@ -13,7 +13,7 @@ It reads each vendor's spend into Postgres at the lowest level the vendor report
 | Month running over | Month to date plus the 7-day pace passes 1.25x the budget (or last month) by $500 | Net |
 | Budget | Month to date reaches 80% or 100% of a budget; optional daily line | Net |
 | New spender | A repo, runner type, account or card first seen at least 7 days after history began passes $50 in a day within 30 days of first being seen. Only for the contributor kinds a service lists in `check_kinds` | List price |
-| Payment problem | A failed, declined or past-due billing notice | Cash |
+| Payment problem | A failed, declined or past-due billing notice. Failed and past due are critical. A card decline shows the amount the merchant tried to charge (not the $0 billed), why it was declined, and the card; it is a warning under $100 and critical at $100 or more, or when the same merchant and card have kept declining for more than 7 days (`checks.payment.decline_critical_at`, `decline_repeat_days`). A decline is never spend | Cash |
 | Card near limit | A card at 80% or 95% of its limit | Cash |
 | Stale source | No good read for twice a source's normal interval | |
 | Paying an account we can't see | A card charge to a vendor whose account highwater reads (and that shows its own payments: prepaid credits such as `openrouter`, or a monthly bill such as `datadog`) matches no purchase or bill in that account, allowing for the vendor's fee and rounding: the card is funding another account of that vendor. One alert per vendor and card. Off with `checks.unseen_account.enabled: false` | Cash |

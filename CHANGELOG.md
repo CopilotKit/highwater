@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.8.2 (2026-12-13)
+
+- **Card declines show the attempted amount.** A declined card charge shows what the merchant tried to charge (not the $0 billed), why it was declined in plain words (for example "card budget limit reached") and the card (last four, name and holder, admin only on the dashboard). A decline is a warning under $100 and critical at $100 or more, or when the same merchant and card have kept declining for more than 7 days (`checks.payment.decline_critical_at`, `decline_repeat_days`). Declines still never count as spend.
+
 ## 0.8.1 (2026-12-13)
 
 - **Dashboard follows system dark mode.** The web dashboard follows the operating system light or dark setting (`prefers-color-scheme`), with no flash of the wrong theme. Charts keep their service colors; the two too dark to read on the dark background take a lighter shade of the same hue there.

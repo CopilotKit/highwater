@@ -4,7 +4,7 @@ import { daySpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { focusDay, focusFacts, type FocusRow } from "../focus.ts";
-import { readSpans } from "../read-loop.ts";
+import { clipToSpan, readSpans, sideKind } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
@@ -94,9 +94,9 @@ export async function fetchCloudflare(ctx: CollectContext<CloudflareOptions>): P
   const client = cloudflareClient(ctx);
   const acct = `/accounts/${ctx.options.account_id}`;
   const subs = await readAll<CloudflareSubscription>(client, `${acct}/subscriptions`);
-  const invoices = (await readAll<CloudflareInvoice>(client, `${acct}/billing/history`)).filter((i) => !isDay(invoiceDay(i)) || (invoiceDay(i) >= ctx.window.from && invoiceDay(i) <= ctx.window.to));
+  const invoices = clipToSpan(await readAll<CloudflareInvoice>(client, `${acct}/billing/history`), ctx.window, invoiceDay);
   ctx.log({ event: "cloudflare_billing_read", subscriptions: subs.length, invoices: invoices.length, ms: Date.now() - started });
-  const out = await readSpans<CloudflareUsageRow>(ctx, {
+  return readSpans<CloudflareUsageRow>(ctx, {
     source: SOURCE,
     kind: CLOUDFLARE_KINDS.usage,
     spans: daySpans(ctx.window.from, ctx.window.to, USAGE_SPAN_DAYS),
@@ -109,14 +109,10 @@ export async function fetchCloudflare(ctx: CollectContext<CloudflareOptions>): P
     dayOf: usageDay,
     records: (rows) => bucketRecords(CLOUDFLARE_KINDS.usage, rows, usageDay, (r) => `${usageDay(r)}|${r.ZoneName ?? ""}|${r.ServiceName ?? ""}|${r.ChargeDescription ?? ""}`),
     meta: entityRecords(CLOUDFLARE_KINDS.subscription, subs, (s) => s.id),
+    // Invoices are dated records of their own kind; one without a readable day is counted, never stored.
+    side: [sideKind(CLOUDFLARE_KINDS.invoice, invoices, invoiceDay, (dated) => entityRecords(CLOUDFLARE_KINDS.invoice, dated, (i) => i.id, invoiceDay))],
     started,
   });
-  // Invoices are dated records of their own kind; one without a readable day is counted, never stored.
-  const dated = invoices.filter((i) => isDay(invoiceDay(i)));
-  out.records.push(...entityRecords(CLOUDFLARE_KINDS.invoice, dated, (i) => i.id, invoiceDay));
-  out.unreadable += invoices.length - dated.length;
-  out.complete.push(CLOUDFLARE_KINDS.invoice);
-  return out;
 }
 
 const secondsOf = (iso: string | null | undefined) => (iso ? Date.parse(iso) / 1000 : NaN);

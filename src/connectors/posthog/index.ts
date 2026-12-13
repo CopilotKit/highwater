@@ -105,10 +105,10 @@ export async function fetchPosthog(ctx: CollectContext<PosthogOptions>): Promise
                 const body = await client.get(cursor ?? `${path}?${q}`, { path });
                 return { items: listField<SpendSeries>(body, "results", SOURCE, path), next: fieldCursor(body, "next") };
             });
-            const rows = spendRows(series).filter((r) => !isDay(r.day) || (r.day >= span.from && r.day <= span.to));
-            return { rows, log: { series: series.length } };
+            return { rows: spendRows(series), log: { series: series.length } };
         },
         dayOf: (r) => r.day,
+        clip: true,
         records: (rows) => bucketRecords(POSTHOG_KINDS.spend, rows, (r) => r.day, (r) => `${r.day}|${r.team}|${r.type}`),
     });
 }

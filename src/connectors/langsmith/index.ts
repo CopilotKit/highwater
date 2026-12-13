@@ -165,9 +165,10 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
                 per[r.read] = usage.length;
                 for (const u of usage) rows.push(usageRow(r.read, u));
             }
-            return { rows: rows.filter((x) => !isDay(x.day) || (x.day >= span.from && x.day <= span.to)), log: per };
+            return { rows, log: per };
         },
         dayOf: (r) => r.day,
+        clip: true,
         records: (rows) => bucketRecords(LANGSMITH_KINDS.usage, rows, (r) => r.day, (r) => `${r.day}|${r.read}|${r.workspace_id}|${r.project_id}`),
     });
 }

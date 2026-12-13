@@ -3,7 +3,8 @@ import { ConnectorError } from "../../errors.ts";
 import { listField, paginate } from "../../http.ts";
 import { addDays } from "../../time.ts";
 import type { LogFn } from "../../types.ts";
-import { derived, fact } from "../facts.ts";
+import { derived, fact, isDay } from "../facts.ts";
+import { readSpans } from "../read-loop.ts";
 import { AmountCounter, parseAmount } from "../money.ts";
 import { append, bucketRecords, bucketRows, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FactKind, type FetchOutput, type RawRecord } from "../types.ts";
@@ -143,21 +144,17 @@ interface DayGroup {
   group: NonNullable<NonNullable<CeResponse["ResultsByTime"]>[number]["Groups"]>[number];
 }
 
-/** Every group of some pages, with its day (a day with no start date is counted as unreadable). */
-function groupsOf(pages: CeResponse[], account?: string): { groups: DayGroup[]; unreadable: number } {
-  const groups: DayGroup[] = [];
-  let unreadable = 0;
-  for (const p of pages) {
-    for (const d of p.ResultsByTime ?? []) {
-      const day = d.TimePeriod?.Start?.slice(0, 10);
-      if (!day) {
-        unreadable += (d.Groups ?? []).length;
-        continue;
-      }
-      for (const group of d.Groups ?? []) groups.push({ day, ...(account ? { account } : {}), group });
-    }
-  }
-  return { groups, unreadable };
+/** A group with the query it came from (it decides its raw kind). */
+interface KindGroup {
+  kind: "service" | "usage" | "special";
+  g: DayGroup;
+}
+
+/** Every group of some pages, with its day ("" when the day has no start date: counted unreadable by the read loop). */
+function groupsOf(pages: CeResponse[], kind: KindGroup["kind"], account?: string): KindGroup[] {
+  const out: KindGroup[] = [];
+  for (const p of pages) for (const d of p.ResultsByTime ?? []) for (const group of d.Groups ?? []) out.push({ kind, g: { day: d.TimePeriod?.Start?.slice(0, 10) ?? "", ...(account ? { account } : {}), group } });
+  return out;
 }
 
 /** Pages rebuilt from stored groups, one day per ResultsByTime entry, so toAwsFacts reads them as Cost Explorer sent them. */
@@ -169,67 +166,76 @@ function pagesOf(groups: DayGroup[]): CeResponse[] {
 const keysOf = (g: DayGroup) => (g.group.Keys ?? []).join("|");
 
 /**
- * The vendor read for the window: account by service (which accounts had usage, and their names), each account's
- * service by usage type, and credits, refunds and tax. Every call is a paid Cost Explorer request ($0.01).
+ * The vendor read for the window, one span through the shared read loop: account by service (which accounts had usage,
+ * and their names), each account's service by usage type, and credits, refunds and tax. Every call is a paid Cost
+ * Explorer request ($0.01). The sender is the AWS SDK (SigV4 signing, its own retries), paged by the shared pager.
  */
 export function fetchWith(send: CeSend) {
   return async (ctx: CollectContext<AwsOptions>): Promise<FetchOutput> => {
-    const started = Date.now();
     const start = ctx.window.from;
     const end = addDays(ctx.window.to, 1);
-    const base = { TimePeriod: { Start: start, End: end }, Granularity: "DAILY" as const };
     const notSpecial = { Not: { Dimensions: { Key: "RECORD_TYPE", Values: SPECIAL } } };
-    const usage = await pages(send, {
-      ...base,
-      Metrics: ["UnblendedCost", "NetUnblendedCost"],
-      GroupBy: [
-        { Type: "DIMENSION", Key: "LINKED_ACCOUNT" },
-        { Type: "DIMENSION", Key: "SERVICE" },
+    let calls = 0;
+    let attrs: NonNullable<CeResponse["DimensionValueAttributes"]> = [];
+    const of = (rows: KindGroup[], kind: KindGroup["kind"]) => rows.filter((r) => r.kind === kind).map((r) => r.g);
+    return readSpans<KindGroup>(ctx, {
+      source: SOURCE,
+      kind: AWS_KINDS.service,
+      kinds: [AWS_KINDS.usage, AWS_KINDS.special],
+      spans: [{ from: ctx.window.from, to: ctx.window.to }],
+      read: async () => {
+        const base = { TimePeriod: { Start: start, End: end }, Granularity: "DAILY" as const };
+        const usage = await pages(send, {
+          ...base,
+          Metrics: ["UnblendedCost", "NetUnblendedCost"],
+          GroupBy: [
+            { Type: "DIMENSION", Key: "LINKED_ACCOUNT" },
+            { Type: "DIMENSION", Key: "SERVICE" },
+          ],
+          Filter: notSpecial,
+        }, "GetCostAndUsage usage", ctx.log);
+        const rows = groupsOf(usage, "service");
+        calls += usage.length;
+        for (const account of accountsIn(usage)) {
+          const t0 = Date.now();
+          const p = await pages(send, {
+            ...base,
+            Metrics: ["UnblendedCost", "NetUnblendedCost", "UsageQuantity"],
+            GroupBy: [
+              { Type: "DIMENSION", Key: "SERVICE" },
+              { Type: "DIMENSION", Key: "USAGE_TYPE" },
+            ],
+            Filter: { And: [notSpecial, { Dimensions: { Key: "LINKED_ACCOUNT", Values: [account] } }] },
+          }, `GetCostAndUsage usage types ${account}`, ctx.log);
+          const g = groupsOf(p, "usage", account);
+          append(rows, g);
+          calls += p.length;
+          ctx.log({ event: "aws_account_read", account, start, end, calls: p.length, groups: g.filter((x) => isDay(x.g.day)).length, ms: Date.now() - t0 });
+        }
+        const special = await pages(send, {
+          ...base,
+          Metrics: ["UnblendedCost"],
+          GroupBy: [
+            { Type: "DIMENSION", Key: "LINKED_ACCOUNT" },
+            { Type: "DIMENSION", Key: "RECORD_TYPE" },
+          ],
+          Filter: { Dimensions: { Key: "RECORD_TYPE", Values: SPECIAL } },
+        }, "GetCostAndUsage credits", ctx.log);
+        calls += special.length;
+        append(rows, groupsOf(special, "special"));
+        attrs = [...usage, ...special].flatMap((r) => r.DimensionValueAttributes ?? []).filter((a) => a.Value);
+        return { rows, log: { calls } };
+      },
+      dayOf: (r) => r.g.day,
+      records: (rows) => [
+        ...bucketRecords(AWS_KINDS.service, of(rows, "service"), (g) => g.day, (g) => `${g.day}|${keysOf(g)}`),
+        ...bucketRecords(AWS_KINDS.usage, of(rows, "usage"), (g) => g.day, (g) => `${g.day}|${g.account}|${keysOf(g)}`),
+        ...bucketRecords(AWS_KINDS.special, of(rows, "special"), (g) => g.day, (g) => `${g.day}|${keysOf(g)}`),
+        // Account names (metadata), from the pages' dimension attributes.
+        ...entityRecords(AWS_KINDS.account, attrs, (a) => String(a.Value)),
       ],
-      Filter: notSpecial,
-    }, "GetCostAndUsage usage", ctx.log);
-    const detail: DayGroup[] = [];
-    let unreadable = 0;
-    let calls = usage.length;
-    for (const account of accountsIn(usage)) {
-      const t0 = Date.now();
-      const p = await pages(send, {
-        ...base,
-        Metrics: ["UnblendedCost", "NetUnblendedCost", "UsageQuantity"],
-        GroupBy: [
-          { Type: "DIMENSION", Key: "SERVICE" },
-          { Type: "DIMENSION", Key: "USAGE_TYPE" },
-        ],
-        Filter: { And: [notSpecial, { Dimensions: { Key: "LINKED_ACCOUNT", Values: [account] } }] },
-      }, `GetCostAndUsage usage types ${account}`, ctx.log);
-      const g = groupsOf(p, account);
-      append(detail, g.groups);
-      unreadable += g.unreadable;
-      calls += p.length;
-      ctx.log({ event: "aws_account_read", account, start, end, calls: p.length, groups: g.groups.length, ms: Date.now() - t0 });
-    }
-    const special = await pages(send, {
-      ...base,
-      Metrics: ["UnblendedCost"],
-      GroupBy: [
-        { Type: "DIMENSION", Key: "LINKED_ACCOUNT" },
-        { Type: "DIMENSION", Key: "RECORD_TYPE" },
-      ],
-      Filter: { Dimensions: { Key: "RECORD_TYPE", Values: SPECIAL } },
-    }, "GetCostAndUsage credits", ctx.log);
-    calls += special.length;
-    const u = groupsOf(usage);
-    const sp = groupsOf(special);
-    unreadable += u.unreadable + sp.unreadable;
-    const attrs = [...usage, ...special].flatMap((r) => r.DimensionValueAttributes ?? []).filter((a) => a.Value);
-    const records = [
-      ...bucketRecords(AWS_KINDS.service, u.groups, (g) => g.day, (g) => `${g.day}|${keysOf(g)}`),
-      ...bucketRecords(AWS_KINDS.usage, detail, (g) => g.day, (g) => `${g.day}|${g.account}|${keysOf(g)}`),
-      ...bucketRecords(AWS_KINDS.special, sp.groups, (g) => g.day, (g) => `${g.day}|${keysOf(g)}`),
-      ...entityRecords(AWS_KINDS.account, attrs, (a) => String(a.Value)),
-    ];
-    ctx.log({ event: "aws_read", from: ctx.window.from, to: ctx.window.to, start, end, accounts: new Set(detail.map((g) => g.account)).size, calls, records: records.length, unreadable, ms: Date.now() - started });
-    return { records, complete: [AWS_KINDS.service, AWS_KINDS.usage, AWS_KINDS.special], unreadable };
+      log: (rows) => ({ start, end, accounts: new Set(of(rows, "usage").map((g) => g.account)).size, calls }),
+    });
   };
 }
 

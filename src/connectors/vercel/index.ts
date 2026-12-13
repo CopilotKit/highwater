@@ -113,12 +113,13 @@ export async function fetchVercel(ctx: CollectContext<VercelOptions>): Promise<F
     read: async (span) => {
       const q = new URLSearchParams({ teamId: ctx.options.team_id, from: `${span.from}T00:00:00.000Z`, to: `${addDays(span.to, 1)}T12:00:00.000Z` });
       const res = await client.getLines(`${PATH}?${q}`, { path: PATH });
-      const rows = res.rows.map((x) => trim(x as Record<string, unknown>)).filter((r) => !isDay(chargeDay(r)) || (chargeDay(r) >= span.from && chargeDay(r) <= span.to));
+      const rows = res.rows.map((x) => trim(x as Record<string, unknown>));
       // A line that is not JSON stays as a row with no day, so the loop counts it unreadable.
       for (let i = 0; i < res.invalid; i++) rows.push({});
       return { rows, log: { returned: res.rows.length, not_json: res.invalid } };
     },
     dayOf: chargeDay,
+    clip: true,
     records: (rows) => bucketRecords(VERCEL_KINDS.charge, rows, chargeDay, (r) => `${chargeDay(r)}|${projectOf(r)}|${r.SkuId || r.ServiceName || ""}`),
   });
 }

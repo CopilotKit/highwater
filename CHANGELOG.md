@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.8.1 (2026-12-13)
+
+- **Dashboard follows system dark mode.** The web dashboard follows the operating system light or dark setting (`prefers-color-scheme`), with no flash of the wrong theme. Charts keep their service colors; the two too dark to read on the dark background take a lighter shade of the same hue there.
+
 ## 0.8.0 (2026-12-13)
 
 The first tagged release. 0.1.0 was never tagged; its notes are kept below.

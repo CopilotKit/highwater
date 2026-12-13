@@ -267,7 +267,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   const episodes = evaluateTrends({ config, set, today, actions: actionsFrom(existing), keep: openScopeKeys(existing) });
   const runs = await lastRuns(db);
   const conditions = [
-    ...(config.checks.payment.enabled ? paymentConditions(await loadPaymentEvents(db, new Date(now.getTime() - 14 * DAY_MS)), now) : []),
+    ...(config.checks.payment.enabled ? paymentConditions(await loadPaymentEvents(db, new Date(now.getTime() - Math.max(14, config.checks.payment.decline_repeat_days + 7) * DAY_MS)), now, config.checks.payment) : []),
     ...cardConditions(await loadCards(db), config, now),
     ...staleConditions(config, runs, now),
     ...(config.checks.unseen_account.enabled ? await unseenConditions(o, today) : []),

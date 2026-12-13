@@ -678,7 +678,7 @@ const budgets = m.budgets.length
   const payments = m.payments.length
     ? html`<div class="scroll"><table><tr><th>State</th><th>Vendor</th><th>What happened</th><th class="n">Amount</th><th>Card</th><th>Owner</th></tr>${m.payments.map(
         (p) =>
-          html`<tr><td>${st(markOf(p.level), p.settled ? "Settled" : p.level === Level.CRITICAL ? "Failing" : "Watch")}</td><td class="k">${p.event.vendor}</td><td>${cap(p.event.type.replace(/_/g, " "))} ${fmtWhen(p.event.seenAt, k.now, k.timeZone)}<br><small>${p.event.summary}${p.settled ? " · settled by a later payment" : ""}</small></td><td class="n">${p.event.amount == null ? "" : money(p.event.amount)}</td><td class="muted">${p.event.card ?? "unknown"}</td><td class="muted">${m.paymentOwner.get(`${p.event.connector}:${p.event.externalId}`) ?? ""}</td></tr>`,
+          html`<tr><td>${st(markOf(p.level), p.settled ? "Settled" : p.level === Level.CRITICAL ? "Failing" : "Watch")}</td><td class="k">${p.event.vendor}</td><td>${cap(p.event.type.replace(/_/g, " "))} ${fmtWhen(p.event.seenAt, k.now, k.timeZone)}<br><small>${p.event.summary}${p.event.reason ? ` · ${p.event.reason}` : ""}${p.settled ? " · settled by a later payment" : ""}</small></td><td class="n">${p.event.amount == null ? "" : money(p.event.amount)}</td><td class="muted">${p.card ?? (p.event.cardLast4 || p.event.cardholder ? "shown to admins" : "unknown")}</td><td class="muted">${m.paymentOwner.get(`${p.event.connector}:${p.event.externalId}`) ?? ""}</td></tr>`,
       )}</table></div>`
     : html`<p class="empty">No failed, declined or past-due payments in the last 30 days.</p>`;
 
@@ -712,7 +712,7 @@ ${tile("Sources reporting on time", `${t.sourcesOk} of ${t.sourcesAll}`, `${t.st
 <div class="card"><h2>Data sources</h2><p class="sub">A silent collector is itself an alert. Each source has an expected lag; past it, it shows here and alerts.</p>${sources}</div>
 </div>
 <div class="card" id="unseen"><h2>Paying an account we can't see</h2><p class="sub">Card charges to a vendor whose account highwater reads, that match no payment in that account: the card is funding another account of that vendor. One alert per vendor and card. Get access to that account, or move it onto a card we manage.</p>${unseen}</div>
-<div class="card"><h2>Payments failing, declined or past due</h2><p class="sub">Read from vendor billing emails and card transactions. A failed payment is critical the moment it is seen, whatever the amount.</p>${payments}</div>
+<div class="card"><h2>Payments failing, declined or past due</h2><p class="sub">Read from vendor billing emails and card transactions. A failed or past-due payment is critical the moment it is seen. A card decline shows the amount the merchant tried to charge: critical when it is large or the same merchant and card keep declining (checks.payment), a warning otherwise.</p>${payments}</div>
 <div class="card"><h2>Vendor cards against their monthly limits</h2><p class="sub">Spend this cycle against each card's limit. Comparing the vendor's estimate of the next bill to the limit before it is charged is ${notYet("")}</p>${cards}</div>`;
 }
 

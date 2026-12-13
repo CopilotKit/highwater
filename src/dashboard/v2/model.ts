@@ -3,7 +3,7 @@ import type { CardRow, ContributorRow, FactRow, PaymentEventRow, ServiceRow } fr
 import type { SourceFreshness } from "../../freshness.ts";
 import { actionsFrom, POINT_CHECKS, UNSEEN_CHECK, type AlertRow } from "../../spend/alerts.ts";
 import { median, replaySpike, type DailySeries, type DayEval, type Episode } from "../../spend/checks.ts";
-import { budgetFor, cardUsedShare, isSettled } from "../../spend/evaluate.ts";
+import { budgetFor, cardUsedShare, isSettled, paymentLevel, type DeclineRule } from "../../spend/evaluate.ts";
 import { checkName, routeFor } from "../../spend/messages.ts";
 import { isExcludedSource } from "../../spend/exclusions.ts";
 import { buildSeries, contributorOwner, denseDays, monthProjection, monthToDate, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
@@ -418,16 +418,27 @@ const personName = (config: SpendConfig, id: string | null) => (id ? (config.peo
 export interface PaymentProblem {
   event: PaymentEventRow;
   settled: boolean;
-  /** Failing (critical), watch (a limit notice, urgent), or settled by a later payment (ok). */
+  /** Failing (critical), watch (a small card decline, warn; a limit notice, urgent), or settled by a later payment (ok). */
   level: LevelValue;
+  /**
+   * The card as shown: for an admin, its last four, name and holder; for anyone else, null when the event names a last
+   * four or holder (both admin only, as on the alerts), else the card the source gave.
+   */
+  card: string | null;
 }
 
-function paymentProblems(events: PaymentEventRow[]): PaymentProblem[] {
+function cardShown(e: PaymentEventRow, admin: boolean): string | null {
+  if (!e.cardLast4 && !e.cardholder) return e.card;
+  if (!admin) return null;
+  return `${unseenCardLabel({ card: e.card, cardLast4: e.cardLast4 })} (${e.cardholder ?? "holder unknown"})`;
+}
+
+function paymentProblems(events: PaymentEventRow[], rule: DeclineRule, admin: boolean): PaymentProblem[] {
   return events
     .filter((e) => e.type !== "succeeded")
     .map((event) => {
       const settled = isSettled(event, events);
-      return { event, settled, level: settled ? Level.OK : BAD_PAYMENTS.has(event.type) ? Level.CRITICAL : Level.URGENT };
+      return { event, settled, level: settled ? Level.OK : BAD_PAYMENTS.has(event.type) ? paymentLevel(event, events, rule) : Level.URGENT, card: cardShown(event, admin) };
     })
     .sort((a, b) => b.level - a.level || b.event.seenAt.getTime() - a.event.seenAt.getTime());
 }
@@ -1338,7 +1349,7 @@ export function alertsV2(c: Ctx, tab: AlertTab, admin = false): AlertsV2 {
     closed: spend.filter((a) => a.state === "closed" || a.state === "re-baselined").sort((a, b) => (b.closedOn ?? "").localeCompare(a.closedOn ?? "")),
   };
   const live = [...byTab.open, ...byTab.acknowledged];
-  const problems = paymentProblems(c.events);
+  const problems = paymentProblems(c.events, config.checks.payment, admin);
   const failing = problems.filter((p) => !p.settled && p.level === Level.CRITICAL);
   const cards = cardLines(c);
   const owners = new Map<string, string>();

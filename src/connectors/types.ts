@@ -151,9 +151,15 @@ export interface PaymentEventInput {
   externalId: string;
   vendor: string;
   type: PaymentEventType;
+  /** For a decline: what the merchant tried to charge (nothing was billed). */
   amount: number | null;
   currency: string | null;
   card: string | null;
+  /** The card's last four and holder, when the source knows them (admin only on the dashboard). */
+  cardLast4?: string | null;
+  cardholder?: string | null;
+  /** Why it failed or was declined, in plain words, when the source says. */
+  reason?: string | null;
   seenAt: Date;
   summary: string;
 }

@@ -15,7 +15,7 @@ const read: LedgerRead = {
     { id: "t4", kind: "usage", date: "2026-12-05", usd: null, descriptor: "EUR SHOP", merchantName: "", mcc: null, cardId: null },
     { id: "t5", kind: "usage", date: "2026-12-06", usd: { cents: "x" }, descriptor: "BAD", merchantName: "", mcc: null, cardId: null },
   ],
-  declines: [{ id: "d1", descriptor: "VERCEL INC.", mcc: null, usdCents: 5000, seenAt: "2026-12-07T10:00:00Z" }],
+  declines: [{ id: "d1", descriptor: "VERCEL INC.", mcc: null, attemptedUsdCents: 5000, reason: "card budget limit reached", cardId: "c1", seenAt: "2026-12-07T10:00:00Z" }],
 };
 
 const acme = spendSource<SpendSourceOptions & { auth: Record<string, never> }>({
@@ -34,7 +34,7 @@ describe("SpendSource", () => {
     assert.deepEqual(out.held.map((h) => [h.externalId, h.disposition, h.reason, h.cardholder]), [["t3", "excluded", "personal-looking", "Robin"]]);
     assert.deepEqual((out.cardCharges ?? []).map((c) => [c.externalId, c.cardLast4, c.cardholder]), [["t1", "1234", "Robin"]]);
     assert.deepEqual(out.cards.map((c) => [c.externalId, c.limit, c.available]), [["c1", 1000, 25]]);
-    assert.deepEqual(out.paymentEvents.map((p) => [p.externalId, p.vendor, p.amount]), [["decline:d1", "vercel", 50]]);
+    assert.deepEqual(out.paymentEvents.map((p) => [p.externalId, p.vendor, p.amount, p.reason, p.card, p.cardLast4, p.cardholder]), [["decline:d1", "vercel", 50, "card budget limit reached", "Eng", "1234", "Robin"]]);
     assert.equal(out.unreadable, 2); // one charge with no USD amount, one unreadable amount
     assert.deepEqual(logs.map((l) => l.event), ["acme-card_cardholders", "acme-card_classified"]);
     assert.deepEqual(acme.serviceRefs!(options), [{ path: "merchants[0].service", id: "vercel" }]);

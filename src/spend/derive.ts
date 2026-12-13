@@ -121,8 +121,8 @@ export async function rederive(o: RederiveOptions): Promise<RederiveResult[]> {
       out.push({ connector: k.id, ranges: [], facts: 0, revised: 0, removed: 0, state: "skipped", reason: "disabled" });
       continue;
     }
-    // A push source has no reads (no raw_fetch): its records' days are what it covers.
-    const ranges = (k.connector.receive ? await pushedRange(o.db, k.id) : await loadCoverage(o.db, k.id))
+    // A push source has no reads (no raw_fetch): it covers its records' arrival days and the days its usage is dated.
+    const ranges = (k.connector.receive ? await pushedCoverage(o, k) : await loadCoverage(o.db, k.id))
       .filter((r) => !o.from || r.to >= o.from)
       .map((r) => ({ from: o.from && r.from < o.from ? o.from : r.from, to: r.to }));
     if (!ranges.length) {
@@ -141,6 +141,21 @@ export async function rederive(o: RederiveOptions): Promise<RederiveResult[]> {
     out.push(r);
   }
   return out;
+}
+
+/**
+ * A push source's coverage: from the earliest to the latest of its records' arrival days (raw_record.day) and the
+ * days its derived usage is dated. A push can carry usage from before the day it arrived (a point from 23:59 sent at
+ * 00:01, or a delayed export), so the arrival days alone would leave that usage out of a rederive.
+ */
+async function pushedCoverage(o: RederiveOptions, k: ConnectorConfig): Promise<DayRange[]> {
+  const arrived = await pushedRange(o.db, k.id);
+  const pair = derivable(k);
+  if (!arrived.length || !pair) return arrived;
+  const records = await loadRaw(o.db, k.id, arrived[0]);
+  const out = pair.derive(records, { id: k.id, options: k.options, timeZone: o.config.org.time_zone, window: { ...arrived[0], backfill: false }, now: o.now, log: () => {} });
+  const days = [arrived[0].from, arrived[0].to, ...(out.reported ?? []).map((u) => u.date)].sort();
+  return [{ from: days[0], to: days[days.length - 1] }];
 }
 
 /** Stored facts per connector: rows that are not zero, and their net sum (rederive logs these before and after). */

@@ -11,6 +11,7 @@ The first tagged release. 0.1.0 was never tagged; its notes are kept below.
 - **Alerts.** Spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, and paying an account highwater cannot see. Slack posts on open, rise, daily while critical and close, plus a morning digest; optional Notion tracker and heartbeat. Dry-run until `alerts.live: true` or `HIGHWATER_LIVE=true`.
 - **OpenTelemetry ingest.** `POST /otlp/v1/metrics` (OTLP/HTTP) receives Claude Code usage by person and model, reported alongside spend and never added to totals.
 - **Access control.** `highwater web` fails closed: without `web.auth` it listens on 127.0.0.1 and serves only `/livez` and `/healthz`. With it, Google OpenID Connect sign-in (PKCE, verified email, allowed domains), an authorized-users list checked on every request, a separate admin list for admin-only views, and an encrypted HttpOnly session cookie.
+- **Fix.** `rederive` of a push source covers the days its usage is dated, not only the days the pushes arrived, so usage sent after midnight for the day before is rebuilt too.
 - **Image.** `ghcr.io/copilotkit/highwater` for linux/amd64 and linux/arm64, tagged `0.8.0`, `0.8` and `latest`.
 
 ## 0.1.0 (2026-12-12)

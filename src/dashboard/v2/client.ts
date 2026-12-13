@@ -231,6 +231,7 @@ export function barTips(): void {
       const row = el("div", "r");
       const sw = el("i", "");
       sw.style.background = String(r[1]);
+      sw.dataset.c = String(r[1]); // the dark scheme's shade for a color too dark on it (html.ts DARK_SHADES)
       row.append(sw, el("span", "", String(r[0])), el("b", "", String(r[2])));
       parts.push(row);
     }

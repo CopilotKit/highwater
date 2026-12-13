@@ -2,7 +2,7 @@ import { envName, number, object, optional, string } from "../../config/schema.t
 import { listField } from "../../http.ts";
 import { addDays, daysInMonth } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger } from "../facts.ts";
+import { derived, fact, FactMerger } from "../facts.ts";
 import { parseAmount } from "../money.ts";
 import { append, bucketRecords, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
@@ -257,8 +257,7 @@ function deriveDepot(records: RawRecord[], ctx: DeriveContext<DepotOptions>): Co
   const byGroup: Record<string, number> = {};
   for (const f of out.facts) byGroup[f.path[0].id] = Math.round(((byGroup[f.path[0].id] ?? 0) + f.net) * 100) / 100;
   const repos = new Set(out.facts.filter((f) => f.path[0].id === GROUPS.actions.id && f.path[1]).map((f) => f.path[1].id)).size;
-  ctx.log({ event: "depot_derived", from: ctx.window.from, to: ctx.window.to, facts: out.facts.length, repos, net_by_group: byGroup, unreadable: out.unreadable });
-  return out;
+  return derived(ctx, "depot_derived", out, { repos, net_by_group: byGroup });
 }
 
 export const depot: Connector<DepotOptions> = {

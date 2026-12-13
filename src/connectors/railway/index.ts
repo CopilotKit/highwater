@@ -2,12 +2,11 @@ import { envName, number, object, record, string } from "../../config/schema.ts"
 import { unexpectedShape } from "../../http.ts";
 import { addDays, isoDay } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
+import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
-import { AmountCounter } from "../money.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Railway resource usage per project, service and environment, from the public GraphQL API (read queries only):
@@ -191,26 +190,19 @@ const isFlat = (i: RailwayInvoice["items"][number]) => (i.priceDollars ?? 0) >= 
 
 /** Priced usage and the invoices' flat lines, for days in [from, to]. */
 export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], invoices: RailwayInvoice[], o: Pick<RailwayOptions, "service" | "prices" | "invoice_items">, from: string, to: string): { facts: FactInput[]; unreadable: number; unpriced: string[] } {
-  const money = new AmountCounter();
-  const merged = new FactMerger();
+  const b = new FactRows({ from, to });
   const unpriced = new Set<string>();
   const projectName = new Map(projects.map((p) => [p.id, p.name]));
   const serviceName = new Map(projects.flatMap((p) => p.services.map((s) => [s.id, s.name] as const)));
   const envName = new Map(projects.flatMap((p) => p.environments.map((e) => [e.id, e.name] as const)));
-  let unreadable = 0;
-  for (const u of usage) {
-    if (!isDay(u.day)) {
-      unreadable++;
-      continue;
-    }
-    if (u.day < from || u.day > to) continue;
+  b.each(usage, (u) => u.day, (u, day) => {
     const def = MEASUREMENTS[u.measurement];
     if (!def) {
       unpriced.add(u.measurement);
-      continue;
+      return;
     }
-    const q = money.read(u.value);
-    if (q == null || q === 0) continue;
+    const q = b.money.read(u.value);
+    if (q == null || q === 0) return;
     const price = o.prices[u.measurement] ?? def.price;
     const path: ContributorRef[] = [
       { kind: "project", id: u.project_id, name: projectName.get(u.project_id) ?? `${u.project_id.slice(0, 8)} (deleted)` },
@@ -218,16 +210,10 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
       { kind: "other", id: u.environment_id ?? "no-environment", name: u.environment_id ? (envName.get(u.environment_id) ?? `${u.environment_id.slice(0, 8)} (deleted)`) : "(no environment)" },
       { kind: "sku", id: u.measurement, name: def.name },
     ];
-    merged.add(pathKey(u.day, path), fact({ service: o.service, date: u.day, path, net: q * price, quantity: q, unit: def.unit }));
-  }
-  for (const inv of invoices) {
-    if (inv.spendCommitmentPrepayment) continue; // a prepayment pays a later invoice: a payment, not spend
-    const day = inv.periodEnd?.slice(0, 10) ?? "";
-    if (!isDay(day)) {
-      unreadable++;
-      continue;
-    }
-    if (day < from || day > to) continue;
+    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: q * price, quantity: q, unit: def.unit }));
+  });
+  // A prepayment pays a later invoice: a payment, not spend.
+  b.each(invoices.filter((i) => !i.spendCommitmentPrepayment), (i) => i.periodEnd?.slice(0, 10), (inv, day) => {
     for (const item of inv.items.filter(isFlat)) {
       const net = (item.priceDollars ?? 0) * (item.quantity ?? 0);
       const name = o.invoice_items[item.productId] ?? item.productId;
@@ -235,10 +221,10 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
         { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
         { kind: "sku", id: item.productId, name },
       ];
-      merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, basis: "invoice" }));
+      b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, basis: "invoice" }));
     }
-  }
-  return { facts: merged.facts().filter((f) => Math.abs(f.net) > 1e-9), unreadable: unreadable + money.invalid, unpriced: [...unpriced].sort() };
+  });
+  return { ...b.result(nonZeroNet), unpriced: [...unpriced].sort() };
 }
 
 /**
@@ -265,18 +251,13 @@ export function invoiceChecks(usage: RailwayUsage[], invoices: RailwayInvoice[],
 
 /** Stored usage, projects and invoices -> facts. No vendor call. */
 export function deriveRailway(records: RawRecord[], ctx: DeriveContext<RailwayOptions>): CollectOutput {
-  const out = emptyOutput();
   const usage = bucketRows<RailwayUsage>(records, RAILWAY_KINDS.usage);
   const projects = payloads<RailwayProject>(records, RAILWAY_KINDS.project);
   const invoices = payloads<RailwayInvoice>(records, RAILWAY_KINDS.invoice);
   const r = railwayFacts(usage, projects, invoices, ctx.options, ctx.window.from, ctx.window.to);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
   if (r.unpriced.length) ctx.log({ event: "railway_unpriced", measurements: r.unpriced });
   for (const c of invoiceChecks(usage, invoices, ctx.options.prices)) ctx.log({ event: "railway_invoice_check", ...c });
-  const total = r.facts.reduce((t, f) => t + f.net, 0);
-  ctx.log({ event: "railway_derived", from: ctx.window.from, to: ctx.window.to, usage_rows: usage.length, facts: r.facts.length, projects: new Set(r.facts.map((f) => f.path[0].id)).size, net: Math.round(total * 100) / 100, unreadable: r.unreadable });
-  return out;
+  return derived(ctx, "railway_derived", r, { usage_rows: usage.length, projects: distinct(r.facts, 0) });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

@@ -2,11 +2,10 @@ import { envName, number, object, record, string } from "../../config/schema.ts"
 import { listField } from "../../http.ts";
 import { addDays, daySpans } from "../../time.ts";
 import { vendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
-import { AmountCounter } from "../money.ts";
+import { derived, distinct, fact, FactRows, isDay, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * LangSmith usage per day, workspace and project, from the granular usage API
@@ -120,19 +119,14 @@ const rowPath = (r: LangsmithUsageRow, meter: string): ContributorRef[] => [
 export function langsmithFacts(rows: LangsmithUsageRow[], o: LangsmithOptions, from: string, to: string): { facts: FactInput[]; unreadable: number; unpriced: string[] } {
     const prices = { ...DEFAULT_PRICES, ...o.prices };
     const included = { ...DEFAULT_INCLUDED, ...o.included };
-    const money = new AmountCounter();
-    const merged = new FactMerger();
+    const b = new FactRows(null);
     const left = new Map<string, number>();
     const unpriced = new Set<string>();
-    let unreadable = 0;
-    const sorted = [...rows].sort((a, b) => (a.day + a.workspace_id + a.project_id).localeCompare(b.day + b.workspace_id + b.project_id));
-    for (const r of sorted) {
-        if (!isDay(r.day)) {
-            unreadable++;
-            continue;
-        }
+    const sorted = [...rows].sort((x, y) => (x.day + x.workspace_id + x.project_id).localeCompare(y.day + y.workspace_id + y.project_id));
+    // Every day, in or out of the window: the allowance is taken from the month's first stored day.
+    b.each(sorted, (r) => r.day, (r, day) => {
         for (const [meter, raw] of meterCounts(r)) {
-            const count = money.read(raw);
+            const count = b.money.read(raw);
             if (count == null || count === 0) continue;
             const qty = count / METERS[meter].per;
             const price = prices[meter];
@@ -140,17 +134,17 @@ export function langsmithFacts(rows: LangsmithUsageRow[], o: LangsmithOptions, f
                 unpriced.add(meter);
                 continue;
             }
-            const month = `${r.day.slice(0, 7)}|${meter}`;
+            const month = `${day.slice(0, 7)}|${meter}`;
             const free = left.get(month) ?? included[meter] ?? 0;
             const billed = Math.max(0, qty - free);
             left.set(month, Math.max(0, free - qty));
-            if (r.day < from || r.day > to) continue;
+            if (day < from || day > to) continue;
             const net = billed * price * o.scale;
             const path = rowPath(r, meter);
-            merged.add(pathKey(r.day, path), fact({ service: o.service, date: r.day, path, net, quantity: qty, unit: METERS[meter].unit }));
+            b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, quantity: qty, unit: METERS[meter].unit }));
         }
-    }
-    return { facts: merged.facts(), unreadable: unreadable + money.invalid, unpriced: [...unpriced] };
+    });
+    return { ...b.result(), unpriced: [...unpriced] };
 }
 
 /** The vendor read: every meter for the window, a month per request. */
@@ -180,14 +174,9 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
 
 /** Stored usage rows -> priced facts at workspace > project > meter. No vendor call. */
 export function deriveLangsmith(records: RawRecord[], ctx: DeriveContext<LangsmithOptions>): CollectOutput {
-    const out = emptyOutput();
     const r = langsmithFacts(bucketRows<LangsmithUsageRow>(records, LANGSMITH_KINDS.usage), ctx.options, ctx.window.from, ctx.window.to);
-    out.facts = r.facts;
-    out.unreadable = r.unreadable;
     if (r.unpriced.length) ctx.log({ event: "langsmith_unpriced", meters: r.unpriced });
-    const total = r.facts.reduce((t, f) => t + f.net, 0);
-    ctx.log({ event: "langsmith_derived", from: ctx.window.from, to: ctx.window.to, facts: r.facts.length, workspaces: new Set(r.facts.map((f) => f.path[0].id)).size, projects: new Set(r.facts.map((f) => f.path[1].id)).size, scale: ctx.options.scale, net: Math.round(total * 100) / 100, unreadable: r.unreadable });
-    return out;
+    return derived(ctx, "langsmith_derived", r, { workspaces: distinct(r.facts, 0), projects: distinct(r.facts, 1), scale: ctx.options.scale });
 }
 
 /** Priced usage facts for the window (fetch, then derive). Read-only and safe to re-run. */

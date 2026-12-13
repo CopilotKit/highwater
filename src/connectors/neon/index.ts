@@ -2,11 +2,10 @@ import { envName, number, object, record, string } from "../../config/schema.ts"
 import { listField } from "../../http.ts";
 import { addDays, isoDay } from "../../time.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
-import { AmountCounter } from "../money.ts";
+import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Neon consumption per project, from the consumption API (neon.com/docs/guides/consumption-metrics), read only:
@@ -210,9 +209,8 @@ export async function fetchNeon(ctx: CollectContext<NeonOptions>): Promise<Fetch
 
 /** Priced quantities: one fact per day (or month's 1st) per project and metric. */
 export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<string, string>, o: Pick<NeonOptions, "service" | "prices" | "included">, from: string, to: string): { facts: FactInput[]; unreadable: number; unpriced: string[] } {
-  const money = new AmountCounter();
+  const b = new FactRows(null);
   const unpriced = new Set<string>();
-  const merged = new FactMerger();
   const priceOf = (plan: string, metric: string): number | null => {
     const p = o.prices[plan]?.[metric] ?? DEFAULT_PRICES[plan]?.[metric];
     if (p == null) unpriced.add(`${plan || "(no plan)"}:${metric}`);
@@ -225,7 +223,7 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
     for (const x of u.metrics) {
       const def = x.metric_name ? METRICS[x.metric_name] : undefined;
       if (!def) continue;
-      const v = money.read(x.value);
+      const v = b.money.read(x.value);
       if (v != null) m.set(x.metric_name!, (m.get(x.metric_name!) ?? 0) + v / def.per);
     }
     return m;
@@ -253,41 +251,36 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
       { kind: "project", id: project, name: names.get(project) ?? project },
       { kind: "sku", id: metric, name: def.name },
     ];
-    merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: q, unit: def.unit }));
+    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: q, unit: def.unit }));
   };
-// A month's total per project and plan (summed over the periods that report it) first, on its 1st, less the days of
-// that plan the daily rows have; then the days in order.
-const months = new Map<string, { day: string; project: string; plan: string; q: Map<string, number> }>();
-for (const u of monthly) {
-  const k = `${usageDay(u)}|${u.project_id}|${u.plan}`;
-  const m = months.get(k) ?? { day: usageDay(u), project: u.project_id, plan: u.plan, q: new Map<string, number>() };
-  for (const [metric, q] of qty(u)) m.q.set(metric, (m.q.get(metric) ?? 0) + q);
-  months.set(k, m);
-}
-for (const [k, m] of [...months].sort(([a], [b]) => a.localeCompare(b))) {
-  const days = dailyByMonth.get(k);
-  for (const [metric, q] of m.q) push(m.day, m.project, m.plan, metric, q - (days?.get(metric) ?? 0));
-}
+  // A month's total per project and plan (summed over the periods that report it) first, on its 1st, less the days of
+  // that plan the daily rows have; then the days in order.
+  const months = new Map<string, { day: string; project: string; plan: string; q: Map<string, number> }>();
+  for (const u of monthly) {
+    const k = `${usageDay(u)}|${u.project_id}|${u.plan}`;
+    const m = months.get(k) ?? { day: usageDay(u), project: u.project_id, plan: u.plan, q: new Map<string, number>() };
+    for (const [metric, q] of qty(u)) m.q.set(metric, (m.q.get(metric) ?? 0) + q);
+    months.set(k, m);
+  }
+  for (const [k, m] of [...months].sort(([x], [y]) => x.localeCompare(y))) {
+    const days = dailyByMonth.get(k);
+    for (const [metric, q] of m.q) push(m.day, m.project, m.plan, metric, q - (days?.get(metric) ?? 0));
+  }
   for (const u of [...daily].sort((a, b) => usageDay(a).localeCompare(usageDay(b)) || a.project_id.localeCompare(b.project_id))) {
     for (const [metric, q] of qty(u)) push(usageDay(u), u.project_id, u.plan, metric, q);
   }
-  return { facts: merged.facts().filter((f) => Math.abs(f.net) > 1e-9), unreadable: money.invalid, unpriced: [...unpriced].sort() };
+  return { ...b.result(nonZeroNet), unpriced: [...unpriced].sort() };
 }
 
 /** Stored usage -> priced facts at project > metric. No vendor call. */
 export function deriveNeon(records: RawRecord[], ctx: DeriveContext<NeonOptions>): CollectOutput {
-  const out = emptyOutput();
   const names = new Map(payloads<NeonProject>(records, NEON_KINDS.project).map((p) => [p.id, p.name]));
   const usage = payloads<NeonUsage>(records, NEON_KINDS.usage);
   const daily = usage.filter((u) => u.granularity === "daily");
   const monthly = usage.filter((u) => u.granularity === "monthly");
   const r = neonFacts(daily, monthly, names, ctx.options, ctx.window.from, ctx.window.to);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
   if (r.unpriced.length) ctx.log({ event: "neon_unpriced", metrics: r.unpriced });
-  const total = r.facts.reduce((t, f) => t + f.net, 0);
-  ctx.log({ event: "neon_derived", from: ctx.window.from, to: ctx.window.to, daily_rows: daily.length, monthly_rows: monthly.length, facts: r.facts.length, projects: new Set(r.facts.map((f) => f.path[0].id)).size, net: Math.round(total * 100) / 100, unreadable: r.unreadable });
-  return out;
+  return derived(ctx, "neon_derived", r, { daily_rows: daily.length, monthly_rows: monthly.length, projects: distinct(r.facts, 0) });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

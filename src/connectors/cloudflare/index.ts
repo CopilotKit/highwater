@@ -2,11 +2,10 @@ import { envName, number, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { daySpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
-import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
-import { AmountCounter } from "../money.ts";
+import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
-import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
  * Cloudflare dollars per zone and service for one account, from the account billing API (token: Billing Read and the
@@ -147,56 +146,37 @@ export function attribute(inv: CloudflareInvoice, subs: CloudflareSubscription[]
 
 /** Invoices and pay-as-you-go rows -> facts at zone > service, for days in [from, to]. */
 export function cloudflareFacts(invoices: CloudflareInvoice[], subs: CloudflareSubscription[], usage: CloudflareUsageRow[], o: Pick<CloudflareOptions, "service" | "match_seconds">, from: string, to: string): { facts: FactInput[]; unreadable: number; attributed: number; other: number } {
-  const money = new AmountCounter();
-  const merged = new FactMerger();
-  let unreadable = 0;
+  const b = new FactRows({ from, to });
   let attributed = 0;
   let other = 0;
-  for (const inv of invoices) {
-    const day = invoiceDay(inv);
-    if (!isDay(day)) {
-      unreadable++;
-      continue;
-    }
-    if (day < from || day > to) continue;
-    const amount = money.read(inv.amount);
-    if (amount == null) continue;
+  b.each(invoices, invoiceDay, (inv, day) => {
+    const amount = b.money.read(inv.amount);
+    if (amount == null) return;
     const kind: FactInput["kind"] = amount < 0 ? "refund" : "usage";
     const parts = attribute(inv, subs, o.match_seconds);
     if (parts.length) attributed++;
     else other++;
     const legs = parts.length ? parts.map((p) => ({ path: [zoneRef(p.sub), productRef(p.sub)], net: amount * p.share })) : [{ path: [{ kind: "other" as const, id: ACCOUNT.id, name: ACCOUNT.name }, { kind: "sku" as const, id: OTHER.id, name: OTHER.name }], net: amount }];
-    for (const leg of legs) merged.add(`${kind}|${pathKey(day, leg.path)}`, fact({ service: o.service, date: day, kind, basis: "invoice", path: leg.path, net: leg.net, currency: (inv.currency || "usd").toUpperCase() }));
-  }
-  for (const r of usage) {
-    const day = usageDay(r);
-    if (!isDay(day)) {
-      unreadable++;
-      continue;
-    }
-    if (day < from || day > to) continue;
-    const net = money.read(r.BilledCost);
-    if (net == null) continue;
+    for (const leg of legs) b.add(`${kind}|${pathKey(day, leg.path)}`, fact({ service: o.service, date: day, kind, basis: "invoice", path: leg.path, net: leg.net, currency: (inv.currency || "usd").toUpperCase() }));
+  });
+  b.each(usage, usageDay, (r, day) => {
+    const net = b.money.read(r.BilledCost);
+    if (net == null) return;
     const q = r.ConsumedQuantity == null ? null : Number(r.ConsumedQuantity);
     const path: ContributorRef[] = [
       r.ZoneName ? { kind: "other", id: r.ZoneName, name: r.ZoneName } : { kind: "other", id: ACCOUNT.id, name: ACCOUNT.name },
       { kind: "sku", id: r.ServiceName || "(no service)", name: r.ServiceName || "(no service)" },
       { kind: "other", id: r.ChargeDescription || r.ServiceName || "(usage)", name: r.ChargeDescription || r.ServiceName || "(usage)" },
     ];
-    merged.add(`usage|${pathKey(day, path)}`, fact({ service: o.service, date: day, path, net, currency: r.BillingCurrency || "USD", quantity: q != null && Number.isFinite(q) ? q : null, unit: r.ConsumedUnit ?? null }));
-  }
-  return { facts: merged.facts().filter((f) => Math.abs(f.net) > 1e-9), unreadable: unreadable + money.invalid, attributed, other };
+    b.add(`usage|${pathKey(day, path)}`, fact({ service: o.service, date: day, path, net, currency: r.BillingCurrency || "USD", quantity: q != null && Number.isFinite(q) ? q : null, unit: r.ConsumedUnit ?? null }));
+  });
+  return { ...b.result(nonZeroNet), attributed, other };
 }
 
 /** Stored invoices, subscriptions and usage rows -> facts. No vendor call. */
 export function deriveCloudflare(records: RawRecord[], ctx: DeriveContext<CloudflareOptions>): CollectOutput {
-  const out = emptyOutput();
   const r = cloudflareFacts(payloads<CloudflareInvoice>(records, CLOUDFLARE_KINDS.invoice), payloads<CloudflareSubscription>(records, CLOUDFLARE_KINDS.subscription), bucketRows<CloudflareUsageRow>(records, CLOUDFLARE_KINDS.usage), ctx.options, ctx.window.from, ctx.window.to);
-  out.facts = r.facts;
-  out.unreadable = r.unreadable;
-  const total = r.facts.reduce((t, f) => t + f.net, 0);
-  ctx.log({ event: "cloudflare_derived", from: ctx.window.from, to: ctx.window.to, facts: r.facts.length, zones: new Set(r.facts.map((f) => f.path[0].id)).size, invoices_attributed: r.attributed, invoices_other: r.other, net: Math.round(total * 100) / 100, unreadable: r.unreadable });
-  return out;
+  return derived(ctx, "cloudflare_derived", r, { zones: distinct(r.facts, 0), invoices_attributed: r.attributed, invoices_other: r.other });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */

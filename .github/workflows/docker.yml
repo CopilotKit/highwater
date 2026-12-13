@@ -1,0 +1,162 @@
+name: docker
+
+# Builds the image for linux/amd64 and linux/arm64 and publishes it to ghcr.io/copilotkit/highwater.
+#   release (called by release.yml, a pushed v* tag, or a manual run with a tag): <version>, <major>.<minor>, latest
+#   push to main: main, sha-<short sha>
+#   pull request: built for both platforms and checked, not pushed
+# Every run then starts the image and runs "config check" on the example config inside it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build, for example v0.2.0"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build again, for example v0.2.0"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: docker-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/copilotkit/highwater
+
+jobs:
+  image:
+    name: "docker: multi-arch image"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: what to build
+        id: mode
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PR: ${{ github.event.number }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            mode="release"; ref="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            mode="release"; ref="$REF_NAME"
+          elif [ "$EVENT" = "pull_request" ]; then
+            mode="pr"; ref=""
+          else
+            mode="main"; ref=""
+          fi
+          case "$mode" in
+            release)
+              printf '%s' "$ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::not a release tag: $ref"; exit 1; }
+              push=true; scope=release ;;
+            main) push=true; scope=main ;;
+            pr) push=false; scope="pr-${PR}" ;;
+          esac
+          {
+            echo "mode=$mode"
+            echo "ref=$ref"
+            echo "push=$push"
+            echo "scope=$scope"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=$mode ref=${ref:-HEAD} push=$push"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.mode.outputs.ref }}
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: log in to GHCR
+        if: steps.mode.outputs.push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.mode.outputs.ref }},enable=${{ steps.mode.outputs.mode == 'release' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.mode.outputs.ref }},enable=${{ steps.mode.outputs.mode == 'release' }}
+            type=raw,value=latest,enable=${{ steps.mode.outputs.mode == 'release' }}
+            type=raw,value=main,enable=${{ steps.mode.outputs.mode == 'main' }}
+            type=sha,prefix=sha-,format=short,enable=${{ steps.mode.outputs.mode == 'main' }}
+            type=ref,event=pr,enable=${{ steps.mode.outputs.mode == 'pr' }}
+          flavor: |
+            latest=false
+
+      - name: build (and push)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.mode.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Cache scoped per event, so a pull request cannot write the cache a release reads.
+          cache-from: type=gha,scope=${{ steps.mode.outputs.scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.mode.outputs.scope }}
+
+      - name: "check the pushed image: config check on both platforms"
+        if: steps.mode.outputs.push == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            docker run --rm --platform "$platform" -e HIGHWATER_CONFIG=dist/highwater.example.yaml "${IMAGE}@${DIGEST}" config check --no-env
+            echo "ok: $platform"
+          done
+
+      - name: "check the pull request image: load linux/amd64"
+        if: steps.mode.outputs.push != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: highwater:check
+          cache-from: type=gha,scope=${{ steps.mode.outputs.scope }}
+
+      - name: "check the pull request image: config check"
+        if: steps.mode.outputs.push != 'true'
+        run: docker run --rm -e HIGHWATER_CONFIG=dist/highwater.example.yaml highwater:check config check --no-env
+
+      - name: summary
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PUSHED: ${{ steps.mode.outputs.push }}
+        run: |
+          {
+            echo "### ${IMAGE}"
+            echo ""
+            echo "pushed: ${PUSHED}"
+            echo ""
+            echo "digest: \`${DIGEST}\`"
+            echo ""
+            echo "tags:"
+            printf '%s\n' "$TAGS" | while IFS= read -r tag; do echo "- ${tag}"; done
+          } >> "$GITHUB_STEP_SUMMARY"

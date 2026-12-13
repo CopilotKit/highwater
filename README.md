@@ -115,13 +115,14 @@ npx highwater web              # the dashboard
 
 Run `collect` once an hour (cron, a Kubernetes CronJob, a scheduled container). It applies pending migrations first.
 
-With Docker:
+With Docker, using the published image (linux/amd64 and linux/arm64; tags `<version>`, `<major>.<minor>`, `latest`, and `main` for the tip of main):
 
 ```sh
-docker build -t highwater .
-docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=/config/highwater.yaml highwater config check
-docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=/config/highwater.yaml highwater collect
+docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=/config/highwater.yaml ghcr.io/copilotkit/highwater:latest config check
+docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=/config/highwater.yaml ghcr.io/copilotkit/highwater:latest collect
 ```
+
+In production, pin a release by digest (`ghcr.io/copilotkit/highwater:<version>@sha256:...`). To build the image yourself: `docker build -t highwater .`. Releases and their notes: [CHANGELOG.md](CHANGELOG.md).
 
 Other commands: `highwater rederive [--source id] [--from YYYY-MM-DD]` (re-apply rules to the raw store), `highwater runway` (the AI key runway monitor), `highwater alert <id> acknowledged|re-baselined|closed --by <name>`, `highwater backtest --scope service:<id>`, `highwater config print`.
 

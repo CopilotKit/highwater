@@ -3,6 +3,7 @@ import { envName, list, object, optional, record, string } from "../../config/sc
 import { ConnectorError } from "../../errors.ts";
 import { listField } from "../../http.ts";
 import { PRODUCT } from "../../name.ts";
+import { monthStarts } from "../../time.ts";
 import { AmountCounter } from "../money.ts";
 import type { FetchLike, LogFn } from "../../types.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
@@ -45,20 +46,7 @@ export const DEFAULT_PRODUCTS: Record<string, string> = { actions: "github-actio
 
 /** Months (year, month) that cover [from, to]. */
 export function monthsCovering(from: string, to: string): { year: number; month: number }[] {
-  const out: { year: number; month: number }[] = [];
-  let y = Number(from.slice(0, 4));
-  let m = Number(from.slice(5, 7));
-  const ey = Number(to.slice(0, 4));
-  const em = Number(to.slice(5, 7));
-  while (y < ey || (y === ey && m <= em)) {
-    out.push({ year: y, month: m });
-    m++;
-    if (m > 12) {
-      m = 1;
-      y++;
-    }
-  }
-  return out;
+  return monthStarts(from, to).map((m) => ({ year: Number(m.slice(0, 4)), month: Number(m.slice(5, 7)) }));
 }
 
 /**

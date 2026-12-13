@@ -1,6 +1,6 @@
 import { envName, number, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, isoDay } from "../../time.ts";
+import { addDays, addMonths, isoDay, monthStart } from "../../time.ts";
 import { vendorClient } from "../client.ts";
 import { datedRows, derived, fact as buildFact, FactRows } from "../facts.ts";
 import { AmountCounter } from "../money.ts";
@@ -70,9 +70,6 @@ export const SALES_TAX = { id: "sales tax", name: "Sales tax" };
 
 const rowDay = (r: CostRow) => r.attributes?.date?.slice(0, 10) ?? "";
 const label = (id: string, names: Record<string, string>) => names[id] ?? id.replace(/_/g, " ");
-const monthOf = (day: string) => `${day.slice(0, 7)}-01`;
-const nextMonth = (first: string) => monthOf(addDays(first, 32));
-const prevMonth = (first: string) => monthOf(addDays(first, -1));
 
 export function chargePath(c: Charge): ContributorRef[] {
   const product = c.product_name?.trim() || "(no product)";
@@ -106,8 +103,8 @@ export function dailyFacts(rows: CostRow[], service: string, from: string, to: s
   let month = "";
   let prior = new Map<string, number>();
   b.each(sorted, (x) => x.day, ({ r }, day) => {
-    if (monthOf(day) !== month) {
-      month = monthOf(day);
+    if (monthStart(day) !== month) {
+      month = monthStart(day);
       prior = new Map();
     }
     for (const [k, c] of charges(r, b.money)) {
@@ -123,7 +120,7 @@ export function dailyFacts(rows: CostRow[], service: string, from: string, to: s
 export function monthlyFacts(rows: CostRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
   const b = new FactRows(null);
   b.each(rows, rowDay, (r, day) => {
-    const first = monthOf(day);
+    const first = monthStart(day);
     if (first < from || first > to) return;
     for (const c of charges(r, b.money).values()) if (Math.abs(c.cost) > 1e-9) b.push(fact(service, first, "invoice", c.path, c.cost));
   });
@@ -158,17 +155,17 @@ export const DATADOG_KINDS = { estimated: "datadog.estimated", historical: "data
 export async function fetchDatadog(ctx: CollectContext<DatadogOptions>): Promise<FetchOutput> {
   const started = Date.now();
   const { from, to } = ctx.window;
-  let estimatedFrom = monthOf(isoDay(ctx.now));
-  for (let i = 1; i < ESTIMATED_MONTHS; i++) estimatedFrom = prevMonth(estimatedFrom);
+  // The estimated range: this month and the ones before it (ESTIMATED_MONTHS in all).
+  const estimatedFrom = addMonths(isoDay(ctx.now), 1 - ESTIMATED_MONTHS);
   const historical: CostRow[] = [];
   const estimated: CostRow[] = [];
   if (from < estimatedFrom) {
-    const end = to < estimatedFrom ? nextMonth(monthOf(to)) : estimatedFrom;
-    historical.push(...(await readCost(ctx, "historical_cost", { start_month: monthOf(from).slice(0, 7), end_month: end.slice(0, 7) })));
+    const end = to < estimatedFrom ? addMonths(to, 1) : estimatedFrom;
+    historical.push(...(await readCost(ctx, "historical_cost", { start_month: monthStart(from).slice(0, 7), end_month: end.slice(0, 7) })));
   }
   let coveredFrom = from;
   if (to >= estimatedFrom) {
-    const start = monthOf(from > estimatedFrom ? from : estimatedFrom);
+    const start = monthStart(from > estimatedFrom ? from : estimatedFrom);
     if (start < coveredFrom) coveredFrom = start;
     estimated.push(...(await readCost(ctx, "estimated_cost", { start_date: start, end_date: addDays(to, 1), cost_aggregation: "cumulative" })));
   }
@@ -176,12 +173,12 @@ export async function fetchDatadog(ctx: CollectContext<DatadogOptions>): Promise
   const est = datedRows(estimated, rowDay);
   const unreadable = hist.unreadable + est.unreadable;
   const records = [
-    ...entityRecords(DATADOG_KINDS.historical, hist.dated, (r) => monthOf(rowDay(r)), (r) => monthOf(rowDay(r))),
+    ...entityRecords(DATADOG_KINDS.historical, hist.dated, (r) => monthStart(rowDay(r)), (r) => monthStart(rowDay(r))),
     ...entityRecords(DATADOG_KINDS.estimated, est.dated, rowDay, rowDay),
   ];
   ctx.log({ event: "datadog_read", from, to, estimated_from: estimatedFrom, historical_rows: historical.length, estimated_rows: estimated.length, records: records.length, unreadable, ms: Date.now() - started });
   // A historical read covers whole months; estimated rows are only complete from the 1st they were read from.
-  return { records, complete: [DATADOG_KINDS.estimated, DATADOG_KINDS.historical], covered: { from: monthOf(coveredFrom), to }, unreadable };
+  return { records, complete: [DATADOG_KINDS.estimated, DATADOG_KINDS.historical], covered: { from: monthStart(coveredFrom), to }, unreadable };
 }
 
 /**
@@ -192,8 +189,8 @@ export function deriveDatadog(records: RawRecord[], ctx: DeriveContext<DatadogOp
   const { from, to } = ctx.window;
   const service = ctx.options.service;
   const estimated = payloads<CostRow>(records, DATADOG_KINDS.estimated);
-  const daily = new Set(estimated.map((r) => monthOf(rowDay(r))));
-  const historical = payloads<CostRow>(records, DATADOG_KINDS.historical).filter((r) => !daily.has(monthOf(rowDay(r))));
+  const daily = new Set(estimated.map((r) => monthStart(rowDay(r))));
+  const historical = payloads<CostRow>(records, DATADOG_KINDS.historical).filter((r) => !daily.has(monthStart(rowDay(r))));
   const d = dailyFacts(estimated, service, from, to);
   const m = monthlyFacts(historical, service, from, to);
   const facts = [...m.facts, ...d.facts];

@@ -1,6 +1,6 @@
 import type { ConnectorDescription } from "../connectors/types.ts";
 import { mergeRanges, type DayRange } from "../raw-store.ts";
-import { addDays } from "../time.ts";
+import { addDays, monthStart } from "../time.ts";
 
 /**
  * Which days a collect reads from a vendor. Pure: the raw store's coverage in, day ranges out.
@@ -22,8 +22,6 @@ export type Lookback = NonNullable<ConnectorDescription["lookback"]>;
 
 /** A connector's settlement lookback: its own, else its reread days. */
 export const lookbackOf = (d: ConnectorDescription): Lookback => d.lookback ?? { days: d.rereadDays };
-
-const monthStart = (day: string) => `${day.slice(0, 7)}-01`;
 
 /**
  * The first day an incremental read starts on: `days` before the high-water mark; for a vendor that restates the month,

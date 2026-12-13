@@ -1,6 +1,6 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { unexpectedShape } from "../../http.ts";
-import { addDays, isoDay } from "../../time.ts";
+import { addDays, isoDay, tieredSpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
@@ -97,22 +97,10 @@ const INVOICES_Q = `query($w: String!) {
   workspace(workspaceId: $w) { customer { invoices { invoiceId periodStart periodEnd total status spendCommitmentPrepayment items { productId priceDollars quantity } } } }
 }`;
 
-const monthEnd = (day: string) => {
-  const [y, m] = day.split("-").map(Number);
-  return isoDay(new Date(Date.UTC(y, m, 0)));
-};
-
 /** The spans of a window: whole UTC days for the last `dailyDays` days, a calendar month (clipped to the window) before. */
 export function railwaySpans(from: string, to: string, today: string, dailyDays: number): { from: string; to: string }[] {
-  const dailyFrom = addDays(today, -dailyDays) > from ? addDays(today, -dailyDays) : from;
-  const spans: { from: string; to: string }[] = [];
-  for (let d = from; d < dailyFrom && d <= to; ) {
-    const end = [monthEnd(d), addDays(dailyFrom, -1), to].sort()[0];
-    spans.push({ from: d, to: end });
-    d = addDays(end, 1);
-  }
-  for (let d = dailyFrom; d <= to; d = addDays(d, 1)) spans.push({ from: d, to: d });
-  return spans;
+  const t = tieredSpans(from, to, addDays(today, -dailyDays));
+  return [...t.months, ...t.days.map((d) => ({ from: d, to: d }))];
 }
 
 function railwayClient(ctx: CollectContext<RailwayOptions>): VendorClient {

@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { bearer, fieldCursor, lastIdCursor, nextOffset, nextPageCursor, oauthToken, vendorClient, VENDOR_TRIES } from "../src/connectors/client.ts";
 import { ConnectorError } from "../src/errors.ts";
 import { datedRows, derived, distinct, fact, FactMerger, FactRows, isDay, nonZeroNet, nonZeroNetOrList, pathKey } from "../src/connectors/facts.ts";
+import { focusDay, focusFacts, type FocusRow } from "../src/connectors/focus.ts";
 import { readSpans } from "../src/connectors/read-loop.ts";
 import { connectorFor, monitoredConnectors } from "../src/connectors/registry.ts";
 import { entityRecords } from "../src/connectors/raw.ts";
@@ -239,5 +240,36 @@ describe("time: month helpers", () => {
     assert.deepEqual(tieredSpans("2026-12-10", "2026-12-12", "2026-12-05"), { months: [], days: ["2026-12-10", "2026-12-11", "2026-12-12"] });
     // The window ends before the daily range: months only.
     assert.deepEqual(tieredSpans("2026-08-20", "2026-09-10", "2026-12-05"), { months: [{ from: "2026-08-20", to: "2026-08-31" }, { from: "2026-09-01", to: "2026-09-10" }], days: [] });
+  });
+});
+
+describe("FOCUS rows", () => {
+  it("focusFacts: net = BilledCost, list = EffectiveCost when asked, quantity and unit, summed by kind, day and path; bad rows counted", () => {
+    type Row = FocusRow & { p: string; cat?: string };
+    const rows: Row[] = [
+      { ChargePeriodStart: "2026-12-01T08:00:00Z", BilledCost: 1, EffectiveCost: 1.5, ConsumedQuantity: "10", ConsumedUnit: "GB", p: "a" },
+      { ChargePeriodStart: "2026-12-01T08:00:00Z", BilledCost: "2", EffectiveCost: 2, ConsumedQuantity: 5, ConsumedUnit: "GB", p: "a" },
+      { ChargePeriodStart: "2026-12-01T08:00:00Z", BilledCost: -1, p: "a", cat: "Credit" },
+      { ChargePeriodStart: "2026-12-02T08:00:00Z", BilledCost: "n/a", p: "a" },
+      { ChargePeriodStart: "2026-12-02T08:00:00Z", BilledCost: 3, ConsumedQuantity: "lots", BillingCurrency: "EUR", p: "b" },
+      { ChargePeriodStart: null, BilledCost: 9, p: "a" },
+      { ChargePeriodStart: "2026-11-30T08:00:00Z", BilledCost: 9, p: "a" },
+    ];
+    const path = (r: Row) => [{ kind: "project" as const, id: r.p, name: r.p }];
+    const b = new FactRows({ from: "2026-12-01", to: "2026-12-02" });
+    focusFacts(b, rows, { service: "s", path, kind: (r) => (r.cat === "Credit" ? "credit" : "usage"), effectiveCost: true });
+    const r = b.result();
+    assert.deepEqual(r.facts.map((f) => [f.date, f.kind, f.path[0].id, f.net, f.list, f.discount, f.quantity, f.unit, f.currency]), [
+      ["2026-12-01", "usage", "a", 3, 3.5, 0.5, 15, "GB", "USD"],
+      ["2026-12-01", "credit", "a", -1, -1, 0, null, null, "USD"],
+      ["2026-12-02", "usage", "b", 3, 3, 0, null, null, "EUR"],
+    ]);
+    assert.equal(r.unreadable, 2); // no charge period; a BilledCost that is not a number
+    // Without effectiveCost: list = net, no discount.
+    const plain = new FactRows(null);
+    focusFacts(plain, rows.slice(0, 1), { service: "s", path });
+    assert.deepEqual(plain.result().facts.map((f) => [f.net, f.list, f.discount]), [[1, 1, 0]]);
+    assert.equal(focusDay(rows[0]), "2026-12-01");
+    assert.equal(focusDay(rows[5]), "");
   });
 });

@@ -3,6 +3,7 @@ import { listField } from "../../http.ts";
 import { daySpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
+import { focusDay, focusFacts, type FocusRow } from "../focus.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
@@ -55,22 +56,17 @@ export interface CloudflareSubscription {
 }
 
 /** One pay-as-you-go row (FOCUS): the fields kept. */
-export interface CloudflareUsageRow {
-  ChargePeriodStart?: string | null;
+export interface CloudflareUsageRow extends FocusRow {
   ServiceName?: string | null;
   ChargeDescription?: string | null;
   ZoneName?: string | null;
-  BilledCost?: number | string | null;
-  ConsumedQuantity?: number | string | null;
-  ConsumedUnit?: string | null;
-  BillingCurrency?: string | null;
 }
 
 /** Raw record kinds: invoices (dated), subscriptions (metadata), pay-as-you-go rows by day, zone and service. */
 export const CLOUDFLARE_KINDS = { invoice: "cloudflare.invoice", subscription: "cloudflare.subscription", usage: "cloudflare.usage" } as const;
 
 const invoiceDay = (i: CloudflareInvoice) => i.occurred_at?.slice(0, 10) ?? "";
-const usageDay = (r: CloudflareUsageRow) => r.ChargePeriodStart?.slice(0, 10) ?? "";
+const usageDay: (r: CloudflareUsageRow) => string = focusDay;
 
 function cloudflareClient(ctx: CollectContext<CloudflareOptions>): VendorClient {
   return vendorClient({ source: SOURCE, base: BASE, headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log });
@@ -159,16 +155,13 @@ export function cloudflareFacts(invoices: CloudflareInvoice[], subs: CloudflareS
     const legs = parts.length ? parts.map((p) => ({ path: [zoneRef(p.sub), productRef(p.sub)], net: amount * p.share })) : [{ path: [{ kind: "other" as const, id: ACCOUNT.id, name: ACCOUNT.name }, { kind: "sku" as const, id: OTHER.id, name: OTHER.name }], net: amount }];
     for (const leg of legs) b.add(`${kind}|${pathKey(day, leg.path)}`, fact({ service: o.service, date: day, kind, basis: "invoice", path: leg.path, net: leg.net, currency: (inv.currency || "usd").toUpperCase() }));
   });
-  b.each(usage, usageDay, (r, day) => {
-    const net = b.money.read(r.BilledCost);
-    if (net == null) return;
-    const q = r.ConsumedQuantity == null ? null : Number(r.ConsumedQuantity);
-    const path: ContributorRef[] = [
+  focusFacts(b, usage, {
+    service: o.service,
+    path: (r) => [
       r.ZoneName ? { kind: "other", id: r.ZoneName, name: r.ZoneName } : { kind: "other", id: ACCOUNT.id, name: ACCOUNT.name },
       { kind: "sku", id: r.ServiceName || "(no service)", name: r.ServiceName || "(no service)" },
       { kind: "other", id: r.ChargeDescription || r.ServiceName || "(usage)", name: r.ChargeDescription || r.ServiceName || "(usage)" },
-    ];
-    b.add(`usage|${pathKey(day, path)}`, fact({ service: o.service, date: day, path, net, currency: r.BillingCurrency || "USD", quantity: q != null && Number.isFinite(q) ? q : null, unit: r.ConsumedUnit ?? null }));
+    ],
   });
   return { ...b.result(nonZeroNet), attributed, other };
 }

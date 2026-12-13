@@ -1,7 +1,8 @@
 import { envName, object, string } from "../../config/schema.ts";
 import { addDays, daySpans } from "../../time.ts";
 import { bearer, vendorClient } from "../client.ts";
-import { derived, distinct, fact, FactRows, isDay, nonZeroNetOrList, pathKey } from "../facts.ts";
+import { derived, distinct, FactRows, isDay, nonZeroNetOrList } from "../facts.ts";
+import { focusDay, focusFacts, type FocusRow } from "../focus.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
@@ -32,8 +33,7 @@ export interface VercelOptions {
 }
 
 /** One FOCUS charge row, the fields kept in the raw store (the rest are the same on every row of a team). */
-export interface VercelCharge {
-  ChargePeriodStart?: string | null;
+export interface VercelCharge extends FocusRow {
   BillingPeriodStart?: string | null;
   ChargeCategory?: string | null;
   PricingCategory?: string | null;
@@ -42,11 +42,6 @@ export interface VercelCharge {
   x_ServiceCategory?: string | null;
   SkuId?: string | null;
   RegionId?: string | null;
-  BilledCost?: number | string | null;
-  EffectiveCost?: number | string | null;
-  ConsumedQuantity?: number | string | null;
-  ConsumedUnit?: string | null;
-  BillingCurrency?: string | null;
   Tags?: { ProjectId?: string; ProjectName?: string } | null;
 }
 
@@ -76,7 +71,7 @@ function trim(row: Record<string, unknown>): VercelCharge {
 }
 
 /** The Pacific day a charge belongs to: its period starts at Pacific midnight, which is the same UTC date. */
-export const chargeDay = (r: VercelCharge) => r.ChargePeriodStart?.slice(0, 10) ?? "";
+export const chargeDay: (r: VercelCharge) => string = focusDay;
 const projectOf = (r: VercelCharge) => r.Tags?.ProjectId || TEAM.id;
 
 /** Raw record kind (raw store): charge rows by day, project and product (one record holds the product's region rows). */
@@ -100,15 +95,7 @@ const factKind = (r: VercelCharge): FactInput["kind"] => (r.ChargeCategory === "
 /** Charge rows -> one fact per day and line item (regions summed), for days in [from, to]. */
 export function vercelFacts(rows: VercelCharge[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
   const b = new FactRows({ from, to });
-  b.each(rows, chargeDay, (r, day) => {
-    const net = b.money.read(r.BilledCost);
-    if (net == null) return;
-    const list = b.money.read(r.EffectiveCost ?? r.BilledCost) ?? net;
-    const qty = r.ConsumedQuantity == null ? null : Number(r.ConsumedQuantity);
-    const path = chargePath(r);
-    const kind = factKind(r);
-    b.add(`${kind}|${pathKey(day, path)}`, fact({ service, date: day, kind, path, net, list, discount: list - net, currency: r.BillingCurrency || "USD", quantity: qty != null && Number.isFinite(qty) ? qty : null, unit: r.ConsumedUnit ?? null }));
-  });
+  focusFacts(b, rows, { service, path: chargePath, kind: factKind, effectiveCost: true });
   return b.result(nonZeroNetOrList);
 }
 

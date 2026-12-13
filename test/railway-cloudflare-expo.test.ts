@@ -208,6 +208,21 @@ describe("expo connector", () => {
     assert.ok(logs.some((l) => l.event === "expo_period_check" && l.priced_after_credit === 2 && l.api_after_credit === 2));
     assert.equal(total(out.facts), 204.5);
   });
+
+  it("walks billing periods through the shared pager: past its cap the read fails (page_cap_hit), never a silent partial read", async () => {
+    // Every month back to 2020 is a paid period: a window from 2020 needs more periods than the cap allows.
+    const paid = (date: string): Json => {
+      const start = `${date.slice(0, 7)}-01T00:00:00.000Z`;
+      const end = new Date(Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 1)).toISOString();
+      return { data: { account: { byName: { billingPeriod: { start, end }, billingPeriodUsage: { planCode: "production", totalCostCents: 0, usageCostCents: 0, usageCostAfterCreditCents: 0, recurringCostCents: 0 }, usageMetrics: { byBillingPeriod: { planMetrics: [], overageMetrics: [] } } } } } };
+    };
+    const calls: Call[] = [];
+    const logs: Json[] = [];
+    const vendors = fakeVendors(calls, (u, body) => (u.host === "api.expo.dev" && String(body?.query ?? "").includes("billingPeriod(") ? paid(String((body?.variables as Json).d)) : undefined));
+    await assert.rejects(expo.fetch!(ctx(E_OPTIONS, vendors, logs, "2020-01-01", "2026-12-12", "2026-12-12T20:00:00Z")), (e: unknown) => e instanceof ApiError && /more than 14 pages/.test(e.message));
+    assert.ok(logs.some((l) => l.event === "page_cap_hit" && l.source === "expo" && l.what === "billingPeriod" && l.pages === 14));
+    assert.equal(calls.filter((c) => String(c.body?.query ?? "").includes("billingPeriod(")).length, 14);
+  });
 });
 
 const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");

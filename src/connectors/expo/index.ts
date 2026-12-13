@@ -4,7 +4,8 @@ import { bearer, nextOffset, vendorClient, type VendorClient } from "../client.t
 import { fact, FactMerger, isDay, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
 import { fromCents } from "../money.ts";
-import { entityRecords, payloads, viaRaw } from "../raw.ts";
+import { append, entityRecords, payloads, viaRaw } from "../raw.ts";
+import { clipToSpan, readSpans, type Span } from "../read-loop.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
 
 /**
@@ -107,58 +108,70 @@ async function readApps(client: VendorClient, account: string): Promise<ExpoApp[
   return edges.map((e) => ({ id: e.node.id, fullName: e.node.fullName }));
 }
 
-/** One project's builds created on or after `from` (newest first; stops at the first page that reaches before it). */
-async function readBuilds(client: VendorClient, app: ExpoApp, from: string): Promise<ExpoBuild[]> {
-  return client.pages<ExpoBuild, number>(`builds ${app.fullName}`, async (offset) => {
+/** One project's builds created in `span` (newest first; stops at the first page that reaches before it). */
+async function readBuilds(client: VendorClient, app: ExpoApp, span: Span): Promise<ExpoBuild[]> {
+  const builds = await client.pages<ExpoBuild, number>(`builds ${app.fullName}`, async (offset) => {
     const d = await graphql<{ app?: { byId?: { builds?: Omit<ExpoBuild, "app_id">[] } } }>(client, PATH, "builds", BUILDS_Q, { id: app.id, o: offset ?? 0, l: BUILD_PAGE });
     const page = d.app?.byId?.builds;
     if (!Array.isArray(page)) throw unexpectedShape(SOURCE, `${PATH} builds`);
     const items = page.map((b) => ({ ...b, app_id: app.id }));
-    const reachedFrom = items.some((b) => isDay(buildDay(b)) && buildDay(b) < from);
-    return { items: items.filter((b) => !isDay(buildDay(b)) || buildDay(b) >= from), next: reachedFrom ? null : nextOffset(offset, page.length, BUILD_PAGE) };
+    const reachedFrom = items.some((b) => isDay(buildDay(b)) && buildDay(b) < span.from);
+    return { items, next: reachedFrom ? null : nextOffset(offset, page.length, BUILD_PAGE) };
   });
+  return clipToSpan(builds, span, buildDay);
 }
 
-/** The billing periods that overlap the window, newest first, back to the first one with no paid plan. */
+/**
+ * The billing periods that overlap the window, newest first, back to the first one with no paid plan: one page per
+ * period through the shared pager, so a walk past MAX_PERIODS fails (page_cap_hit) instead of stopping short.
+ */
 async function readPeriods(client: VendorClient, account: string, from: string, to: string): Promise<ExpoPeriod[]> {
   type Usage = { planCode?: string | null; totalCostCents?: number | null; usageCostCents?: number | null; usageCostAfterCreditCents?: number | null; recurringCostCents?: number | null };
   type Body = { account?: { byName?: { billingPeriod?: { start: string; end: string }; billingPeriodUsage?: Usage | null; usageMetrics?: { byBillingPeriod?: { planMetrics?: Metric[]; overageMetrics?: Metric[] } | null } } } };
-  const out: ExpoPeriod[] = [];
-  let date = `${to}T12:00:00.000Z`;
-  for (let i = 0; i < MAX_PERIODS; i++) {
-    const d = await graphql<Body>(client, PATH, "billingPeriod", PERIOD_Q, { n: account, d: date });
+  return client.pages<ExpoPeriod, string>("billingPeriod", async (date) => {
+    const d = await graphql<Body>(client, PATH, "billingPeriod", PERIOD_Q, { n: account, d: date ?? `${to}T12:00:00.000Z` });
     const a = d.account?.byName;
     if (!a?.billingPeriod?.start) throw unexpectedShape(SOURCE, `${PATH} billingPeriod`);
     const u = a.billingPeriodUsage;
-    if (!u) break; // no paid plan in this period (and none before it)
+    if (!u) return { items: [], next: null }; // no paid plan in this period (and none before it)
     const m = a.usageMetrics?.byBillingPeriod;
-    out.push({ start: a.billingPeriod.start, end: a.billingPeriod.end, planCode: u.planCode ?? null, totalCostCents: u.totalCostCents ?? null, usageCostCents: u.usageCostCents ?? null, usageCostAfterCreditCents: u.usageCostAfterCreditCents ?? null, recurringCostCents: u.recurringCostCents ?? null, planMetrics: m?.planMetrics ?? [], overageMetrics: m?.overageMetrics ?? [] });
-    if (a.billingPeriod.start.slice(0, 10) <= from) break;
-    date = new Date(Date.parse(a.billingPeriod.start) - 1000).toISOString();
-  }
-  return out;
+    const period: ExpoPeriod = { start: a.billingPeriod.start, end: a.billingPeriod.end, planCode: u.planCode ?? null, totalCostCents: u.totalCostCents ?? null, usageCostCents: u.usageCostCents ?? null, usageCostAfterCreditCents: u.usageCostAfterCreditCents ?? null, recurringCostCents: u.recurringCostCents ?? null, planMetrics: m?.planMetrics ?? [], overageMetrics: m?.overageMetrics ?? [] };
+    const earlier = a.billingPeriod.start.slice(0, 10) <= from ? null : new Date(Date.parse(a.billingPeriod.start) - 1000).toISOString();
+    return { items: [period], next: earlier };
+  }, MAX_PERIODS);
 }
 
-/** The vendor read: projects, each project's builds in the window, and the billing periods that overlap it. */
+/**
+ * The vendor read: projects and the billing periods that overlap the window (metadata), then each project's builds in
+ * the window through the shared read loop (one span: the window; builds with no readable day are counted).
+ */
 export async function fetchExpo(ctx: CollectContext<ExpoOptions>): Promise<FetchOutput> {
   const started = Date.now();
   const client = expoClient(ctx);
   const apps = await readApps(client, ctx.options.account);
-  const builds: ExpoBuild[] = [];
-  for (const app of apps) {
-    const t0 = Date.now();
-    const got = (await readBuilds(client, app, ctx.window.from)).filter((b) => !isDay(buildDay(b)) || buildDay(b) <= ctx.window.to);
-    builds.push(...got);
-    ctx.log({ event: "expo_builds_read", project: app.fullName, from: ctx.window.from, to: ctx.window.to, builds: got.length, ms: Date.now() - t0 });
-  }
   const t1 = Date.now();
   const periods = await readPeriods(client, ctx.options.account, ctx.window.from, ctx.window.to);
   ctx.log({ event: "expo_periods_read", periods: periods.length, plans: [...new Set(periods.map((p) => p.planCode))], ms: Date.now() - t1 });
-  const dated = builds.filter((b) => isDay(buildDay(b)));
-  const unreadable = builds.length - dated.length;
-  const records = [...entityRecords(EXPO_KINDS.app, apps, (a) => a.id), ...entityRecords(EXPO_KINDS.period, periods, (p) => p.start), ...entityRecords(EXPO_KINDS.build, dated, (b) => b.id, buildDay)];
-  ctx.log({ event: "expo_read", from: ctx.window.from, to: ctx.window.to, projects: apps.length, builds: dated.length, periods: periods.length, records: records.length, unreadable, ms: Date.now() - started });
-  return { records, complete: [EXPO_KINDS.build], unreadable };
+  return readSpans<ExpoBuild>(ctx, {
+    source: SOURCE,
+    kind: EXPO_KINDS.build,
+    spans: [{ from: ctx.window.from, to: ctx.window.to }],
+    read: async (span) => {
+      const builds: ExpoBuild[] = [];
+      for (const app of apps) {
+        const t0 = Date.now();
+        const got = await readBuilds(client, app, span);
+        append(builds, got);
+        ctx.log({ event: "expo_builds_read", project: app.fullName, from: span.from, to: span.to, builds: got.length, ms: Date.now() - t0 });
+      }
+      return { rows: builds, log: { projects: apps.length } };
+    },
+    dayOf: buildDay,
+    records: (rows) => entityRecords(EXPO_KINDS.build, rows, (b) => b.id, buildDay),
+    meta: [...entityRecords(EXPO_KINDS.app, apps, (a) => a.id), ...entityRecords(EXPO_KINDS.period, periods, (p) => p.start)],
+    log: (rows) => ({ projects: apps.length, builds: rows.length, periods: periods.length }),
+    started,
+  });
 }
 
 const TITLE: Record<string, string> = { IOS: "iOS", ANDROID: "Android" };

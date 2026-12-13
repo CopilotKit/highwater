@@ -226,7 +226,7 @@ describe("brex", () => {
 });
 
 describe("billing mail", () => {
-  const msg = (id: string, from: string, subject: string, snippet = "") => ({ id, from, subject, snippet, date: new Date("2026-12-11T10:00:00Z") });
+  const msg = (id: string, from: string, subject: string, snippet = "") => ({ id, from, subject, snippetAmount: firstAmount(snippet), date: new Date("2026-12-11T10:00:00Z") });
   it("classifies payment notices and counts what it cannot read", () => {
     const r = classify(
       [
@@ -243,6 +243,44 @@ describe("billing mail", () => {
       ["limit_warning", "Card Co", null],
     ]);
     assert.equal(r.unparsed, 1);
+  });
+  it("stores only what derive needs: no snippet, and no sender or subject of a message no rule matched; rederive is unchanged", async () => {
+    const gmail: Record<string, { from: string; subject: string; snippet: string }> = {
+      m1: { from: "Acme Billing <billing@acme.example>", subject: "Payment failed for invoice 42", snippet: "Hi Jane Doe, we could not charge $99.00 to your card ending 4242" },
+      m2: { from: "jane.doe@personal.example", subject: "Lunch on Friday?", snippet: "Jane's home address is 1 Main St" },
+      m3: { from: "Card Co <alerts@cards.example>", subject: "Your payment of $1,390.00 was declined", snippet: "Dear Jane Doe, call us at 555-0100" },
+    };
+    const fetchImpl: FetchLike = async (url) => {
+      const u = new URL(url);
+      const id = u.pathname.split("/").pop()!;
+      const body =
+        u.host === "oauth2.googleapis.com"
+          ? { access_token: "placeholder" }
+          : u.pathname.endsWith("/messages")
+            ? { messages: Object.keys(gmail).map((k) => ({ id: k })) }
+            : { id, snippet: gmail[id].snippet, internalDate: String(Date.parse("2026-12-11T10:00:00Z")), payload: { headers: [{ name: "From", value: gmail[id].from }, { name: "Subject", value: gmail[id].subject }] } };
+      return { ok: true, status: 200, json: async () => body };
+    };
+    const options = { query: "q", max_messages: 10, rules: [], default_rules: true, auth: { client_id_env: "A", client_secret_env: "B", refresh_token_env: "C" } };
+    const window = { from: "2026-12-09", to: "2026-12-12", backfill: false };
+    const f = await billingMail.fetch!({ id: "mail", options, secrets: { client_id_env: "a", client_secret_env: "b", refresh_token_env: "c" }, window, now: new Date("2026-12-12T10:00:00Z"), fetchImpl, log: () => {} });
+    const stored = JSON.stringify(f.records);
+    for (const secret of ["Jane Doe", "4242", "555-0100", "1 Main St", "jane.doe@personal.example", "Lunch on Friday", "\"snippet\""]) assert.ok(!stored.includes(secret), `stored raw records hold ${JSON.stringify(secret)}: ${stored}`);
+    assert.deepEqual(f.records.map((r) => (r.payload as { snippetAmount?: number | null }).snippetAmount), [99, undefined, null]);
+    // Every message is still stored (by id and day), so an unmatched one is still counted on rederive.
+    assert.equal(f.records.length, 3);
+    // Derive from the stored records (as read back from the database): the same events and unparsed count as before.
+    const expected = {
+      events: [
+        { externalId: "m1", vendor: "Acme Billing", type: "failed", amount: 99, currency: "USD", card: null, seenAt: "2026-12-11T10:00:00.000Z", summary: "Payment failed for invoice 42" },
+        { externalId: "m3", vendor: "Card Co", type: "declined", amount: 1390, currency: "USD", card: null, seenAt: "2026-12-11T10:00:00.000Z", summary: "Your payment of $1,390.00 was declined" },
+      ],
+      unparsed: 1,
+    };
+    for (let i = 0; i < 2; i++) {
+      const out = billingMail.derive!(JSON.parse(stored), { id: "mail", options, window, now: new Date("2026-12-12T10:00:00Z"), log: () => {} });
+      assert.deepEqual({ events: out.paymentEvents.map((e) => ({ ...e, seenAt: e.seenAt.toISOString() })), unparsed: out.unparsed }, expected);
+    }
   });
   it("reads names and amounts", () => {
     assert.equal(senderName("billing@acme.example.com"), "example");

@@ -55,7 +55,8 @@ export interface MailMessage {
   id: string;
   from: string;
   subject: string;
-  snippet: string;
+  /** The first dollar amount in the Gmail snippet; the snippet itself is never kept (it can hold personal details). */
+  snippetAmount: number | null;
   date: Date;
 }
 
@@ -83,17 +84,22 @@ export function senderName(from: string): string {
 }
 
 
+/** The first rule that matches a message by sender and subject, if any. */
+function matchRule(msg: Pick<MailMessage, "from" | "subject">, rules: MailRule[]): MailRule | undefined {
+  return rules.find((r) => test(r.from, msg.from) && test(r.subject, msg.subject));
+}
+
 /** Classify messages. Returns events and the number of messages no rule matched. */
 export function classify(messages: MailMessage[], rules: MailRule[]): { events: PaymentEventInput[]; unparsed: number } {
   const events: PaymentEventInput[] = [];
   let unparsed = 0;
   for (const msg of messages) {
-    const rule = rules.find((r) => test(r.from, msg.from) && test(r.subject, msg.subject));
+    const rule = matchRule(msg, rules);
     if (!rule) {
       unparsed++;
       continue;
     }
-    const amount = firstAmount(msg.subject) ?? firstAmount(msg.snippet);
+    const amount = firstAmount(msg.subject) ?? msg.snippetAmount;
     events.push({
       externalId: msg.id,
       vendor: rule.vendor ?? senderName(msg.from),
@@ -141,11 +147,16 @@ async function messageIds(client: VendorClient, query: string, max: number): Pro
   return { ids, more };
 }
 
-/** Raw record kind (raw store): one billing message (sender, subject, snippet, receive time) by message id, on its UTC day. */
+/**
+ * Raw record kind (raw store): one billing message by message id, on its UTC day. Only what derive needs is stored: the
+ * id and receive time of every message; the sender, subject and snippet amount only of a message a rule matched when it
+ * was read. The snippet is never stored (it can hold personal details), nor the sender or subject of other mail.
+ */
 export const MAIL_KINDS = { message: "billing-mail.message" } as const;
 
-/** A message as stored: its receive time as an ISO string. */
-type StoredMessage = Omit<MailMessage, "date"> & { date: string };
+/** A message as stored: its receive time as an ISO string; sender, subject and snippet amount only when a rule matched. */
+type StoredMessage = { id: string; date: string } & Partial<Pick<MailMessage, "from" | "subject" | "snippetAmount">>;
+type MatchedMessage = Required<StoredMessage>;
 
 /**
  * The vendor read, one span (the window) through the shared read loop. The query (default `newer_than:3d`) sets what is
@@ -165,6 +176,7 @@ async function fetchMail(ctx: CollectContext<MailOptions>): Promise<FetchOutput>
     read: async () => {
       const { ids, more } = await messageIds(client, ctx.options.query, ctx.options.max_messages);
       capped = ids.length >= ctx.options.max_messages && more;
+      const rules = rulesFor(ctx.options);
       const rows: StoredMessage[] = [];
       for (const id of ids.slice(0, ctx.options.max_messages)) {
         const q = new URLSearchParams({ format: "metadata" });
@@ -174,7 +186,9 @@ async function fetchMail(ctx: CollectContext<MailOptions>): Promise<FetchOutput>
         // No receive time: date it now (it was just read) rather than 1970, which would drop it as old.
         const ms = parseAmount(m.internalDate);
         if (ms == null) undated++;
-        rows.push({ id: m.id, from: h("From"), subject: h("Subject"), snippet: m.snippet ?? "", date: (ms == null ? ctx.now : new Date(ms)).toISOString() });
+        const date = (ms == null ? ctx.now : new Date(ms)).toISOString();
+        const msg = { from: h("From"), subject: h("Subject") };
+        rows.push(matchRule(msg, rules) ? { id: m.id, ...msg, snippetAmount: firstAmount(m.snippet ?? ""), date } : { id: m.id, date });
       }
       return { rows };
     },
@@ -185,13 +199,17 @@ async function fetchMail(ctx: CollectContext<MailOptions>): Promise<FetchOutput>
   });
 }
 
-/** Stored messages -> payment events by the rules (config rules first, then the defaults). No vendor call. */
+/**
+ * Stored messages -> payment events by the rules (config rules first, then the defaults). No vendor call. A message no
+ * rule matched when it was read is stored without its sender or subject, so it stays counted as unparsed.
+ */
 function deriveMail(records: RawRecord[], ctx: DeriveContext<MailOptions>): CollectOutput {
   const out = emptyOutput();
-  const messages = payloads<StoredMessage>(records, MAIL_KINDS.message).map((m): MailMessage => ({ ...m, date: new Date(m.date) }));
-  const r = classify(messages, rulesFor(ctx.options));
+  const messages = payloads<StoredMessage>(records, MAIL_KINDS.message);
+  const matched = messages.filter((m): m is MatchedMessage => m.from != null && m.subject != null && m.snippetAmount !== undefined);
+  const r = classify(matched.map((m): MailMessage => ({ ...m, date: new Date(m.date) })), rulesFor(ctx.options));
   out.paymentEvents = r.events;
-  out.unparsed = r.unparsed;
+  out.unparsed = r.unparsed + messages.length - matched.length;
   ctx.log({ event: "billing_mail_derived", from: ctx.window.from, to: ctx.window.to, messages: messages.length, events: r.events.length, unparsed: r.unparsed });
   return out;
 }

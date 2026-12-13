@@ -1,0 +1,38 @@
+{
+  "name": "@copilotkit/highwater",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hourly spend collection, anomaly checks and alerts for every vendor an engineering org pays.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec --test-concurrency=1 test/*.test.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "leak-check": "node scripts/leak-check.ts",
+    "build": "node scripts/build.mjs",
+    "smoke": "sh scripts/smoke.sh",
+    "highwater": "node src/cli.ts",
+    "verify": "npm run typecheck && npm run leak-check && npm test && npm run build && npm run smoke"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cost-explorer": "^3.1189.0",
+    "jose": "^6.3.1",
+    "pg": "^8.23.1",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "@types/pg": "^8.23.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  },
+  "license": "Elastic-2.0",
+  "bin": {
+    "highwater": "dist/highwater.mjs"
+  },
+  "files": [
+    "dist"
+  ]
+}

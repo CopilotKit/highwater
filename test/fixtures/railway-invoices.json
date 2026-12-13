@@ -1,0 +1,9 @@
+{"data": {"workspace": {"customer": {"invoices": [
+  {"invoiceId": "in_period", "periodStart": "2026-10-13T23:09:58.000Z", "periodEnd": "2026-11-13T23:09:58.000Z", "total": 200000, "status": "paid", "spendCommitmentPrepayment": false, "items": [
+    {"productId": "prod_topup", "priceDollars": 163.54, "quantity": 1},
+    {"productId": "prod_seat", "priceDollars": 0, "quantity": 17},
+    {"productId": "prod_plan", "priceDollars": 20, "quantity": 1},
+    {"productId": "prod_mem", "priceDollars": 2.3148148e-7, "quantity": 5393179215}
+  ]},
+  {"invoiceId": "in_prepay", "periodStart": "2026-10-13T23:09:58.000Z", "periodEnd": "2026-11-13T23:09:58.000Z", "total": 200000, "status": "paid", "spendCommitmentPrepayment": true, "items": [{"productId": "prod_commit", "priceDollars": 2000, "quantity": 1}]}
+]}}}}

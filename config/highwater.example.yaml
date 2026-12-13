@@ -1,0 +1,102 @@
+# highwater.yaml (example). Invented values only.
+# No secrets here: only the NAMES of environment variables. `highwater config check` validates it.
+version: 1
+
+org:
+  name: Acme Inc
+  time_zone: America/New_York
+  currency: USD
+
+storage:
+  database_url_env: DATABASE_URL
+
+collect:
+  # First vendor day to read on a fresh database (backfill).
+  backfill_from: 2026-10-01
+
+connectors:
+  github-main:
+    type: github
+    orgs: [acme-inc]
+    auth: { app_id_env: GITHUB_APP_ID, private_key_env: GITHUB_APP_KEY }
+  aws-payer:
+    type: aws-cost-explorer
+    enabled: false
+    auth: { access_key_id_env: AWS_ACCESS_KEY_ID, secret_access_key_env: AWS_SECRET_ACCESS_KEY }
+  depot:
+    type: depot
+    enabled: false
+    price_per_minute: { default: 0.004 }
+  cards:
+    type: brex
+    enabled: false
+    # Each charge becomes a line item of a service (merchant rules), is excluded (non-operational spend, with a
+    # reason), or is held unclassified for review. A card is how a service is paid, never a service.
+    merchants:
+      - { match: "^github", service: github-actions }        # paid here, spend read by GitHub billing
+      - { match: "^amazon web services", service: aws }
+      - { match: "^vercel", service: vercel, items: [{ match: "pro", name: Pro plan }] }
+    exclude:
+      - { reason: coworking and rent, match: "wework" }
+      - { reason: travel, mcc: ["3000-3999", "4511", "4722", "7011"] }
+      - { reason: meals, mcc: ["5811-5814"] }
+      - { reason: personal card, card: "^Founder" }
+    # Personal-looking charges (after the merchant rules, before the exclusions): excluded as "personal-looking" and
+    # listed at the bottom of the overview with who holds the card. `allow` clears a business use.
+    personal:
+      rules:
+        - { label: drugstore, mcc: ["5912"], match: "^cvs|walgreens" }
+        - { label: groceries, mcc: ["5411"], match: "trader joe|whole foods" }
+      allow:
+        - { note: offsite groceries, card: "offsite" }
+    # Cardholders by last four or Brex user id; else the Brex user (users.readonly); else "unknown (card ••1234)".
+    card_owners: { "1234": Alex Example }
+  billing-mail:
+    type: billing-mail
+    enabled: false
+
+services:
+  vercel: { name: Vercel, category: hosting, cost_type: card, primary_connector: cards }
+  github-actions: { name: GitHub Actions, vendor: github, category: ci, cost_type: metered, owner: alex, primary_connector: github-main, check_kinds: [repo, sku] }
+  github-storage: { name: GitHub storage, vendor: github, category: ci, cost_type: metered, primary_connector: github-main }
+  depot: { name: Depot, vendor: depot, category: ci, primary_connector: depot, check_kinds: [sku] }
+  aws: { name: AWS, vendor: aws, category: cloud, primary_connector: aws-payer, check_kinds: [account, sku] }
+
+people:
+  alex: { name: Alex Kim, email: alex@example.com, slack_id: U00000001, team: platform }
+  sam: { name: Sam Ortiz, email: sam@example.com, slack_id: U00000002, team: data }
+
+contributors:
+  - match: { connector: github-main, kind: repo, name: "infra-*" }
+    set: { owner: alex, tags: { team: platform } }
+
+budgets:
+  - scope: { category: ci }
+    monthly: 5000
+    daily_warn: 400
+
+alerts:
+  # DRY-RUN until true (or HIGHWATER_LIVE=true): messages are logged; nothing is posted to Slack or written to Notion. collect still updates the database.
+  live: false
+  default_route: finance-alerts
+  mentions: { critical: [alex] }
+
+outputs:
+  slack:
+    channels:
+      finance-alerts: { webhook_env: SLACK_WEBHOOK_FINANCE }
+  digest: { time: "08:00" }
+  heartbeat: { url_env: HEARTBEAT_URL }
+
+# The web UI. Without web.auth, `highwater web` listens on 127.0.0.1 only and serves /livez and /healthz only.
+web:
+  public_url: https://spend.example.com
+  auth:
+    provider: google                  # OpenID Connect: authorization code + PKCE, state and nonce
+    allowed_domains: [example.com]    # required; the ID token's hosted-domain (hd) claim must be one of these
+    client_id_env: OIDC_CLIENT_ID
+    client_secret_env: OIDC_CLIENT_SECRET
+    session_secret_env: WEB_SESSION_SECRET   # at least 32 characters
+    authorized_users: [ada@example.com, grace@example.com]   # SSO authenticates; only these get in (exact email)
+    authorized_admins: [ada@example.com]     # of those, who also sees the admin-only parts (personal charges, Excluded)
+    session_hours: 12

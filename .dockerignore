@@ -1,0 +1,6 @@
+node_modules
+dist
+# Local secrets never enter an image.
+.env
+.env.*
+!.env.example

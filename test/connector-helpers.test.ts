@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { bearer, fieldCursor, lastIdCursor, nextOffset, nextPageCursor, vendorClient, VENDOR_TRIES } from "../src/connectors/client.ts";
+import { datedRows, fact, FactMerger, isDay, pathKey } from "../src/connectors/facts.ts";
+import { readSpans } from "../src/connectors/read-loop.ts";
+import { connectorFor, monitoredConnectors } from "../src/connectors/registry.ts";
+import { entityRecords } from "../src/connectors/raw.ts";
+import type { CollectContext } from "../src/connectors/types.ts";
+import { ownerFields, watch } from "../src/connectors/watch.ts";
+import { ApiError } from "../src/http.ts";
+import type { FetchLike } from "../src/types.ts";
+import { noSleep } from "./helpers.ts";
+
+type Call = { url: string; method: string; headers: Record<string, string>; body?: string };
+
+function recorder(respond: (c: Call, n: number) => { status: number; body: unknown }): { fetchImpl: FetchLike; calls: Call[] } {
+  const calls: Call[] = [];
+  const fetchImpl: FetchLike = async (url, init) => {
+    const c = { url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body };
+    calls.push(c);
+    const r = respond(c, calls.length);
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, headers: new Headers(), json: async () => r.body };
+  };
+  return { fetchImpl, calls };
+}
+
+describe("vendorClient", () => {
+  it("joins the base, sends the auth headers (call headers win) and parses JSON", async () => {
+    const r = recorder(() => ({ status: 200, body: { ok: 1 } }));
+    const c = vendorClient({ source: "acme", base: "https://api.acme.invalid/v1", headers: { ...bearer("tok"), Accept: "a" }, fetchImpl: r.fetchImpl });
+    assert.deepEqual(await c.get("/things?x=1", { headers: { Accept: "b" } }), { ok: 1 });
+    await c.post("https://auth.acme.invalid/token", "{}");
+    assert.equal(r.calls[0].url, "https://api.acme.invalid/v1/things?x=1");
+    assert.deepEqual(r.calls[0].headers, { Authorization: "Bearer tok", Accept: "b" });
+    assert.equal(r.calls[1].url, "https://auth.acme.invalid/token");
+    assert.equal(r.calls[1].method, "POST");
+    assert.equal(r.calls[1].body, "{}");
+  });
+
+  it("tries every request VENDOR_TRIES (3) times on 5xx, then throws an ApiError with the path only", async () => {
+    const logs: Record<string, unknown>[] = [];
+    const r = recorder(() => ({ status: 503, body: {} }));
+    const c = vendorClient({ source: "acme", base: "https://api.acme.invalid", headers: bearer("SECRET"), fetchImpl: r.fetchImpl, log: (m) => logs.push(m), sleep: noSleep });
+    const err = await c.get("/x").catch((e: unknown) => e);
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.message, "acme /x failed (HTTP 503)");
+    assert.equal(VENDOR_TRIES, 3);
+    assert.equal(r.calls.length, 3);
+    assert.deepEqual(logs.map((l) => l.event), ["http_retry", "http_retry"]);
+    assert.ok(!JSON.stringify(logs).includes("SECRET"));
+  });
+
+  it("pages until the cursor is null, and throws past the page cap so a partial read is never stored", async () => {
+    const r = recorder(() => ({ status: 200, body: {} }));
+    const c = vendorClient({ source: "acme", base: "https://api.acme.invalid", fetchImpl: r.fetchImpl, maxPages: 2 });
+    assert.deepEqual(await c.pages<number, number>("/n", async (cur) => ({ items: [cur ?? 0], next: cur == null ? 1 : null })), [0, 1]);
+    await assert.rejects(c.pages<number, number>("/n", async (cur) => ({ items: [1], next: (cur ?? 0) + 1 })), /more than 2 pages/);
+  });
+});
+
+describe("cursor adapters", () => {
+  it("read each vendor dialect's next page, null on the last", () => {
+    assert.equal(lastIdCursor({ has_more: true, last_id: "b" }), "b");
+    assert.equal(lastIdCursor({ has_more: true, last_id: null }), null);
+    assert.equal(lastIdCursor({ has_more: true, last_id: null }, "fallback"), "fallback");
+    assert.equal(lastIdCursor({ has_more: false, last_id: "b" }), null);
+    assert.equal(nextPageCursor({ has_more: true, next_page: "p2" }), "p2");
+    assert.equal(nextPageCursor({ has_more: true, next_page: "" }), null);
+    assert.equal(nextPageCursor({ has_more: false, next_page: "p2" }), null);
+    assert.equal(fieldCursor({ next_cursor: "c" }, "next_cursor"), "c");
+    assert.equal(fieldCursor({ next_cursor: "" }, "next_cursor"), null);
+    assert.equal(fieldCursor({ next_cursor: 5 }, "next_cursor"), null);
+    assert.equal(fieldCursor(null, "next_cursor"), null);
+    assert.equal(nextOffset(null, 100, 100), 100);
+    assert.equal(nextOffset(100, 100, 100), 200);
+    assert.equal(nextOffset(200, 7, 100), null);
+  });
+});
+
+describe("facts helpers", () => {
+  it("isDay and datedRows accept YYYY-MM-DD only and count the rest", () => {
+    assert.ok(isDay("2026-12-01"));
+    for (const bad of ["2026-12-1", "2026-12-01T00:00:00Z", "", null, undefined]) assert.ok(!isDay(bad));
+    const d = datedRows([{ d: "2026-12-01" }, { d: "nope" }, { d: undefined }], (r) => r.d);
+    assert.deepEqual(d, { dated: [{ d: "2026-12-01" }], unreadable: 2 });
+  });
+
+  it("fact() fills usage, USD, list = net and no discount; the spec wins", () => {
+    const path = [{ kind: "sku" as const, id: "s", name: "s" }];
+    assert.deepEqual(fact({ service: "svc", date: "2026-12-01", path, net: 2 }), { service: "svc", date: "2026-12-01", kind: "usage", basis: "usage", path, list: 2, discount: 0, net: 2, currency: "USD", quantity: null, unit: null });
+    const f = fact({ service: "svc", date: "2026-12-01", path, net: 1, list: 3, discount: 2, kind: "credit", basis: "charge", currency: "EUR", quantity: 4, unit: "Minutes" });
+    assert.deepEqual([f.kind, f.basis, f.list, f.discount, f.net, f.currency, f.quantity, f.unit], ["credit", "charge", 3, 2, 1, "EUR", 4, "Minutes"]);
+  });
+
+  it("FactMerger keeps the first fact per key and sums list, discount, net and quantity", () => {
+    const path = [{ kind: "repo" as const, id: "r", name: "r" }];
+    const m = new FactMerger();
+    m.add(pathKey("2026-12-01", path), fact({ service: "s", date: "2026-12-01", path, net: 1, list: 2, discount: 1, quantity: null, unit: "Minutes" }));
+    m.add(pathKey("2026-12-01", path), fact({ service: "s", date: "2026-12-01", path, net: 3, list: 4, discount: 1, quantity: 5, unit: "other" }));
+    m.add(pathKey("2026-12-01", path), fact({ service: "s", date: "2026-12-01", path, net: 1, quantity: null }));
+    m.add(pathKey("2026-12-02", path), fact({ service: "s", date: "2026-12-02", path, net: 9 }));
+    const [a, b] = m.facts();
+    assert.equal(m.size, 2);
+    assert.deepEqual([a.list, a.discount, a.net, a.quantity, a.unit], [7, 2, 5, 5, "Minutes"]);
+    assert.equal(b.net, 9);
+    assert.equal(pathKey("2026-12-01", path), "2026-12-01|r");
+  });
+});
+
+describe("readSpans", () => {
+  it("reads every span, stores dated rows after the metadata, counts the rest and logs each span and the read", async () => {
+    const logs: Record<string, unknown>[] = [];
+    const ctx: CollectContext<unknown> = { id: "x", options: {}, secrets: {}, window: { from: "2026-12-01", to: "2026-12-04", backfill: false }, now: new Date(), fetchImpl: async () => { throw new Error("no fetch"); }, log: (m) => logs.push(m) };
+    const out = await readSpans<{ day: string }>(ctx, {
+      source: "acme",
+      kind: "acme.cost",
+      spans: [{ from: "2026-12-01", to: "2026-12-02" }, { from: "2026-12-03", to: "2026-12-04" }],
+      read: async (span) => ({ rows: span.from === "2026-12-01" ? [{ day: "2026-12-01" }, { day: "bad" }] : [{ day: "2026-12-04" }], log: { refreshed: span.to } }),
+      dayOf: (r) => r.day,
+      records: (rows) => entityRecords("acme.cost", rows, (r) => r.day, (r) => r.day),
+      meta: entityRecords("acme.key", [{ id: "k" }], (k) => k.id),
+    });
+    assert.deepEqual(out.records.map((r) => `${r.kind}:${r.key}`), ["acme.key:k", "acme.cost:2026-12-01", "acme.cost:2026-12-04"]);
+    assert.deepEqual(out.complete, ["acme.cost"]);
+    assert.equal(out.unreadable, 1);
+    const spans = logs.filter((l) => l.event === "acme_cost_read");
+    assert.deepEqual(spans.map((l) => [l.from, l.rows, l.unreadable, l.refreshed]), [["2026-12-01", 2, 1, "2026-12-02"], ["2026-12-03", 1, 0, "2026-12-04"]]);
+    const read = logs.find((l) => l.event === "acme_read")!;
+    assert.deepEqual([read.spans, read.rows, read.records, read.unreadable], [2, 2, 3, 1]);
+    assert.equal(typeof read.ms, "number");
+  });
+});
+
+describe("watch factory", () => {
+  it("fills the defaults in Watch field order, and maps a resolved owner", () => {
+    const w = watch({ id: "p#key#1", platform: "openrouter", kind: "key", name: "k", ref: "1", source: "api", consoleUrl: "https://example.invalid" });
+    assert.deepEqual(Object.keys(w), ["id", "platform", "kind", "name", "ref", "owner", "ownerPersonId", "ownerSlackId", "project", "team", "limitUsd", "remainingUsd", "spend24hUsd", "spend7dUsd", "resetAt", "resetLabel", "enforced", "disabled", "source", "consoleUrl", "notes"]);
+    assert.deepEqual([w.owner, w.limitUsd, w.enforced, w.disabled, w.notes], [null, null, true, false, []]);
+    const o = ownerFields({ owner: "Robin", team: "learning", person: { id: "robin", name: "Robin", slackId: "U0ROBIN", emails: [], team: "learning" }, slackId: "U0ROBIN" });
+    assert.deepEqual(o, { owner: "Robin", ownerPersonId: "robin", ownerSlackId: "U0ROBIN", team: "learning" });
+  });
+});
+
+describe("one connector interface", () => {
+  it("the runway monitors are Connector members, in run order (anthropic a stub)", () => {
+    assert.deepEqual(monitoredConnectors().map((c) => `${c.describe.type}${c.monitor?.stub ? ":stub" : ""}`), ["openrouter", "openai", "anthropic:stub"]);
+    assert.ok(connectorFor("openai")?.fetch && connectorFor("openai")?.derive && connectorFor("openai")?.monitor);
+  });
+});

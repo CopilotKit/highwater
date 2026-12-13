@@ -1,0 +1,9 @@
+{
+  "data": [
+    { "id": "apikey_01AAAAAAAAAAAAAAAAAAAAAAAA", "type": "api_key", "name": "prod-agent", "created_at": "2026-09-01T00:00:00Z", "created_by": { "id": "user_01XXXXXXXXXXXXXXXXXXXXXXXX", "type": "user" }, "expires_at": null, "partial_key_hint": "sk-ant-api03-R2D...igAA", "scope": { "type": "workspace", "workspace_id": "wrkspc_01PRODPRODPRODPRODPRODPRO" }, "status": "active" },
+    { "id": "apikey_01BBBBBBBBBBBBBBBBBBBBBBBB", "type": "api_key", "name": "ci-evals", "created_at": "2026-09-02T00:00:00Z", "created_by": { "id": "user_01XXXXXXXXXXXXXXXXXXXXXXXX", "type": "user" }, "expires_at": null, "partial_key_hint": "sk-ant-api03-C3P...xyAA", "scope": { "type": "workspace", "workspace_id": "wrkspc_01DEFAULTDEFAULTDEFAULTDE" }, "status": "inactive" }
+  ],
+  "first_id": "apikey_01AAAAAAAAAAAAAAAAAAAAAAAA",
+  "has_more": true,
+  "last_id": "apikey_01BBBBBBBBBBBBBBBBBBBBBBBB"
+}

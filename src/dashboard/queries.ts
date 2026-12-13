@@ -1,0 +1,99 @@
+import { PERSONAL_REASON } from "../connectors/spend-source/classify.ts";
+import { CASH_BASES } from "../connectors/types.ts";
+import { EXCLUDED_SUFFIX } from "../spend/exclusions.ts";
+import { countHeldCharges, lastRuns, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
+import { loadRecentAlerts } from "../spend/alert-store.ts";
+import type { AlertRow } from "../spend/alerts.ts";
+
+/**
+ * The dashboard's reads: the one place the web pages touch the database. SELECT only (the web service
+ * runs as a read-only login), parameterized, and bounded by a date window or a row limit.
+ */
+
+/** At most this many alerts on the Alerts page (open first, then the newest closed). */
+export const ALERT_LIMIT = 200;
+/** At most this many payment events on the Payment health page. */
+export const PAYMENT_EVENT_LIMIT = 100;
+/** Payment event types the Payment health page lists. "succeeded" is read only to settle earlier failures. */
+export const PAYMENT_TYPES = ["failed", "declined", "past_due", "limit_warning", "succeeded"] as const;
+
+/** Facts from `fromDay` on, with the services and contributors they point at. */
+export interface SpendRead {
+  services: ServiceRow[];
+  contributors: ContributorRow[];
+  facts: FactRow[];
+}
+
+export async function readSpend(db: Db, fromDay: string): Promise<SpendRead> {
+  const [services, contributors, facts] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, fromDay)]);
+  return { services, contributors, facts };
+}
+
+/**
+ * Each connector's first day of stored spend (a vendor day, YYYY-MM-DD). Before it a source has no data, which is
+ * not the same as no spend: a comparison with a window that starts earlier is incomplete. One row per connector.
+ */
+export async function readCoverage(db: Db): Promise<Map<string, string>> {
+  const r = await db.query<{ connector: string; first_day: string }>("select connector, to_char(min(day), 'YYYY-MM-DD') as first_day from spend_fact group by connector");
+  return new Map(r.rows.map((x) => [x.connector, x.first_day]));
+}
+
+/** What the charts know about a service over all of its stored history, not only the window a page reads. */
+export interface ServiceProfile {
+  /** All-time spend from its primary source (every source when it has none), by size: what orders its chart color. */
+  total: number;
+  /** It has ever had a card charge or an invoice (excluded line items aside): when it has none this period, it is paid later, not unpaid. */
+  paid: boolean;
+}
+
+/** Each service's ServiceProfile, one row per service with stored spend: one aggregate over every fact. */
+export async function readServiceProfiles(db: Db): Promise<Map<string, ServiceProfile>> {
+  const r = await db.query<{ service_id: string; total: number; paid: boolean }>(
+    `select f.service_id,
+            coalesce(sum(abs(f.net_amount)) filter (where s.primary_connector is null or f.connector = s.primary_connector), 0)::float8 as total,
+            coalesce(bool_or(f.basis = any($1) and right(f.connector, length($2)) <> $2), false) as paid
+       from spend_fact f join service s on s.id = f.service_id
+      group by f.service_id`,
+    [[...CASH_BASES], EXCLUDED_SUFFIX],
+  );
+  return new Map(r.rows.map((x) => [x.service_id, { total: Number(x.total), paid: x.paid }]));
+}
+
+export function readAlerts(db: Db, closedSince: string): Promise<AlertRow[]> {
+  return loadRecentAlerts(db, closedSince, ALERT_LIMIT);
+}
+
+export function readPaymentEvents(db: Db, since: Date): Promise<PaymentEventRow[]> {
+  return loadRecentPaymentEvents(db, since, PAYMENT_TYPES, PAYMENT_EVENT_LIMIT);
+}
+
+export function readCards(db: Db): Promise<CardRow[]> {
+  return loadCards(db);
+}
+
+export function readRuns(db: Db): Promise<Map<string, RunInfo>> {
+  return lastRuns(db);
+}
+
+/** The dashboard's one Excluded row: all spend kept out of the totals, by reason, then account or merchant. */
+export function readExcluded(db: Db, fromDay: string, toDay: string): Promise<ExcludedSpend> {
+  return loadExcluded(db, fromDay, toDay);
+}
+
+/** Personal-looking card charges (excluded as PERSONAL_REASON) posted in [fromDay, toDay]: the overview's last section. */
+export function readPersonal(db: Db, fromDay: string, toDay: string): Promise<PersonalCharge[]> {
+  return loadPersonalCharges(db, PERSONAL_REASON, fromDay, toDay);
+}
+
+/** How many of the reviewed charges (config reviewed_charges ids) were posted in [fromDay, toDay]. */
+export function readReviewedCount(db: Db, ids: string[], fromDay: string, toDay: string): Promise<number> {
+  return countHeldCharges(db, ids, fromDay, toDay);
+}
+
+/**
+ * A push source's reported usage (e.g. Claude Code's) over [fromDay, toDay] (local days), by model and metric; with
+ * `byPerson` (admins only) also by person. Without it the person is not read at all.
+ */
+export function readReported(db: Db, connector: string, fromDay: string, toDay: string, byPerson: boolean): Promise<ReportedRow[]> {
+  return loadReported(db, connector, fromDay, toDay, byPerson);
+}

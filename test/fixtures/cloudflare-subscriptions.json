@@ -1,0 +1,7 @@
+{"success": true, "errors": [], "messages": [], "result_info": {"page": 1, "per_page": 50, "total_pages": 1, "count": 5, "total_count": 5, "next_page": false}, "result": [
+  {"id": "sub-free-a", "rate_plan": {"id": "free", "public_name": "Cloudflare Free Plan"}, "zone": {"id": "z-a", "name": "alpha.test"}, "frequency": "not-applicable", "price": 0, "created_date": "2026-11-21T17:27:37Z"},
+  {"id": "sub-pro-a", "rate_plan": {"id": "pro", "public_name": "Cloudflare Pro Plan"}, "zone": {"id": "z-a", "name": "alpha.test"}, "frequency": "monthly", "price": 25, "created_date": "2026-11-21T17:25:01Z", "current_period_start": "2026-11-19T00:00:00Z"},
+  {"id": "sub-acm-a", "rate_plan": {"id": "advanced_cert_manager", "public_name": "Advanced Certificate Manager"}, "zone": {"id": "z-a", "name": "alpha.test"}, "frequency": "monthly", "price": 10, "created_date": "2026-11-21T17:26:49Z", "current_period_start": "2026-11-19T00:00:00Z"},
+  {"id": "sub-acm-b", "rate_plan": {"id": "advanced_cert_manager", "public_name": "Advanced Certificate Manager"}, "zone": {"id": "z-b", "name": "beta.test"}, "frequency": "monthly", "price": 10, "created_date": "2026-10-19T21:23:07Z", "current_period_start": "2026-11-19T00:00:00Z"},
+  {"id": "sub-pro-c", "rate_plan": {"id": "pro", "public_name": "Cloudflare Pro Plan"}, "zone": {"id": "z-c", "name": "gamma.test"}, "frequency": "monthly", "price": 25, "created_date": "2026-10-19T21:30:00Z", "current_period_start": "2026-11-19T00:00:00Z"}
+]}

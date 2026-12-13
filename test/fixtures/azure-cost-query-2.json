@@ -1,0 +1,74 @@
+{
+  "id": "query-2",
+  "name": "query-2",
+  "type": "Microsoft.CostManagement/query",
+  "properties": {
+    "nextLink": null,
+    "columns": [
+      {
+        "name": "Cost",
+        "type": "Number"
+      },
+      {
+        "name": "UsageQuantity",
+        "type": "Number"
+      },
+      {
+        "name": "UsageDate",
+        "type": "Number"
+      },
+      {
+        "name": "ResourceGroupName",
+        "type": "String"
+      },
+      {
+        "name": "ServiceName",
+        "type": "String"
+      },
+      {
+        "name": "Meter",
+        "type": "String"
+      },
+      {
+        "name": "ChargeType",
+        "type": "String"
+      },
+      {
+        "name": "Currency",
+        "type": "String"
+      }
+    ],
+    "rows": [
+      [
+        3.2,
+        1,
+        20261201,
+        "RG-Data",
+        "Storage",
+        "Hot LRS Data Stored",
+        "Usage",
+        "USD"
+      ],
+      [
+        -1.5,
+        0,
+        20261201,
+        "rg-web",
+        "Virtual Machines",
+        "D2s v5",
+        "Refund",
+        "USD"
+      ],
+      [
+        9.99,
+        1,
+        "not-a-day",
+        "rg-web",
+        "Virtual Machines",
+        "D2s v5",
+        "Usage",
+        "USD"
+      ]
+    ]
+  }
+}

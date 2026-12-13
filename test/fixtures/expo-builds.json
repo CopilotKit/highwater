@@ -1,0 +1,9 @@
+{"data": {"app": {"byId": {"builds": [
+  {"id": "b6", "platform": "IOS", "status": "FINISHED", "priority": "HIGH", "resourceClassDisplayName": "M4 Pro Large", "isWaived": false, "createdAt": "2026-12-06T10:00:00.000Z"},
+  {"id": "b5", "platform": "IOS", "status": "FINISHED", "priority": "HIGH", "resourceClassDisplayName": "M4 Pro Medium", "isWaived": false, "createdAt": "2026-12-04T10:00:00.000Z"},
+  {"id": "b4", "platform": "ANDROID", "status": "FINISHED", "priority": "HIGH", "resourceClassDisplayName": "Linux Medium", "isWaived": false, "createdAt": "2026-12-04T09:00:00.000Z"},
+  {"id": "b3", "platform": "ANDROID", "status": "ERRORED", "priority": "HIGH", "resourceClassDisplayName": "Linux Medium", "isWaived": true, "createdAt": "2026-12-03T09:00:00.000Z"},
+  {"id": "b2", "platform": "ANDROID", "status": "CANCELED", "priority": "HIGH", "resourceClassDisplayName": "Linux Medium", "isWaived": false, "createdAt": "2026-12-03T08:00:00.000Z"},
+  {"id": "b1", "platform": "IOS", "status": "FINISHED", "priority": "NORMAL", "resourceClassDisplayName": "M4 Pro Medium", "isWaived": false, "createdAt": "2026-11-25T10:00:00.000Z"},
+  {"id": "b0", "platform": "ANDROID", "status": "FINISHED", "priority": "HIGH", "resourceClassDisplayName": "Linux Medium", "isWaived": false, "createdAt": "2026-10-30T10:00:00.000Z"}
+]}}}}

@@ -1,0 +1,103 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { WebAuth } from "./auth/index.ts";
+import type { SpendConfig } from "./config/index.ts";
+import { lastRuns, type Db } from "./db.ts";
+import { dashboardPages, movedPath, type Page } from "./dashboard/index.ts";
+import { mayOpen } from "./dashboard/serve.ts";
+import { sourceFreshness } from "./freshness.ts";
+import { PRODUCT } from "./name.ts";
+import { errorDetail, safeError } from "./errors.ts";
+
+export interface WebOptions {
+  config: SpendConfig;
+  db: Db;
+  port: number;
+  log: (m: Record<string, unknown>) => void;
+  /** The login gate. Required when the config has web.auth; null means no login is configured. */
+  auth: WebAuth | null;
+  /** The push sources' endpoints (receive.ts), before the login gate: each has its own ingest key. */
+  pushes?: ((req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>)[];
+}
+
+/** Without a login, the server listens here only: nothing outside the machine can reach it. */
+const LOCAL_ONLY_HOST = "127.0.0.1";
+
+/**
+ * GET /livez (database reachable) and /healthz (every source's data is fresh), open to the host's checks.
+ * Push sources (Connector.receive, receive.ts) take their POSTs with their own ingest key, e.g. Claude Code's usage at
+ * /otlp/v1/metrics; the other paths under their prefix are refused. Old dashboard addresses (/v2/..., v1's /payments) answer 301 to the page that replaced them: the target is
+ * itself behind the login, so this shows nothing. Everything else passes through the login gate first; with no
+ * login configured it is 404 and the server binds 127.0.0.1 only (fail closed).
+ */
+export function startWeb(o: WebOptions): Server {
+  const { config, db, log, auth } = o;
+  if (config.web.auth && !auth) throw new Error("web.auth is configured but no login gate was given: refusing to serve without it");
+  const failed = (path: string, e: unknown) => {
+    const { code, stack } = errorDetail(e);
+    log({ event: "web_check_failed", path, error: safeError(e), ...(code != null ? { code } : {}), ...(stack != null ? { stack } : {}) });
+  };
+
+  const livez = async (res: ServerResponse) => {
+    // Process up and database reachable: for the host's deploy healthcheck.
+    const ok = await db.query("select 1").then(
+      () => true,
+      (e: unknown) => {
+        failed("/livez", e);
+        return false;
+      },
+    );
+    res.writeHead(ok ? 200 : 503, { "Content-Type": "application/json" }).end(JSON.stringify({ ok }));
+  };
+
+  // /healthz: fresh data. 503 when any enabled source has no good read within its own allowed lag.
+  const healthz = async (res: ServerResponse) => {
+    try {
+      // Each enabled, collecting source has its own allowed lag (freshness.ts, shared with the dashboard).
+      const fresh = sourceFreshness(config, await lastRuns(db), new Date());
+      const sources: Record<string, { ok: boolean; ok_at: Date | null; hours_ago: number | null; max_lag_hours: number; newest_day: string | null }> = {};
+      for (const f of fresh) sources[f.id] = { ok: f.ok, ok_at: f.okAt, hours_ago: f.hoursAgo, max_lag_hours: f.maxLagHours, newest_day: f.newestDay };
+      const stale = fresh.filter((f) => !f.ok).map((f) => f.id);
+      const ok = fresh.length > 0 && stale.length === 0;
+      res.writeHead(ok ? 200 : 503, { "Content-Type": "application/json" }).end(JSON.stringify({ ok, stale, sources }));
+    } catch (e) {
+      failed("/healthz", e);
+      res.writeHead(503, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: false, error: "database unreachable" }));
+    }
+  };
+
+  const open: Record<string, (res: ServerResponse) => Promise<void>> = { "/livez": livez, "/healthz": healthz };
+  // Pages behind the login: the dashboard (dashboard/index.ts). Read-only.
+  const pages: Record<string, Page> = dashboardPages({ config, db, log });
+  const notFound = (res: ServerResponse) => res.writeHead(404, { "Content-Type": "text/plain" }).end(`${PRODUCT}\n`);
+
+  const host = auth ? undefined : LOCAL_ONLY_HOST;
+  if (!auth) log({ event: "web_auth_disabled", host: LOCAL_ONLY_HOST, reason: "no web.auth in the config: listening on 127.0.0.1 only and serving /livez and /healthz only" });
+
+  return createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://local");
+    const health = open[url.pathname];
+    if (health) return health(res);
+    // Push sources: authorized by their own ingest key (never a login). With none configured, a plain 404 below.
+    for (const push of o.pushes ?? []) if (await push(req, res, url)) return;
+    if (!auth) return notFound(res);
+    const moved = movedPath(url.pathname, pages);
+    if (moved) {
+      log({ event: "web_moved", path: url.pathname, to: moved });
+      return res.writeHead(301, { Location: `${moved}${url.search}`, "Cache-Control": "no-store" }).end();
+    }
+    // The one auth middleware: every route below this line has a signed-in user.
+    const user = await auth.gate(req, res, url).catch((e: unknown) => {
+      log({ event: "auth_gate_failed", path: url.pathname, error: safeError(e), ...errorDetail(e) });
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end("sign-in error\n");
+      return null;
+    });
+    if (!user) return;
+    const page = Object.hasOwn(pages, url.pathname) ? pages[url.pathname] : undefined;
+    // An admin-only page is the same 404 as an unknown path to anyone else (dashboard/serve.ts adminOnly).
+    if (!page || !mayOpen(page, user)) {
+      log({ event: "web_not_found", path: url.pathname, reason: page ? "admin_only" : "no_route", admin: user.admin });
+      return notFound(res);
+    }
+    return page(req, res, user);
+  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0 }));
+}

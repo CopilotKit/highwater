@@ -1,0 +1,39 @@
+# Test config. Invented values only.
+version: 1
+org: { name: Example Co, time_zone: America/Los_Angeles, currency: USD }
+outputs:
+  digest: { time: "09:00" }
+  slack: { channels: { alerts: { webhook_env: TEST_SLACK_WEBHOOK } } }
+alerts:
+  default_route: alerts
+  mentions: { urgent: [alex], critical: [alex, sam] }
+people:
+  alex: { name: Alex, slack_id: U0ALEX, emails: [alex@example.com], team: platform }
+  sam: { name: Sam, slack_id: U0SAM, team: eng }
+  robin: { name: Robin, slack_id: U0ROBIN, emails: [robin@example.com], team: learning }
+connectors:
+  openai:
+    type: openai
+    limits:
+      reviewed_at: 2026-12-01
+      reviewed_by: sam
+      balance: { amount: 2000, as_of: "2026-12-01T00:00:00Z" }
+      org_limit: { monthly: 5000, enforced: true }
+      project_limits:
+        - { project_id: proj_learning, name: Learning, monthly: 2500, enforced: true }
+      auto_recharge: { enabled: false }
+  openrouter:
+    type: openrouter
+    limits:
+      auto_recharge: { enabled: false }
+  ci:
+    type: github
+    orgs: [example-org]
+    auth: { token_env: TEST_GH_TOKEN }
+contributors:
+  - match: { connector: openrouter, kind: key, id: or_hash_eval }
+    set: { team: platform }
+  - match: { connector: openrouter, kind: key, id: or_hash_ci }
+    set: { team: platform, slack_id: U0CIOWNER }
+services:
+  ci-runner: { name: CI runner, category: ci, primary_connector: ci, check_kinds: [repo, sku] }

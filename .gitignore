@@ -1,0 +1,6 @@
+node_modules/
+dist/
+# Local secrets. Only the template is tracked.
+.env
+.env.*
+!.env.example

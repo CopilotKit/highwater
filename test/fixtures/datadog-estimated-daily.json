@@ -1,0 +1,35 @@
+{
+  "data": [
+    { "type": "cost_by_org", "id": "est-1101", "attributes": { "account_name": "Example Org", "account_public_id": "acct000", "org_name": "Example Org", "public_id": "org000", "region": "us", "date": "2026-11-01T00:00:00Z", "total_cost": 40.0, "charges": [
+      { "product_name": "infra_host", "charge_type": "committed", "cost": 0.0 },
+      { "product_name": "infra_host", "charge_type": "on_demand", "cost": 15.0 },
+      { "product_name": "infra_host", "charge_type": "total", "cost": 15.0 },
+      { "product_name": "logs_indexed_15day", "charge_type": "on_demand", "cost": 5.0 },
+      { "product_name": "logs_indexed_15day", "charge_type": "total", "cost": 5.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "on_demand", "cost": 20.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "total", "cost": 20.0 } ] } },
+    { "type": "cost_by_org", "id": "est-1130", "attributes": { "account_name": "Example Org", "account_public_id": "acct000", "org_name": "Example Org", "public_id": "org000", "region": "us", "date": "2026-11-30T00:00:00Z", "total_cost": 1000.0, "charges": [
+      { "product_name": "infra_host", "charge_type": "on_demand", "cost": 450.0 },
+      { "product_name": "infra_host", "charge_type": "total", "cost": 450.0 },
+      { "product_name": "logs_indexed_15day", "charge_type": "on_demand", "cost": 150.0 },
+      { "product_name": "logs_indexed_15day", "charge_type": "total", "cost": 150.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "on_demand", "cost": 400.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "total", "cost": 400.0 } ] } },
+    { "type": "cost_by_org", "id": "est-1201", "attributes": { "account_name": "Example Org", "account_public_id": "acct000", "org_name": "Example Org", "public_id": "org000", "region": "us", "date": "2026-12-01T00:00:00Z", "total_cost": 42.0, "charges": [
+      { "product_name": "apm_host", "charge_type": "on_demand", "cost": 9.0 },
+      { "product_name": "apm_host", "charge_type": "total", "cost": 9.0 },
+      { "product_name": "infra_host", "charge_type": "on_demand", "cost": 18.0 },
+      { "product_name": "infra_host", "charge_type": "total", "cost": 18.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "on_demand", "cost": 15.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "total", "cost": 15.0 } ] } },
+    { "type": "cost_by_org", "id": "est-1202", "attributes": { "account_name": "Example Org", "account_public_id": "acct000", "org_name": "Example Org", "public_id": "org000", "region": "us", "date": "2026-12-02T00:00:00Z", "total_cost": 90.5, "charges": [
+      { "product_name": "ai_credits", "charge_type": "on_demand", "cost": 0.5 },
+      { "product_name": "ai_credits", "charge_type": "total", "cost": 0.5 },
+      { "product_name": "apm_host", "charge_type": "on_demand", "cost": 18.0 },
+      { "product_name": "apm_host", "charge_type": "total", "cost": 18.0 },
+      { "product_name": "infra_host", "charge_type": "on_demand", "cost": 38.0 },
+      { "product_name": "infra_host", "charge_type": "total", "cost": 38.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "on_demand", "cost": 34.0 },
+      { "product_name": "synthetics_api_tests", "charge_type": "total", "cost": 34.0 } ] } }
+  ]
+}

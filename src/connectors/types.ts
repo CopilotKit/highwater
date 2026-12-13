@@ -1,0 +1,378 @@
+import type { Schema } from "../config/schema.ts";
+import type { ContributorKind, CostType } from "../taxonomy.ts";
+import type { OwnersConfig, PlatformLimits } from "../ai-config.ts";
+import type { FetchLike, LogFn, StateStore, UsageSnapshot, Watch } from "../types.ts";
+
+/** One credential a connector needs. Values come from the environment only. */
+export interface CredentialSpec {
+  /** Option key in the connector's `auth` block that names the env var, e.g. `token_env`. */
+  option: string;
+  what: string;
+  /** The narrowest scope that works. */
+  scope: string;
+  readOnly: boolean;
+  required: boolean;
+}
+
+/** Static facts about a connector (spec section 15). */
+export interface ConnectorDescription {
+  type: string;
+  vendor: string;
+  /** Display name, e.g. "GitHub billing". */
+  name: string;
+  defaultCategory: string;
+  costType: CostType;
+  kinds: ContributorKind[];
+  credentials: CredentialSpec[];
+  /**
+   * Alternative sets of credential option keys, for connectors whose credentials are not each required.
+   * The config must name every key of at least one set (an empty set means "none needed", e.g. a
+   * default credential chain), and a set that is named only in part is a mistake. The env check
+   * then needs one named set fully set, and no named set half set.
+   */
+  credentialSets?: string[][];
+  /** At most one enabled connector of this type: its key and console limits are org-wide. */
+  onePerType?: boolean;
+  /** How often to read, in hours. */
+  everyHours: number;
+  /** Days after which a vendor day stops changing. Facts inside the window are provisional. */
+  settleDays: number;
+  /** Days re-read on every run once history exists. */
+  rereadDays: number;
+  /**
+   * How far back a vendor still changes its data (settlement): every read starts `days` before the high-water mark
+   * (the newest day read). `monthClose`: the vendor restates the whole month to date, and the previous month until
+   * this day of the next month, so reads start at the month's 1st (AWS Cost Explorer, Depot).
+   * Omitted: `rereadDays`.
+   */
+  lookback?: { days: number; monthClose?: number };
+  /** How far back the vendor's API serves data, in days before today: a read never starts earlier. Omitted: no limit known. */
+  historyDays?: number;
+  /**
+   * How the vendor account this connector reads is paid, when the connector can see its payments: the "paying an
+   * account we can't see" check (spend/unseen.ts) matches card charges against it. Omitted: the check cannot run.
+   */
+  payments?: AccountPayments;
+  /**
+   * Bump when `derive` starts producing something new from records already stored (e.g. per-charge card rows): the
+   * collector then rebuilds this connector's whole raw coverage once (spend/run.ts), without calling the vendor.
+   */
+  deriveVersion?: number;
+}
+
+/**
+ * How a vendor account is paid. `monthly`: one bill per month in arrears, the month's spend as read (tax included),
+ * charged within `dueDays` of the month's end. `credits`: prepaid credits; the connector stores the account's
+ * purchased-to-date total (AccountPaymentInput, cumulative) and each rise is a purchase.
+ * A card charge is what the account got plus the vendor's fee on it (`feeRate`, at least `feeMin` dollars); a set of
+ * charges pays a payment when what they bought is within `tolerance` of it (a fraction, at least $1: tax rounding, an
+ * estimate). `graceDays`: a charge younger than this is not judged yet (the account may not show its payment yet).
+ */
+export interface AccountPayments {
+  kind: "monthly" | "credits";
+  feeRate: number;
+  feeMin: number;
+  tolerance: number;
+  graceDays: number;
+  /** monthly: days after the month's end within which its bill is charged. */
+  dueDays?: number;
+}
+
+/**
+ * One vendor record as read, before any rule: a Brex transaction, a card, an API key, a cost bucket. Stored in the
+ * raw store (raw_record) under its natural key, so facts can be rebuilt from it without calling the vendor.
+ */
+export interface RawRecord {
+  /** What it is, prefixed by the connector type, e.g. "brex.transaction", "aws.usage". */
+  kind: string;
+  /** The vendor's natural key: an id, or a day plus its dimensions. Unique within the kind. */
+  key: string;
+  /** The vendor day it belongs to (YYYY-MM-DD); null for metadata such as cards and API keys. */
+  day: string | null;
+  payload: unknown;
+}
+
+/** One vendor read for a window: the records, and which kinds it read completely for the days it covered. */
+export interface FetchOutput {
+  records: RawRecord[];
+  /**
+   * Dated kinds this read covered completely for `covered`: stored records of these kinds in those days that the read
+   * does not have are removed. A kind left out (a side read that failed) keeps what is stored.
+   */
+  complete: string[];
+  /** The days the read covered (a connector that reads whole months covers more than it was asked). Default: the window. */
+  covered?: { from: string; to: string };
+  /** Rows the vendor returned that could not be stored (no key, no day). A read with any is not complete. */
+  unreadable: number;
+}
+
+/** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */
+export interface DeriveContext<O> {
+  id: string;
+  /** The org time zone (config org.time_zone), for sources whose records carry instants rather than vendor days. */
+  timeZone?: string;
+  options: O;
+  window: CollectWindow;
+  now: Date;
+  log: LogFn;
+}
+
+/** One node in a contributor path: org > repo > sku, account > sku, card, ... */
+export interface ContributorRef {
+  kind: ContributorKind;
+  id: string;
+  name: string;
+}
+
+export type FactKind = "usage" | "credit" | "refund" | "tax";
+export type FactBasis = "usage" | "invoice" | "charge";
+/** The bases that are cash: what a card or an invoice actually charged, on its posted day. */
+export const CASH_BASES: readonly FactBasis[] = ["charge", "invoice"];
+
+/** Money for one contributor on one vendor day. Amounts are in `currency`. */
+export interface FactInput {
+  service: string;
+  date: string; // YYYY-MM-DD, the vendor's billing day
+  kind: FactKind;
+  basis: FactBasis;
+  /** Root first, leaf last. The leaf is the contributor the fact belongs to. */
+  path: ContributorRef[];
+  list: number;
+  discount: number;
+  net: number;
+  currency: string;
+  quantity: number | null;
+  unit: string | null;
+}
+
+export type PaymentEventType = "succeeded" | "failed" | "declined" | "past_due" | "limit_warning" | "refund";
+
+export interface PaymentEventInput {
+  externalId: string;
+  vendor: string;
+  type: PaymentEventType;
+  amount: number | null;
+  currency: string | null;
+  card: string | null;
+  seenAt: Date;
+  summary: string;
+}
+
+export interface CardInput {
+  externalId: string;
+  name: string;
+  limit: number | null;
+  available: number | null;
+  period: string | null;
+  currency: string;
+}
+
+/**
+ * A charge that is not any service's spend: excluded (non-operational, with the rule's reason) or
+ * unclassified (no rule matched yet; held for review). Kept per charge, never counted in any total.
+ */
+export interface HeldChargeInput {
+  externalId: string;
+  date: string; // YYYY-MM-DD, the posted day
+  merchant: string;
+  mcc: string | null;
+  card: string | null;
+  /** Signed, in `currency` (refunds negative). */
+  amount: number;
+  currency: string;
+  disposition: "excluded" | "unclassified";
+  reason: string | null;
+  /** Why the rule matched, when it says more than the reason (a personal-looking charge: "drugstore (MCC 5912)"). */
+  detail?: string | null;
+  /** The card's last four digits, when known. */
+  cardLast4?: string | null;
+  /** Who holds the card (the configured owner, else the Brex user it is issued to), when known. */
+  cardholder?: string | null;
+}
+
+/**
+ * One card charge to a service, with its card: what the "paying an account we can't see" check matches against the
+ * vendor account. Purchases only (positive), from the card connector.
+ */
+export interface CardChargeInput {
+  externalId: string;
+  service: string;
+  date: string; // YYYY-MM-DD, the posted day
+  amount: number;
+  /** The card's name (or its last four, or its id). */
+  card: string | null;
+  cardLast4: string | null;
+  /** Who holds the card (the configured owner, else the Brex user it is issued to), when known. */
+  cardholder: string | null;
+}
+
+/**
+ * A payment the vendor account itself shows. `cumulative`: `amount` is everything bought up to `date` (a credit
+ * balance's purchased-to-date total, read that day); the check turns the series into purchases.
+ */
+export interface AccountPaymentInput {
+  externalId: string;
+  service: string;
+  date: string;
+  amount: number;
+  cumulative: boolean;
+}
+
+export interface CollectOutput {
+  facts: FactInput[];
+  /** Charges the connector read but that belong to no service (see HeldChargeInput). */
+  held: HeldChargeInput[];
+  paymentEvents: PaymentEventInput[];
+  cards: CardInput[];
+  /** Messages the connector could not classify (e.g. billing mail with no rule). Counted in the digest. */
+  unparsed: number;
+  /**
+   * Rows the connector could not read (a missing or non-numeric amount, no known field, no date). They are
+   * not stored, and a read with any is not complete: stored facts in its window are kept, never zeroed.
+   */
+  unreadable: number;
+  /** Card connectors: each charge to a service, with its card (CardChargeInput). */
+  cardCharges?: CardChargeInput[];
+  /** Vendor connectors that can see how their account is paid (ConnectorDescription.payments). */
+  accountPayments?: AccountPaymentInput[];
+  /**
+   * Usage a source reports per person and model (ReportedUsageInput): never money counted in any total, since what it
+   * costs is billed elsewhere (Claude Code's own usage report, against the claude.ai Team bill).
+   */
+  reported?: ReportedUsageInput[];
+}
+
+/** One person's reported usage of one model on one day: cost (USD, the source's own price) or tokens of one type. */
+export interface ReportedUsageInput {
+  date: string; // YYYY-MM-DD, local day (org time zone)
+  /** The person, as the source names them (an email); "" when it named nobody. */
+  person: string;
+  model: string;
+  metric: "cost" | "tokens";
+  /** Token type (input, output, cacheRead, cacheCreation); "" for cost. */
+  type: string;
+  value: number;
+}
+
+export interface CollectWindow {
+  /** First vendor day to read (inclusive). */
+  from: string;
+  /** Last vendor day to read (inclusive), normally today. */
+  to: string;
+  /** true when the connector has no data yet (first run, backfill). */
+  backfill: boolean;
+}
+
+export interface CollectContext<O> {
+  /** Connector id from the config (several connectors can share a type). */
+  id: string;
+  options: O;
+  /** Resolved credential values by option key (`token_env` -> value). Never log these. */
+  secrets: Record<string, string>;
+  window: CollectWindow;
+  now: Date;
+  fetchImpl: FetchLike;
+  log: LogFn;
+}
+
+/** What a runway monitor gets: the provider key (never log it), the owners and console limits, and the snapshot state. */
+export interface MonitorContext {
+  apiKey: string;
+  now: Date;
+  fetchImpl: FetchLike;
+  owners: OwnersConfig;
+  /** This connector's resolved console limits (ai-config platformLimits). */
+  limits: PlatformLimits;
+  state: StateStore;
+  log?: LogFn;
+  /** Waits between HTTP retries. Tests pass a fake. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** A runway read: the watches to evaluate, and the hourly usage snapshots to keep (tomorrow's 24 h spend). */
+export interface MonitorResult {
+  watches: Watch[];
+  snapshots: { watchId: string; hourIso: string; snap: UsageSnapshot }[];
+}
+
+/** The AI key runway monitor's entry (the `runway` command): live key limits, balances and budgets. */
+export interface Monitor {
+  run(ctx: MonitorContext): Promise<MonitorResult>;
+  /** Reads nothing yet: runs only when its connector is enabled, and never counts as a read. */
+  stub?: boolean;
+}
+
+/** Small state a receiver keeps between pushes (e.g. the last point of each cumulative series), per connector. */
+export interface PushState {
+  load(keys: string[]): Promise<Map<string, unknown>>;
+  save(entries: Map<string, unknown>): Promise<void>;
+}
+
+export interface ReceiveContext<O> {
+  id: string;
+  options: O;
+  now: Date;
+  /** The org time zone: the day a pushed record belongs to. */
+  timeZone: string;
+  log: LogFn;
+}
+
+/** A pushed body the receiver refuses: answered 400 with this message (fixed text, never the body). */
+export class ReceiveError extends Error {
+  override readonly name = "ReceiveError";
+}
+
+/**
+ * A source that pushes to us instead of being read (web: POST `path`). The core (receive.ts) owns the endpoint: the
+ * ingest key, the rate limit, the body size (before and after gzip), the raw-store write, a resent push, derive and the
+ * logs. The receiver only turns a body into one raw record, and may adjust it against what earlier pushes left.
+ */
+export interface Receiver<O> {
+  /** The one path it takes, e.g. /otlp/v1/metrics. */
+  path: string;
+  /** Every other path under this prefix is refused unread (e.g. /otlp/: OTLP logs and traces carry prompt content). */
+  prefix: string;
+  /** Accepted Content-Types (lower case, no parameters). */
+  contentTypes: string[];
+  /** The `auth` options naming the ingest key's env var, and the database login the push writes through. */
+  keyOption: string;
+  databaseOption: string;
+  limits(options: O): { maxBodyBytes: number; requestsPerMinute: number };
+  /** The body as one raw record. `key` identifies the push: a resent body has the same key, so it is stored once. */
+  decode(body: Uint8Array, contentType: string, ctx: ReceiveContext<O>): RawRecord;
+  /** A new record (not a resend), against the state earlier pushes left: what is stored and derived. Default: as is. */
+  prepare?(record: RawRecord, state: PushState, ctx: ReceiveContext<O>): Promise<RawRecord>;
+  /** The success body for this content type (OTLP: "{}", or an empty protobuf message). */
+  okBody(contentType: string): string;
+  /** Counts for the push's log line (never personal data). */
+  describeRecord?(record: RawRecord): Record<string, unknown>;
+}
+
+/** The contract every connector implements. */
+export interface Connector<O = unknown> {
+  describe: ConnectorDescription;
+  /** Validates the connector's own config block (everything except the common keys). */
+  options: Schema<O>;
+  /**
+   * Service ids the config names in this connector's options, with their path inside the block.
+   * They must be declared under `services`. Built-in defaults are left out: undeclared services from
+   * defaults land in the uncategorized category by design.
+   */
+  serviceRefs?(options: O): { path: string; id: string }[];
+  /** Spend facts, payment events and cards for a window. Read-only and safe to re-run. */
+  collect?(ctx: CollectContext<O>): Promise<CollectOutput>;
+  /** The vendor read alone: raw records for a window, no rules applied. With `derive`, collect stores them first. */
+  fetch?(ctx: CollectContext<O>): Promise<FetchOutput>;
+  /**
+   * Raw records -> facts, held charges, payment events and cards for `ctx.window`: every rule applies here, and nothing
+   * here calls a vendor, so a rule change is applied by rederiving from the raw store. Records may reach outside the
+   * window (a month's series from its 1st); dated output outside the window is dropped by the caller.
+   */
+  derive?(records: RawRecord[], ctx: DeriveContext<O>): CollectOutput;
+  /** The runway monitor (AI connectors): read by the `runway` command, never by `collect`. */
+  monitor?: Monitor;
+  /** A push source (web: POST its path): never read by `collect`; its records are derived as they arrive, and by `rederive`. */
+  receive?: Receiver<O>;
+}
+
+export const emptyOutput = (): CollectOutput => ({ facts: [], held: [], paymentEvents: [], cards: [], unparsed: 0, unreadable: 0 });

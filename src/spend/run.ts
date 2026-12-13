@@ -1,0 +1,478 @@
+import { connectorSecrets, type ConnectorConfig, type SpendConfig } from "../config/index.ts";
+import {
+  deleteMarkers,
+  finishRun,
+  getMarker,
+  lastRuns,
+  loadAccountPayments,
+  loadCardCharges,
+  loadCards,
+  loadContributors,
+  loadFacts,
+  loadMonthTotals,
+  loadPaymentEvents,
+  loadServices,
+  markerNames,
+  putMarker,
+  startRun,
+  syncRegistry,
+  type Db,
+  type RunInfo,
+} from "../db.ts";
+import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
+import { rawPair } from "../connectors/raw.ts";
+import { errorFields, safeError } from "../errors.ts";
+import { loadCoverage, writeRaw } from "../raw-store.ts";
+import type { NotionApi } from "../notion-http.ts";
+import { rewritePage, updateServiceRow, upsertAlerts } from "../outputs/notion.ts";
+import type { Outputs, PostResult } from "../outputs/sinks.ts";
+import { localDays } from "../local-day.ts";
+import { KvState, pgKv } from "../state.ts";
+import { addDays, DAY_MS, HOUR_MS, isoDay, localParts, reachedLocal } from "../time.ts";
+import { Level, LEVEL_NAMES, type FetchLike } from "../types.ts";
+import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
+import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
+import type { Scope } from "./checks.ts";
+import { cardConditions, evaluateTrends, paymentConditions, staleConditions, type Condition } from "./evaluate.ts";
+import { alertRoute, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
+import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
+import { deriveAndStore, rederive } from "./derive.ts";
+import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
+import { lookbackOf, planFetch } from "./windows.ts";
+
+export interface CollectOptions {
+  config: SpendConfig;
+  db: Db;
+  env: Record<string, string | undefined>;
+  now: Date;
+  fetchImpl: FetchLike;
+  log: (m: Record<string, unknown>) => void;
+  outputs: Outputs;
+  /** Notion client when live and configured, else null. */
+  notion: NotionApi | null;
+  /** Read only these connector ids (default: every enabled connector that is due). */
+  only?: string[];
+  /** Read even if not due. */
+  force?: boolean;
+  /** Also read the days from this one that no read has covered yet (the raw store's gaps): never re-reads stored days. */
+  backfillFrom?: string;
+  /** Read again from this day, stored or not (closed history): only for the connector ids in `refetch`. */
+  refetchFrom?: string;
+  refetch?: string[];
+}
+
+export interface SourceResult {
+  connector: string;
+  state: "ok" | "failed" | "skipped";
+  reason?: string;
+  facts?: number;
+  revised?: number;
+  /** The source's first good read: nothing of it was in the raw store before this run. */
+  firstRead?: boolean;
+}
+
+export interface CollectSummary {
+  /** No due source failed, one has a good read (this run or before), and every message that had a channel went out. */
+  good: boolean;
+  sources: SourceResult[];
+  /** unrouted: notices with no channel (live): logged, not sent, not marked sent. */
+  alerts: { open: number; notices: number; failedPosts: number; unrouted: number };
+  digest: boolean;
+  notion: "written" | "skipped" | "failed";
+}
+
+function due(k: ConnectorConfig, last: { lastOkAt: Date | null } | undefined, now: Date): boolean {
+  if (!last?.lastOkAt) return true;
+  return now.getTime() - last.lastOkAt.getTime() >= k.everyHours * HOUR_MS - 5 * 60_000;
+}
+
+async function collectSources(o: CollectOptions, today: string): Promise<SourceResult[]> {
+  const runs = await lastRuns(o.db);
+  const out: SourceResult[] = [];
+  for (const k of o.config.connectors) {
+    if (!rawPair(k.connector)) continue; // runway-only connectors (AI key monitor) are read by the runway command
+    if (o.only && !o.only.includes(k.id)) continue;
+    if (!k.enabled) {
+      o.log({ event: "source_skipped", connector: k.id, reason: "disabled" });
+      out.push({ connector: k.id, state: "skipped", reason: "disabled" });
+      continue;
+    }
+    // Nothing in the raw store yet (a new connector, or a database from before it): read now, whatever the schedule.
+    const coverage = await loadCoverage(o.db, k.id);
+    if (!o.force && coverage.length && !due(k, runs.get(k.id), o.now)) {
+      o.log({ event: "source_skipped", connector: k.id, reason: "not due" });
+      out.push({ connector: k.id, state: "skipped", reason: "not due" });
+      continue;
+    }
+    const secrets = connectorSecrets(k, o.env);
+    const missing = k.connector.describe.credentials.filter((c) => c.required && !secrets[c.option]).map((c) => k.auth[c.option] ?? c.option);
+    const runId = await startRun(o.db, k.id, o.now);
+    if (missing.length) {
+      const err = `env not set: ${missing.join(", ")}`;
+      await finishRun(o.db, runId, false, 0, 0, null, err);
+      o.log({ event: "source_failed", connector: k.id, error: err });
+      out.push({ connector: k.id, state: "failed", reason: err });
+      continue;
+    }
+    const pair = rawPair(k.connector)!;
+    const plan = planFetch({
+      lookback: lookbackOf(k.connector.describe),
+      coverage,
+      today,
+      initialFrom: o.config.collect.backfill_from ?? addDays(today, -o.config.collect.backfill_days),
+      backfillFrom: o.backfillFrom,
+      refetchFrom: o.refetch?.includes(k.id) ? o.refetchFrom : undefined,
+      historyDays: k.connector.describe.historyDays,
+    });
+    o.log({ event: "fetch_planned", connector: k.id, mode: plan.mode, hwm: plan.hwm, lookback: lookbackOf(k.connector.describe), ranges: plan.ranges, raw_store: pair.native ? "records" : "output" });
+    const started = Date.now();
+    let from = plan.ranges[0]?.from ?? today;
+    try {
+      let unreadable = 0;
+      for (const range of plan.ranges) {
+        const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
+        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log });
+        const covered = f.covered && f.covered.from < range.from ? { from: f.covered.from, to: range.to } : range;
+        // Rows the vendor sent that could not be stored: nothing stored for those days is removed.
+        await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable ? [] : f.complete, covered, mode: plan.mode }, o.log);
+        unreadable += f.unreadable;
+        if (covered.from < from) from = covered.from;
+      }
+      const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
+      await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null);
+      o.log({ event: "source_read", connector: k.id, mode: plan.mode, from, to: today, ranges: plan.ranges.length, backfill: plan.mode !== "incremental", ...d.facts_written, held: d.held, held_removed: d.held_removed, paymentEvents: d.paymentEvents, cards: d.cards, unparsed: d.unparsed, unreadable: d.unreadable, duration_ms: Date.now() - started });
+      out.push({ connector: k.id, state: "ok", facts: d.facts, revised: d.facts_written.revised, ...(coverage.length ? {} : { firstRead: true }) });
+    } catch (e) {
+      const err = safeError(e);
+      await finishRun(o.db, runId, false, 0, 0, null, err);
+      o.log({ event: "source_failed", connector: k.id, mode: plan.mode, from, to: today, backfill: plan.mode !== "incremental", ...errorFields(e), duration_ms: Date.now() - started });
+      out.push({ connector: k.id, state: "failed", reason: err });
+    }
+  }
+  return out;
+}
+
+/**
+ * What one notice is, for remembering which channels already got it: opened and raised share the level
+ * (a retried "opened" may come back as "raised"), still-critical repeats once per local day, closed once.
+ */
+function deliveryKey(p: PlannedAlert, localDate: string): string {
+  const what = p.notice === "closed" ? "closed" : p.notice === "still critical" ? `critical-${localDate}` : `level-${p.row.peakLevel}`;
+  return `${deliveryPrefix(p.row.alertKey)}${what}`;
+}
+
+const deliveryPrefix = (alertKey: string) => `posted#${alertKey}#`;
+
+/** Set once the first live run has posted its go-live summary. */
+const LIVE_MARKER = "live#started";
+/** One per alert that was already open at go-live: the go-live summary covered it, so it never posts "opened". */
+const GO_LIVE_PREFIX = "golive#";
+const goLiveMarker = (alertKey: string) => `${GO_LIVE_PREFIX}${alertKey}#`;
+/** One per alert a new source's history opened (after go-live): recorded quietly, it never posts "opened". */
+const NEW_SOURCE_PREFIX = "newsource#";
+const newSourceMarker = (alertKey: string) => `${NEW_SOURCE_PREFIX}${alertKey}#`;
+
+/**
+ * Which scopes the sources read for the first time in this run feed: the services their facts land on, those services'
+ * categories, and the company total. Before go-live every source is new and the go-live summary covers them: none.
+ */
+async function newSourceScopes(o: CollectOptions, sources: SourceResult[], goLive: boolean): Promise<((s: Scope) => boolean) | undefined> {
+  const fresh = goLive ? [] : sources.filter((s) => s.state === "ok" && s.firstRead).map((s) => s.connector);
+  if (!fresh.length) return undefined;
+  const rows = (await o.db.query<{ service_id: string }>("select distinct service_id from spend_fact where connector = any($1)", [fresh])).rows;
+  const services = new Set(rows.map((r) => r.service_id));
+  const categories = new Set(o.config.services.filter((s) => services.has(s.id)).map((s) => s.category));
+  o.log({ event: "new_source_quiet", connectors: fresh, services: [...services].sort(), categories: [...categories].sort() });
+  if (!services.size) return undefined;
+  return (s) => (s.level === "company" ? true : s.level === "category" ? categories.has(s.category ?? "") : services.has(s.service ?? ""));
+}
+
+/**
+ * An alert's close is stored: forget which channels got its notices. A condition that comes back on the
+ * same local day reuses the key, and old markers would swallow its OPENED and CLOSED as "already sent".
+ */
+async function forgetDeliveries(o: CollectOptions, row: AlertRow): Promise<void> {
+  const n = (await deleteMarkers(o.db, deliveryPrefix(row.alertKey))) + (await deleteMarkers(o.db, goLiveMarker(row.alertKey))) + (await deleteMarkers(o.db, newSourceMarker(row.alertKey)));
+  if (n) o.log({ event: "delivery_markers_cleared", id: row.id, key: row.alertKey, markers: n });
+}
+
+/**
+ * Post to the channels that have not had this message yet. Each channel that takes it is remembered, so a
+ * retry next run goes only to the channels that failed.
+ */
+async function deliver(o: CollectOptions, key: string, channels: string[], text: string): Promise<PostResult> {
+  const pending: string[] = [];
+  const already: string[] = [];
+  for (const ch of channels) ((await getMarker(o.db, `${key}#${ch}`)) ? already : pending).push(ch);
+  const res = pending.length ? await o.outputs.post(pending, text) : { delivered: [], failed: [] };
+  for (const ch of res.delivered) await putMarker(o.db, `${key}#${ch}`);
+  return { delivered: [...already, ...res.delivered], failed: res.failed };
+}
+
+/** Marker of a connector's derive version (ConnectorDescription.deriveVersion) whose whole raw coverage was rebuilt. */
+const deriveVersionMarker = (id: string, v: number) => `derive-version#${id}#${v}`;
+
+/**
+ * A connector whose derive produces something new from records already stored (its deriveVersion went up): rebuild its
+ * whole raw coverage once, from the raw store alone (no vendor call), then remember the version.
+ */
+async function rebuildNewDerives(o: CollectOptions): Promise<void> {
+  for (const k of o.config.connectors) {
+    const v = k.connector.describe.deriveVersion;
+    if (!v || !k.enabled || !rawPair(k.connector) || (await getMarker(o.db, deriveVersionMarker(k.id, v)))) continue;
+    const t0 = Date.now();
+    const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
+    await putMarker(o.db, deriveVersionMarker(k.id, v));
+    o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: r?.state ?? "skipped", ranges: r?.ranges.length ?? 0, facts: r?.facts ?? 0, revised: r?.revised ?? 0, removed: r?.removed ?? 0, ms: Date.now() - t0 });
+  }
+}
+
+/** "Paying an account we can't see" (spend/unseen.ts): reads the card charges and account payments it judges; logs what each vendor showed. */
+async function unseenConditions(o: CollectOptions, today: string): Promise<Condition[]> {
+  const connected = connectedServices(o.config);
+  const ids = connected.filter((s) => s.payments).map((s) => s.service);
+  const [charges, payments] = await Promise.all([loadCardCharges(o.db, ids), loadAccountPayments(o.db, ids)]);
+  const months = new Map<string, MonthTotal[]>();
+  for (const s of connected) if (s.payments?.kind === "monthly") months.set(s.service, await loadMonthTotals(o.db, s.connector, s.service));
+  const r = unseenAccountConditions({ config: o.config, charges, payments, months, today });
+  for (const x of r.results) o.log({ event: "unseen_account_checked", ...x });
+  o.log({ event: "unseen_account_evaluated", services: connected.length, checked: r.results.filter((x) => x.state === "checked").length, open: r.conditions.length, scopes: r.conditions.map((c) => c.scope.key) });
+  return r.conditions;
+}
+
+/** One collector run: read due sources, store facts, run the checks, tell people, keep Notion current. */
+export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
+  const { config, db, now, log } = o;
+  const tz = config.org.time_zone;
+  // Vendor billing days are UTC days for every built-in connector.
+  const today = isoDay(now);
+  const local = localParts(now, tz);
+  const localDayOf = (d: Date) => localParts(d, tz).date;
+
+  await syncRegistry(db, config, log);
+  const sources = await collectSources(o, today);
+  await rebuildNewDerives(o);
+
+  // Evaluate on the spike lookback plus two months of stored facts. History start is the oldest fact ever (for "new spender").
+  const lookFrom = addDays(today, -(config.checks.spike.lookback_days + 62));
+  const historyStart = (await db.query<{ d: string | null }>("select min(day)::text as d from spend_fact")).rows[0]?.d ?? today;
+  const [services, contributors, facts] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, lookFrom)]);
+  const set = buildSeries(config, services, contributors, facts, today);
+  set.first = historyStart;
+
+  const existing = await loadAlerts(db);
+  const before = new Map(existing.map((r) => [r.alertKey, r]));
+  // Open trend alerts keep being checked even outside the top N, so they close by their own data (A4).
+  const episodes = evaluateTrends({ config, set, today, actions: actionsFrom(existing), keep: openScopeKeys(existing) });
+  const runs = await lastRuns(db);
+  const conditions = [
+    ...(config.checks.payment.enabled ? paymentConditions(await loadPaymentEvents(db, new Date(now.getTime() - 14 * DAY_MS)), now) : []),
+    ...cardConditions(await loadCards(db), config, now),
+    ...staleConditions(config, runs, now),
+    ...(config.checks.unseen_account.enabled ? await unseenConditions(o, today) : []),
+  ];
+  // Until the first live run has posted its go-live summary, the summary stands in for an "opened" notice for
+  // each alert already open (found by dry runs and the history backfill); those alerts stay quiet after it, and
+  // alerts that open later post. Dry runs log the same summary, so their log previews the first live run.
+  const goLive = !(await getMarker(db, LIVE_MARKER));
+  const quiet = new Set(
+    goLive
+      ? existing.filter((r) => isOpen(r.state) && r.sentLevel === Level.OK).map((r) => r.alertKey)
+      : (await markerNames(db, GO_LIVE_PREFIX)).map((m) => m.slice(GO_LIVE_PREFIX.length, -1)),
+  );
+  if (goLive) log({ event: "go_live_decision", live: o.outputs.live, quiet: quiet.size });
+  const newSource = await newSourceScopes(o, sources, goLive);
+  const quietNewSource = new Set((await markerNames(db, NEW_SOURCE_PREFIX)).map((m) => m.slice(NEW_SOURCE_PREFIX.length, -1)));
+  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource });
+
+  const ctx: MessageContext = { config, set, todayVendor: today, now };
+  let notices = 0;
+  let failedPosts = 0;
+  let unrouted = 0;
+  /** The row as stored after this run, by alert key (a close waiting on its notice is stored still open). */
+  const stored = new Map<string, AlertRow>();
+  /** A live go-live summary not delivered yet: that day's digest waits for it. */
+  let goLivePending = goLive && o.outputs.live;
+  if (goLive) {
+    const open = plan.filter((p) => quiet.has(p.row.alertKey) && isOpen(p.row.state)).map((p) => p.row);
+    const channels = config.alerts.default_route ? [config.alerts.default_route] : [];
+    const res = channels.length ? await o.outputs.post(channels, formatGoLive(ctx, open)) : { delivered: [], failed: [] };
+    if (!o.outputs.live) {
+      log({ event: "go_live_preview", channels, open: open.length });
+    } else if (res.failed.length) {
+      failedPosts++;
+      log({ event: "go_live_post_failed", open: open.length, error: res.failed[0].error });
+    } else {
+      for (const r of open) await putMarker(db, goLiveMarker(r.alertKey));
+      // The summary is the day's one message: the digest starts the next day.
+      await putMarker(db, `digest#${local.date}`);
+      await putMarker(db, LIVE_MARKER);
+      goLivePending = false;
+      if (channels.length) log({ event: "go_live_posted", channels: res.delivered, open: open.length });
+      else log({ event: "go_live_not_sent", reason: "no default route", open: open.length });
+    }
+  }
+  for (const p of plan) {
+    const prev = before.get(p.row.alertKey);
+    const route = p.notice ? alertRoute(config, p, set) : null;
+    // A close with a CLOSED notice is stored only once a live post delivered it; until then the row stays open
+    // and is retried. Dry runs hold it too, so they never consume a notice a live run promised. A close with
+    // no channel cannot be delivered: it is stored (and logged as not sent) instead of held forever.
+    const holdClose = p.notice === "closed" && prev != null && isOpen(prev.state) && route != null && route.channels.length > 0;
+    const row = holdClose ? { ...p.row, state: prev.state, closedOn: prev.closedOn, closeReason: prev.closeReason } : p.row;
+    p.row.id = await saveAlert(db, row);
+    row.id = p.row.id;
+    if (p.quietNewSource) await putMarker(db, newSourceMarker(p.row.alertKey));
+    stored.set(p.row.alertKey, row);
+    if (p.from !== row.state || p.notice) {
+      log({ event: "alert_transition", id: p.row.id, key: p.row.alertKey, from: p.from, to: row.state, notice: p.notice, reason: p.reason, held: holdClose || undefined });
+    }
+    if (prev && isOpen(prev.state) && !isOpen(row.state)) await forgetDeliveries(o, row);
+    if (!p.notice || !route) continue;
+    notices++;
+    const text = formatAlert(p, ctx, route);
+    if (!o.outputs.live) {
+      await o.outputs.post(route.channels, text);
+      continue;
+    }
+    if (!route.channels.length) {
+      unrouted++;
+      log({ event: "alert_not_sent", alert: p.row.alertKey, notice: p.notice, reason: "no channel" });
+      continue;
+    }
+    const res = await deliver(o, deliveryKey(p, local.date), route.channels, text);
+    if (res.failed.length) {
+      failedPosts++;
+      log({ event: "alert_post_failed", alert: p.row.alertKey, notice: p.notice, delivered: res.delivered, failed: res.failed.map((f) => f.channel), error: res.failed[0].error });
+      continue;
+    }
+    await markSent(db, p.row.id, p.row.peakLevel, local.date, now);
+    if (holdClose) {
+      await saveAlert(db, p.row);
+      stored.set(p.row.alertKey, p.row);
+      log({ event: "alert_transition", id: p.row.id, key: p.row.alertKey, from: prev.state, to: p.row.state, notice: p.notice, reason: p.reason, held: false });
+      await forgetDeliveries(o, p.row);
+    }
+    log({ event: "alert_sent", alert: p.row.alertKey, notice: p.notice, channels: res.delivered });
+  }
+  const open = [...stored.values()].filter((r) => isOpen(r.state)).length;
+  log({ event: "alerts_evaluated", episodes: episodes.length, conditions: conditions.length, open, notices, failedPosts, unrouted });
+
+  // Morning digest, once per local day.
+  let digest = false;
+  const digestMarker = `${o.outputs.live ? "" : "dry-"}digest#${local.date}`;
+  let digestText: string | null = null;
+  const anyRead = sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt);
+  if (anyRead && !goLivePending && reachedLocal(now, tz, config.outputs.digest.time) && !(await getMarker(db, digestMarker))) {
+    digestText = formatDigest({ ctx, alerts: await loadAlerts(db), runs, localDate: local.date });
+    const channels = config.alerts.default_route ? [config.alerts.default_route] : [];
+    if (!o.outputs.live) {
+      await o.outputs.post(channels, digestText);
+      await putMarker(db, digestMarker);
+    } else if (!channels.length) {
+      log({ event: "digest_not_sent", reason: "no default route" });
+    } else {
+      const res = await o.outputs.post(channels, digestText);
+      if (res.failed.length) {
+        failedPosts++;
+        log({ event: "digest_post_failed", error: res.failed[0].error });
+      } else {
+        await putMarker(db, digestMarker);
+        digest = true;
+        log({ event: "digest_posted", channels: res.delivered });
+      }
+    }
+  }
+
+  const notion = await writeNotion(o, plan, stored, ctx, digestText, set, runs, local.date);
+  if (notion.warnFailed) failedPosts++;
+
+  const sourceFailed = sources.some((s) => s.state === "failed");
+  // The heartbeat is the dead-man switch: a failing source must stop it, even when another source read.
+  const good = failedPosts === 0 && !sourceFailed && (sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt));
+  return { good, sources, alerts: { open, notices, failedPosts, unrouted }, digest, notion: notion.state };
+}
+
+/** The collector's Notion failure streak (the runway monitor's history writes keep their own, "notion"). */
+const NOTION_SOURCE = "collect-notion";
+
+/**
+ * Notion never blocks Slack. From the third failed run in a row it posts one WARN (dedupe.ts recordFailure);
+ * if that post fails, the next failed run tries again. A good write ends the streak.
+ */
+async function writeNotion(
+  o: CollectOptions,
+  plan: PlannedAlert[],
+  stored: Map<string, AlertRow>,
+  ctx: MessageContext,
+  digestText: string | null,
+  set: SeriesSet,
+  runs: Map<string, RunInfo>,
+  localDate: string,
+): Promise<{ state: CollectSummary["notion"]; warnFailed: boolean }> {
+  const n = o.config.outputs.notion;
+  if (!o.notion || (!n.alerts_database_id && !n.spend_page_id && !Object.keys(n.service_pages).length)) {
+    o.log({ event: "notion_skipped", reason: o.notion ? "nothing configured" : "no client (dry run or no token)" });
+    return { state: "skipped", warnFailed: false };
+  }
+  const state = new KvState(pgKv(o.db), () => o.now);
+  // Notion shows dates on the local calendar; vendor days are UTC buckets (local-day.ts).
+  const shown = localDays(o.config.org.time_zone, localDate);
+  try {
+    if (n.alerts_database_id) {
+      // Open alerts, and any alert that had a notice in this run, as stored.
+      const rows = plan
+        .map((p) => ({ p, row: stored.get(p.row.alertKey) ?? p.row }))
+        .filter(({ p, row }) => isOpen(row.state) || p.notice)
+        .map(({ row }) => ({ alert: row, summary: `${LEVEL_NAMES[row.level]}: ${String(row.evidence.text ?? "")}`.trim() }));
+      const res = await upsertAlerts(o.notion, n.alerts_database_id, rows, (a, theirs) => reconcileHuman(theirs, a).overwrite, shown, o.log);
+      let human = 0;
+      for (const { alert } of rows) {
+        if (alert.id == null) continue;
+        const pid = res.pageIds.get(alert.alertKey);
+        if (pid && pid !== alert.notionPageId) await setNotionPageId(o.db, alert.id, pid);
+        if (!res.notionState.has(alert.alertKey)) continue;
+        const d = reconcileHuman(res.notionState.get(alert.alertKey) ?? null, alert);
+        if (!d.record) continue;
+        if (!(await recordAction(o.db, alert.id, d.record, localDate, "notion"))) {
+          o.log({ event: "alert_action_ignored", id: alert.id, key: alert.alertKey, state: alert.state, requested: d.record, by: "notion" });
+          continue;
+        }
+        human++;
+        o.log({ event: "alert_transition", id: alert.id, key: alert.alertKey, from: alert.state, to: d.record, notice: null, reason: "a person set State in Notion" });
+      }
+      o.log({ event: "notion_alerts_upserted", rows: rows.length, created: res.created, updated: res.updated, human });
+    }
+    if (n.spend_page_id && digestText) await rewritePage(o.notion, n.spend_page_id, `# Spend summary\n${digestText}`, o.log);
+    if (digestText) {
+      for (const [service, pageId] of Object.entries(n.service_pages)) {
+        const x = set.all.get(`service:${service}`);
+        const open = plan.filter((p) => isOpen(stored.get(p.row.alertKey)?.state ?? p.row.state) && p.episode?.scope.service === service);
+        const worst = open.reduce((m, p) => Math.max(m, p.row.level), 0);
+        const conn = o.config.services.find((s) => s.id === service)?.primary_connector;
+        const newest = conn ? runs.get(conn)?.newestDay : null;
+        await updateServiceRow(o.notion, pageId, { mtd: x ? monthToDate(x.series, ctx.todayVendor) : 0, status: worst ? LEVEL_NAMES[worst as 1 | 2 | 3] : "OK", lastData: newest ? shown(newest) : null });
+      }
+      o.log({ event: "notion_service_rows_updated", rows: Object.keys(n.service_pages).length });
+    }
+    await clearFailures(state, NOTION_SOURCE);
+    return { state: "written", warnFailed: false };
+  } catch (e) {
+    const { consecutive: count, warnDue } = await recordFailure(state, NOTION_SOURCE);
+    o.log({ event: "notion_failed", consecutive: count, warn_due: warnDue, ...errorFields(e) });
+    if (!warnDue) return { state: "failed", warnFailed: false };
+    const channels = o.config.alerts.default_route ? [o.config.alerts.default_route] : [];
+    if (!channels.length) {
+      o.log({ event: "notion_warn_not_sent", reason: "no default route", consecutive: count });
+      return { state: "failed", warnFailed: false };
+    }
+    const res = await o.outputs.post(channels, `*WARN*: Notion writes failed ${count} runs in a row (${safeError(e)}). Slack alerts still work.`);
+    if (res.failed.length || !o.outputs.live) {
+      if (res.failed.length) o.log({ event: "notion_warn_post_failed", consecutive: count, error: res.failed[0].error });
+      return { state: "failed", warnFailed: res.failed.length > 0 };
+    }
+    await markFailureWarned(state, NOTION_SOURCE);
+    o.log({ event: "notion_warn_posted", consecutive: count, channels: res.delivered });
+    return { state: "failed", warnFailed: false };
+  }
+}

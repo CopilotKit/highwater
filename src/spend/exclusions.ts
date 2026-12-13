@@ -9,7 +9,7 @@ import type { LogFn } from "../types.ts";
  * "Northwind - Subscription" is hq's spend, not Northwind's.
  * A matching fact is not dropped: it is stored from the source `<connector>/excluded` under a root line naming the
  * pattern, which never counts (countsFor), so it stays out of every total, chart, budget and alert. The dashboard shows
- * all excluded spend as ONE "Excluded" row (db.ts loadExcluded: these facts plus the card charges Brex rules exclude).
+ * all excluded spend as ONE "Excluded" row (db.ts loadExcluded: these facts plus the card charges a spend source's rules exclude).
  * This is the one place the decision is made.
  */
 export const EXCLUDED_SUFFIX = "/excluded";

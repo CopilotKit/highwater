@@ -28,6 +28,11 @@ const PATH = "/graphql";
 const BUILD_PAGE = 50;
 /** Billing periods walked back from the window's end at most (a year and a bit). */
 const MAX_PERIODS = 14;
+/**
+ * Days back a read may start (describe.historyDays): the collector clips an older backfill_from to this, with a logged
+ * warning, instead of the period walk failing at MAX_PERIODS. A year of monthly periods is at most 13 of them.
+ */
+const HISTORY_DAYS = 365;
 
 export interface ExpoOptions {
   service: string;
@@ -280,6 +285,7 @@ export const expo: Connector<ExpoOptions> = {
     settleDays: 1,
     rereadDays: 3,
     lookback: { days: 3 },
+    historyDays: HISTORY_DAYS,
     onePerType: true,
   },
   options: optionsSchema as Connector<ExpoOptions>["options"],

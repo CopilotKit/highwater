@@ -65,6 +65,13 @@ function expoPeriod(date: string): Json {
   return period("2026-10-02T22:28:56.000Z", "2026-11-02T22:28:56.000Z", null, null);
 }
 
+/** An Expo billing period that is a paid calendar month, for any date (every month back to 2020 is paid). */
+function paidEveryMonth(date: string): Json {
+  const start = `${date.slice(0, 7)}-01T00:00:00.000Z`;
+  const end = new Date(Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 1)).toISOString();
+  return { data: { account: { byName: { billingPeriod: { start, end }, billingPeriodUsage: { planCode: "production", totalCostCents: 0, usageCostCents: 0, usageCostAfterCreditCents: 0, recurringCostCents: 0 }, usageMetrics: { byBillingPeriod: { planMetrics: [], overageMetrics: [] } } } } } };
+}
+
 function fakeVendors(calls: Call[], extra?: (u: URL, body: Json | null) => unknown): FetchLike {
   return async (url, init) => {
     const u = new URL(url);
@@ -211,14 +218,9 @@ describe("expo connector", () => {
 
   it("walks billing periods through the shared pager: past its cap the read fails (page_cap_hit), never a silent partial read", async () => {
     // Every month back to 2020 is a paid period: a window from 2020 needs more periods than the cap allows.
-    const paid = (date: string): Json => {
-      const start = `${date.slice(0, 7)}-01T00:00:00.000Z`;
-      const end = new Date(Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 1)).toISOString();
-      return { data: { account: { byName: { billingPeriod: { start, end }, billingPeriodUsage: { planCode: "production", totalCostCents: 0, usageCostCents: 0, usageCostAfterCreditCents: 0, recurringCostCents: 0 }, usageMetrics: { byBillingPeriod: { planMetrics: [], overageMetrics: [] } } } } } };
-    };
     const calls: Call[] = [];
     const logs: Json[] = [];
-    const vendors = fakeVendors(calls, (u, body) => (u.host === "api.expo.dev" && String(body?.query ?? "").includes("billingPeriod(") ? paid(String((body?.variables as Json).d)) : undefined));
+    const vendors = fakeVendors(calls, (u, body) => (u.host === "api.expo.dev" && String(body?.query ?? "").includes("billingPeriod(") ? paidEveryMonth(String((body?.variables as Json).d)) : undefined));
     await assert.rejects(expo.fetch!(ctx(E_OPTIONS, vendors, logs, "2020-01-01", "2026-12-12", "2026-12-12T20:00:00Z")), (e: unknown) => e instanceof ApiError && /more than 14 pages/.test(e.message));
     assert.ok(logs.some((l) => l.event === "page_cap_hit" && l.source === "expo" && l.what === "billingPeriod" && l.pages === 14));
     assert.equal(calls.filter((c) => String(c.body?.query ?? "").includes("billingPeriod(")).length, 14);
@@ -307,5 +309,27 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     // The vendor facts open no alert: only counted spend feeds the checks.
     const alerts = await db.query<{ scope_key: string }>("select scope_key from alert");
     assert.deepEqual(alerts.rows.filter((r) => /railway|cloudflare|expo/.test(r.scope_key) && !/brex/.test(r.scope_key)), []);
+  });
+
+  it("an Expo backfill_from older than its billing-period walk is clipped to its history (logged), not a failed read", async () => {
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2020-01-01 }
+connectors:
+  expo_old: { type: expo, account: acme, auth: { token_env: TEST_EXPO } }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const calls: Call[] = [];
+    const logs: Json[] = [];
+    const periods = (u: URL, body: Json | null) => (u.host === "api.expo.dev" && String(body?.query ?? "").includes("billingPeriod(") ? paidEveryMonth(String((body?.variables as Json).d)) : undefined);
+    const env = { TEST_EXPO: "e", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+    const s = await collectOnce({ config, db, env, now: new Date("2026-12-12T21:00:00Z"), fetchImpl: fakeVendors(calls, periods), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null });
+    assert.deepEqual(s.sources.map((x) => [x.connector, x.state]), [["expo_old", "ok"]], JSON.stringify(logs.filter((l) => l.event === "source_failed")));
+    const clipped = logs.find((l) => l.event === "fetch_history_clipped" && l.connector === "expo_old");
+    assert.deepEqual(clipped && { from: clipped.from, history_from: clipped.history_from, history_days: clipped.history_days }, { from: "2020-01-01", history_from: "2025-12-12", history_days: 365 });
+    assert.ok(!logs.some((l) => l.event === "page_cap_hit"));
+    assert.ok(calls.filter((c) => String(c.body?.query ?? "").includes("billingPeriod(")).length < 14);
   });
 });

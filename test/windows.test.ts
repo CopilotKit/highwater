@@ -22,6 +22,9 @@ describe("fetch windows", () => {
   it("never asks a vendor for days before its history", () => {
     assert.deepEqual(planFetch({ ...base, coverage: [], historyDays: 364 }).ranges, [{ from: "2025-12-13", to: "2026-12-12" }]);
     assert.deepEqual(clipToHistory([{ from: "2025-01-01", to: "2025-02-01" }], "2025-06-01"), []);
+    // The clip is reported (for the collector to log); nothing is reported when no day was cut.
+    assert.deepEqual(planFetch({ ...base, coverage: [], historyDays: 364 }).clipped, { from: "2025-11-01", historyFrom: "2025-12-13" });
+    assert.equal(planFetch({ ...base, coverage: [], historyDays: 1000 }).clipped, undefined);
   });
 
   it("restating vendors read the month to date, and last month until it closes", () => {

@@ -16,6 +16,8 @@ export interface FetchPlan {
   ranges: DayRange[];
   /** The newest day any read covered; null before the first read. */
   hwm: string | null;
+  /** Set when the vendor's history cut days off the plan: the first day asked for, and the first day it serves. */
+  clipped?: { from: string; historyFrom: string };
 }
 
 export type Lookback = NonNullable<ConnectorDescription["lookback"]>;
@@ -73,7 +75,10 @@ export function clipToHistory(ranges: DayRange[], floor: string | null): DayRang
 
 export function planFetch(p: PlanInput): FetchPlan {
   const plan = planRanges(p);
-  return { ...plan, ranges: clipToHistory(plan.ranges, p.historyDays != null ? addDays(p.today, -p.historyDays) : null) };
+  const floor = p.historyDays != null ? addDays(p.today, -p.historyDays) : null;
+  const from = plan.ranges[0]?.from;
+  const clipped = floor && from && from < floor ? { from, historyFrom: floor } : null;
+  return { ...plan, ranges: clipToHistory(plan.ranges, floor), ...(clipped ? { clipped } : {}) };
 }
 
 function planRanges(p: PlanInput): FetchPlan {

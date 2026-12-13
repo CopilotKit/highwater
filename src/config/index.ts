@@ -60,7 +60,9 @@ const checksSchema = object({
   budget: object({ warn_at: number({ default: 0.8, min: 0, max: 1 }) }),
   card_limit: object({ warn_at: number({ default: 0.8, min: 0, max: 1 }), urgent_at: number({ default: 0.95, min: 0, max: 1 }) }),
   stale_source: object({ lag_factor: number({ default: 2, min: 1 }), critical_hours: number({ default: 24, min: 1 }) }),
-  payment: object({ enabled: boolean(true) }),
+  // A card decline is WARN under decline_critical_at (the amount the merchant tried, USD) unless the same merchant and
+  // card have kept declining for more than decline_repeat_days; CRITICAL otherwise. Failed and past-due are CRITICAL.
+  payment: object({ enabled: boolean(true), decline_critical_at: number({ default: 100, min: 0 }), decline_repeat_days: number({ default: 7, min: 1 }) }),
   // A card paying a connected vendor's account that highwater cannot read (spend/unseen.ts).
   unseen_account: object({ enabled: boolean(true) }),
   // The AI key monitor's runway levels (hours left on a key, balance or budget).

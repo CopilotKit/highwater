@@ -63,8 +63,14 @@ export interface BrexExpense {
   updated_at?: string;
   payment_status?: string | null;
   merchant?: { raw_descriptor?: string; mcc?: string } | null;
+  /** What Brex billed: $0 on a decline. */
   billing_amount?: Money | null;
   usd_equivalent_amount?: Money | null;
+  /** What the merchant tried to charge, in the card's currency (purchased) and the merchant's (original). */
+  purchased_amount?: Money | null;
+  original_amount?: Money | null;
+  /** With expand[]=payment: the card it was tried on and, for a decline, why (e.g. EXCEEDED_BUDGET_LIMIT). */
+  payment?: { paymentInstrument?: { type?: string | null; id?: string | null } | null; status_reason?: string | null } | null;
 }
 
 const isUsd = (m: Money | null | undefined) => (m?.currency ?? "USD").toUpperCase() === "USD";
@@ -123,10 +129,12 @@ export const toBrexFacts = (txs: BrexTransaction[], o: SpendSourceOptions, cards
 /** Active Brex cards with their limits. */
 export const toCards = (cards: BrexCard[]) => ledgerCards(cards.map(ledgerCard));
 
-function pages<T>(ctx: CollectContext<BrexOptions>, path: string, query: Record<string, string>): Promise<T[]> {
+/** Every page of a list. A query value that is a list is sent once per item (`expand[]=a&expand[]=b`). */
+function pages<T>(ctx: CollectContext<BrexOptions>, path: string, query: Record<string, string | string[]>): Promise<T[]> {
   const client = vendorClient({ source: SOURCE, base: API, headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log, maxPages: MAX_PAGES });
   return client.pages<T, string>(path, async (cursor) => {
-    const q = new URLSearchParams({ limit: "100", ...query, ...(cursor ? { cursor } : {}) });
+    const params = Object.entries({ limit: "100", ...query, ...(cursor ? { cursor } : {}) }).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]]));
+    const q = new URLSearchParams(params);
     const res = await client.get(`${path}?${q}`);
     const items = listField<T>(res, "items", SOURCE, path);
     return { items, next: fieldCursor(res, "next_cursor") };
@@ -144,7 +152,7 @@ async function readDeclines(ctx: CollectContext<BrexOptions>): Promise<BrexExpen
     return null;
   }
   const started = Date.now();
-  const query = { "expense_type[]": "CARD", "payment_status[]": "DECLINED", "expand[]": "merchant", purchased_at_start: `${ctx.window.from}T00:00:00` };
+  const query = { "expense_type[]": "CARD", "payment_status[]": "DECLINED", "expand[]": ["merchant", "payment"], purchased_at_start: `${ctx.window.from}T00:00:00` };
   try {
     const expenses = await pages<BrexExpense>(ctx, "/v1/expenses", query);
     ctx.log({ event: "brex_declines_read", from: ctx.window.from, to: ctx.window.to, expenses: expenses.length, ms: Date.now() - started });
@@ -197,6 +205,28 @@ async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput>
   return { records, complete, unreadable: 0 };
 }
 
+/**
+ * What the merchant tried to charge on a declined expense, in USD cents. Brex bills nothing on a decline (billing and USD
+ * equivalent are $0), so the purchased amount comes first, then the merchant's original amount, when either is in USD.
+ */
+function attemptedCents(e: BrexExpense): unknown {
+  const m = [e.purchased_amount, e.original_amount].find((x) => x?.amount != null && isUsd(x)) ?? (e.usd_equivalent_amount?.amount != null ? e.usd_equivalent_amount : isUsd(e.billing_amount) ? e.billing_amount : null);
+  return m?.amount;
+}
+
+/** Brex decline reasons (payment.status_reason) seen on real declines, in plain words. */
+const DECLINE_REASONS: Record<string, string> = {
+  EXCEEDED_BUDGET_LIMIT: "card budget limit reached",
+  CARD_SUSPENDED: "card suspended",
+  INVALID_CVV: "wrong security code (CVV)",
+};
+
+/** A decline reason in plain words: known codes from the table, others lower-cased ("SOME_CODE" -> "some code"); OTHER says nothing. */
+export function declineReason(code: string | null | undefined): string | null {
+  if (!code || code === "OTHER") return null;
+  return DECLINE_REASONS[code] ?? code.toLowerCase().replace(/_/g, " ");
+}
+
 /** Stored Brex records -> the normalized ledger. Only declined expenses are declines. */
 function normalizeBrex(records: RawRecord[]): LedgerRead {
   return {
@@ -206,8 +236,8 @@ function normalizeBrex(records: RawRecord[]): LedgerRead {
     declines: payloads<BrexExpense>(records, BREX_KINDS.expense)
       .filter((e) => e.payment_status === "DECLINED")
       .map((e) => {
-        const m = e.usd_equivalent_amount?.amount != null ? e.usd_equivalent_amount : isUsd(e.billing_amount) ? e.billing_amount : null;
-        return { id: e.id, descriptor: e.merchant?.raw_descriptor || "(unknown merchant)", mcc: e.merchant?.mcc ?? null, usdCents: m?.amount, seenAt: e.purchased_at ?? e.updated_at ?? 0 };
+        const card = e.payment?.paymentInstrument?.type === "CARD" ? (e.payment.paymentInstrument.id ?? null) : null;
+        return { id: e.id, descriptor: e.merchant?.raw_descriptor || "(unknown merchant)", mcc: e.merchant?.mcc ?? null, attemptedUsdCents: attemptedCents(e), reason: declineReason(e.payment?.status_reason), cardId: card, seenAt: e.purchased_at ?? e.updated_at ?? 0 };
       }),
   };
 }

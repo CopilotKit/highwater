@@ -170,4 +170,12 @@ describe("paying an account we can't see on the alerts page", { skip: !URL_ ? "T
     assert.equal(x.status, 200);
     for (const s of ["Pat Example", "••2222 (&quot;Learning&quot;, Pat Example)"]) assert.ok(x.body.includes(s), `an admin sees ${s}`);
   });
+
+  it("a card decline in the payments table: the amount tried and the reason for everyone; its card and holder for admins only", async () => {
+    const m = await alertsPage(MEMBER);
+    for (const s of ["$30.94", "card budget limit reached"]) assert.ok(m.body.includes(s), `everyone sees ${s}`);
+    for (const s of ["Robin Example", "4242", "Eng card"]) assert.ok(!m.body.includes(s), `a non-admin's page has no ${s}`);
+    const x = await alertsPage(ADMIN);
+    assert.ok(x.body.includes("••4242 &quot;Eng card&quot; (Robin Example)"), "an admin sees the card and holder");
+  });
 });

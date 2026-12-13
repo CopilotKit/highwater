@@ -568,13 +568,25 @@ export async function countHeldCharges(db: Db, externalIds: string[], fromDay: s
   return r.rows[0]?.n ?? 0;
 }
 
+/**
+ * Store payment events. An event read again takes the new read (a decline first stored with what was billed, $0,
+ * gets the amount the merchant tried to charge, its card and its reason); a row that would not change is not written.
+ * Returns the rows inserted or changed.
+ */
 export async function upsertPaymentEvents(db: Db, connector: string, events: PaymentEventInput[]): Promise<number> {
   let n = 0;
   for (const e of events) {
     const r = await db.query(
-      `insert into payment_event (connector, external_id, vendor, type, amount, currency, card, summary, seen_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9) on conflict (connector, external_id) do nothing`,
-      [connector, e.externalId, e.vendor, e.type, e.amount, e.currency, e.card, e.summary, e.seenAt],
+      `insert into payment_event (connector, external_id, vendor, type, amount, currency, card, card_last4, cardholder, reason, summary, seen_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       on conflict (connector, external_id) do update set vendor = excluded.vendor, type = excluded.type, amount = excluded.amount,
+         currency = excluded.currency, card = excluded.card, card_last4 = excluded.card_last4, cardholder = excluded.cardholder,
+         reason = excluded.reason, summary = excluded.summary, seen_at = excluded.seen_at
+       where (payment_event.vendor, payment_event.type, payment_event.amount, payment_event.currency, payment_event.card, payment_event.card_last4,
+              payment_event.cardholder, payment_event.reason, payment_event.summary, payment_event.seen_at)
+         is distinct from (excluded.vendor, excluded.type, excluded.amount, excluded.currency, excluded.card, excluded.card_last4,
+              excluded.cardholder, excluded.reason, excluded.summary, excluded.seen_at)`,
+      [connector, e.externalId, e.vendor, e.type, e.amount, e.currency, e.card, e.cardLast4 ?? null, e.cardholder ?? null, e.reason ?? null, e.summary, e.seenAt],
     );
     n += r.rowCount ?? 0;
   }
@@ -693,13 +705,17 @@ export interface PaymentEventRow {
   type: string;
   amount: number | null;
   card: string | null;
+  /** Admin only, like the holder. */
+  cardLast4: string | null;
+  cardholder: string | null;
+  reason: string | null;
   summary: string;
   seenAt: Date;
 }
 
-type DbPaymentEvent = { id: number; connector: string; external_id: string; vendor: string; type: string; amount: number | null; card: string | null; summary: string; seen_at: Date };
-const PAYMENT_EVENT_COLS = "id, connector, external_id, vendor, type, amount, card, summary, seen_at";
-const toPaymentEvent = (x: DbPaymentEvent): PaymentEventRow => ({ id: x.id, connector: x.connector, externalId: x.external_id, vendor: x.vendor, type: x.type, amount: x.amount, card: x.card, summary: x.summary, seenAt: x.seen_at });
+type DbPaymentEvent = { id: number; connector: string; external_id: string; vendor: string; type: string; amount: number | null; card: string | null; card_last4: string | null; cardholder: string | null; reason: string | null; summary: string; seen_at: Date };
+const PAYMENT_EVENT_COLS = "id, connector, external_id, vendor, type, amount, card, card_last4, cardholder, reason, summary, seen_at";
+const toPaymentEvent = (x: DbPaymentEvent): PaymentEventRow => ({ id: x.id, connector: x.connector, externalId: x.external_id, vendor: x.vendor, type: x.type, amount: x.amount, card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, reason: x.reason, summary: x.summary, seenAt: x.seen_at });
 
 export async function loadPaymentEvents(db: Db, since: Date): Promise<PaymentEventRow[]> {
   const r = await db.query<DbPaymentEvent>(`select ${PAYMENT_EVENT_COLS} from payment_event where seen_at >= $1 order by seen_at`, [since]);

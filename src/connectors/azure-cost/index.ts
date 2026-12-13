@@ -2,7 +2,7 @@ import { envName, object, record, string } from "../../config/schema.ts";
 import { ConnectorError } from "../../errors.ts";
 import { listField, unexpectedShape } from "../../http.ts";
 import { daySpans } from "../../time.ts";
-import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
+import { bearer, fieldCursor, oauthToken, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, pathKey } from "../facts.ts";
 import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
@@ -89,11 +89,7 @@ async function accessToken(ctx: CollectContext<AzureOptions>): Promise<string> {
   const s = ctx.secrets;
   if (!GUID.test(s.tenant_id_env)) throw new ConnectorError("azure-cost: the tenant id is not a GUID");
   const url = `https://login.microsoftonline.com/${s.tenant_id_env}/oauth2/v2.0/token`;
-  const auth = vendorClient({ source: SOURCE, base: url, fetchImpl: ctx.fetchImpl, log: ctx.log });
-  const body = new URLSearchParams({ grant_type: "client_credentials", client_id: s.client_id_env, client_secret: s.client_secret_env, scope: `${ARM}/.default` }).toString();
-  const tok = (await auth.post(url, body, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, path: "/oauth2/v2.0/token" })) as { access_token?: string };
-  if (!tok.access_token) throw new ConnectorError("azure-cost: no access token returned");
-  return tok.access_token;
+  return oauthToken({ source: SOURCE, url, path: "/oauth2/v2.0/token", form: { grant_type: "client_credentials", client_id: s.client_id_env, client_secret: s.client_secret_env, scope: `${ARM}/.default` }, fetchImpl: ctx.fetchImpl, log: ctx.log });
 }
 
 /** Every row of one subscription for one span (pages by nextLink). */

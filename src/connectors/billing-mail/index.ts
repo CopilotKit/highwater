@@ -1,6 +1,5 @@
 import { boolean, envName, list, number, object, oneOf, optional, regex, string } from "../../config/schema.ts";
-import { ConnectorError } from "../../errors.ts";
-import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
+import { bearer, fieldCursor, oauthToken, vendorClient, type VendorClient } from "../client.ts";
 import { firstAmount, parseAmount } from "../money.ts";
 import { emptyOutput, type CollectContext, type Connector, type PaymentEventInput, type PaymentEventType } from "../types.ts";
 
@@ -108,13 +107,10 @@ export function classify(messages: MailMessage[], rules: MailRule[]): { events: 
   return { events, unparsed };
 }
 
-async function accessToken(ctx: CollectContext<MailOptions>): Promise<string> {
+/** The mailbox owner's refresh token -> an access token (gmail.readonly). */
+function accessToken(ctx: CollectContext<MailOptions>): Promise<string> {
   const s = ctx.secrets;
-  const body = new URLSearchParams({ grant_type: "refresh_token", client_id: s.client_id_env, client_secret: s.client_secret_env, refresh_token: s.refresh_token_env }).toString();
-  const oauth = vendorClient({ source: SOURCE, base: "", fetchImpl: ctx.fetchImpl, log: ctx.log });
-  const res = (await oauth.post(TOKEN_URL, body, { headers: { "Content-Type": "application/x-www-form-urlencoded" } })) as { access_token?: string };
-  if (!res.access_token) throw new ConnectorError("billing-mail: no access token returned");
-  return res.access_token;
+  return oauthToken({ source: SOURCE, url: TOKEN_URL, form: { grant_type: "refresh_token", client_id: s.client_id_env, client_secret: s.client_secret_env, refresh_token: s.refresh_token_env }, fetchImpl: ctx.fetchImpl, log: ctx.log });
 }
 
 interface GmailMessage {

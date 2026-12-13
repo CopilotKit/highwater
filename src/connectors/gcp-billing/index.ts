@@ -3,7 +3,7 @@ import { envName, list, object, optional, string } from "../../config/schema.ts"
 import { ConnectorError } from "../../errors.ts";
 import { listField } from "../../http.ts";
 import { daySpans } from "../../time.ts";
-import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
+import { bearer, fieldCursor, oauthToken, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, pathKey } from "../facts.ts";
 import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
@@ -118,11 +118,7 @@ async function accessToken(ctx: CollectContext<GcpOptions>, sa: Required<Service
   const now = Math.floor(ctx.now.getTime() / 1000);
   const key = await importPKCS8(sa.private_key, "RS256");
   const assertion = await new SignJWT({ scope: SCOPE }).setProtectedHeader({ alg: "RS256", typ: "JWT" }).setIssuer(sa.client_email).setAudience(TOKEN_URL).setIssuedAt(now).setExpirationTime(now + 3600).sign(key);
-  const auth = vendorClient({ source: SOURCE, base: TOKEN_URL, fetchImpl: ctx.fetchImpl, log: ctx.log });
-  const body = new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString();
-  const tok = (await auth.post(TOKEN_URL, body, { headers: { "Content-Type": "application/x-www-form-urlencoded" }, path: "/token" })) as { access_token?: string };
-  if (!tok.access_token) throw new ConnectorError("gcp-billing: no access token returned");
-  return tok.access_token;
+  return oauthToken({ source: SOURCE, url: TOKEN_URL, form: { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }, fetchImpl: ctx.fetchImpl, log: ctx.log });
 }
 
 /** Every row of one table for one span: the query, then its result pages (a job that is still running is polled). */

@@ -1335,7 +1335,7 @@ export interface AlertsV2 {
   /** Open and acknowledged "paying an account we can't see" alerts, under their own heading. */
   unseen: UnseenLine[];
   owners: Map<string, string>;
-  tiles: { open: number; byLevel: { level: LevelValue; n: number }[]; failing: number; outstanding: number; cardsNear: number; cardsAll: number; sourcesOk: number; sourcesAll: number; stale: number; never: number };
+  tiles: { open: number; byLevel: { level: LevelValue; n: number }[]; failing: number; outstanding: number; unknownAmounts: number; cardsNear: number; cardsAll: number; sourcesOk: number; sourcesAll: number; stale: number; never: number };
   budgets: BudgetLine[];
   sources: SourceFreshness[];
   payments: PaymentProblem[];
@@ -1409,7 +1409,9 @@ export function alertsV2(c: Ctx, tab: AlertTab, admin = false): AlertsV2 {
       open: live.length,
       byLevel: levels.map((level) => ({ level, n: live.filter((a) => a.level === level).length })),
       failing: failing.length,
+      // Known amounts only: a failing payment of unknown amount is counted apart, never added as $0.
       outstanding: failing.reduce((t, p) => t + (p.amount ?? 0), 0),
+      unknownAmounts: failing.filter((p) => p.amount == null).length,
       cardsNear: cards.filter((k) => k.used != null && k.used >= 0.9).length,
       cardsAll: cards.length,
       sourcesOk: c.fresh.filter((f) => f.ok).length,

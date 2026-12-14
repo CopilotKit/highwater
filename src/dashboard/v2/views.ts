@@ -656,6 +656,13 @@ function sourceStatus(s: SourceFreshness): Html {
   return st(s.hoursAgo != null && s.hoursAgo >= s.maxLagHours * 2 ? "crit" : "warn", `Stale ${Math.round(s.hoursAgo ?? 0)} h${s.lastError ? ` · ${s.lastError}` : ""}`);
 }
 
+/** What the failing payments owe: the sum of the known amounts, and how many amounts are unknown (never added as $0). */
+function owedLine(t: AlertsV2["tiles"]): string {
+  const known = t.failing - t.unknownAmounts;
+  const parts = [...(known ? [`about ${compactUsd(t.outstanding)} outstanding`] : []), ...(t.unknownAmounts ? [`${t.unknownAmounts} amount${t.unknownAmounts === 1 ? "" : "s"} unknown`] : [])];
+  return parts.join(" · ");
+}
+
 export function alertsV2View(m: AlertsV2, k: ViewClock): Html {
   const { cal } = m;
   const t = m.tiles;
@@ -711,7 +718,7 @@ const budgets = m.budgets.length
 <div class="filters">${seg((["open", "acknowledged", "closed"] as const).map((tab) => ({ label: `${TAB_LABEL[tab]} (${m.counts[tab]})`, href: tab === "open" ? "/alerts" : `/alerts?state=${tab}`, on: tab === m.tab })))}${seg([{ label: "All owners", on: true }, { label: "Mine", soon: true }])}${notYet("Mine")}<span class="fresh">${route}</span></div>
 <div class="row c4">
 ${tile("Open spend alerts", String(t.open), byLevel || "none open")}
-${tile("Payments failing or past due", String(t.failing), t.failing ? `about ${compactUsd(t.outstanding)} outstanding` : "every bill paid")}
+${tile("Payments failing or past due", String(t.failing), t.failing ? owedLine(t) : "every bill paid")}
 ${tile("Cards at 90% or more", String(t.cardsNear), `of ${t.cardsAll} card${t.cardsAll === 1 ? "" : "s"}`)}
 ${tile("Sources reporting on time", `${t.sourcesOk} of ${t.sourcesAll}`, `${t.stale} stale · ${t.never} not connected`)}
 </div>

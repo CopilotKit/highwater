@@ -225,7 +225,10 @@ async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput>
 /**
  * What the merchant tried to charge on a declined expense, in USD cents. Brex bills nothing on a decline (billing and USD
  * equivalent are $0), so neither of those is what was tried. Each amount is read by parseBrexMoney.
- * - The purchased amount, when it reads: $0.00 here is a card check (evaluate.ts isZeroDecline).
+ * - The purchased amount, when it reads and is not $0.00.
+ * - A $0.00 purchased amount when there is no original amount, or the original amount is 0 in any currency: a card
+ *   check (evaluate.ts isZeroDecline). A non-zero original amount (any currency, readable or not) says more was tried,
+ *   so the decline is not a card check: the rules below then apply.
  * - Else the merchant's original amount, when it reads and is not $0.00: it can raise a decline's level, never silence
  *   it. So a non-USD or unreadable purchase falls back to a usable original amount, and is never a card check.
  * - Else unknown: the decline alerts as CRITICAL. A USD amount that is there but does not read is passed on as it is,
@@ -234,7 +237,7 @@ async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput>
  */
 export function attemptedCents(e: BrexExpense): unknown {
   const purchased = parseBrexMoney(e.purchased_amount);
-  if (purchased != null) return purchased;
+  if (purchased != null && (purchased > 0 || e.original_amount?.amount == null || parseCents(e.original_amount.amount) === 0)) return purchased;
   const original = parseBrexMoney(e.original_amount);
   if (original != null && original > 0) return original;
   return [e.purchased_amount, e.original_amount].find((m) => m?.amount != null && isUsd(m) && parseBrexMoney(m) == null)?.amount ?? null;

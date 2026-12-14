@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseConfig } from "../src/config/index.ts";
 import { alertsV2, context, serviceV2 } from "../src/dashboard/v2/model.ts";
+import { alertsV2View } from "../src/dashboard/v2/views.ts";
 import { attemptedCents, parseBrexMoney } from "../src/connectors/brex/index.ts";
 import { parseCents } from "../src/connectors/money.ts";
 import type { ContributorRow, FactRow, PaymentEventRow, ServiceRow } from "../src/db.ts";
@@ -554,6 +555,29 @@ describe("Brex money, strictly: parseCents, parseBrexMoney and attemptedCents by
   });
 });
 
+describe("a $0.00 purchased amount is a card check only when no original amount says more was tried (attemptedCents)", () => {
+  const usd = (amount: unknown, currency: string | null = "USD") => ({ amount, currency });
+  const tried = (purchased: unknown, original?: unknown) => attemptedCents({ id: "exp_t", purchased_amount: purchased, ...(original !== undefined ? { original_amount: original } : {}) } as never);
+
+  it("a non-zero USD original amount is what was tried, not a $0.00 card check", () => {
+    assert.equal(tried(usd(0), usd(9900)), 9900);
+    assert.equal(tried(usd(0, ""), usd(4200, null)), 4200);
+  });
+
+  it("a non-zero original amount that does not read as USD makes the amount unknown (critical), never a card check", () => {
+    assert.equal(tried(usd(0), usd(5000, "EUR")), null);
+    assert.equal(tried(usd(0), usd("n/a")), "n/a");
+    assert.equal(tried(usd(0), usd(-500)), -500);
+  });
+
+  it("with no original amount, or a $0.00 one in any currency, a $0.00 purchase is still a card check", () => {
+    assert.equal(tried(usd(0)), 0);
+    assert.equal(tried(usd(0), usd(0)), 0);
+    assert.equal(tried(usd(0), usd(0, "EUR")), 0);
+    assert.equal(tried(usd(0), { amount: null, currency: "USD" }), 0);
+  });
+});
+
 describe("Brex declines: strict amounts through the derive, and the unknown ones logged by id", () => {
   const BREX = CONFIG.connectors.find((k) => k.id === "brex")!;
   const expense = (id: string, purchased: unknown, original?: unknown) => ({ id, purchased_at: "2026-12-14T03:40:00Z", payment_status: "DECLINED", merchant: { raw_descriptor: "EXAMPLE*STORE" }, billing_amount: { amount: 0, currency: "USD" }, purchased_amount: purchased, ...(original !== undefined ? { original_amount: original } : {}) });
@@ -585,6 +609,12 @@ describe("Brex declines: strict amounts through the derive, and the unknown ones
     assert.deepEqual(read({ amount: "n/a", currency: "USD" }, { amount: 4200, currency: "USD" }), [42, true]);
     assert.deepEqual(read({ amount: -500, currency: "USD" }, { amount: 4200, currency: "USD" }), [42, true]);
     assert.deepEqual(read({ amount: "n/a", currency: "USD" }, { amount: 0, currency: "USD" }), [null, false]);
+  });
+
+  it("a $0.00 purchase with a non-zero original amount is a decline of that amount or of unknown amount, not a card check", () => {
+    assert.deepEqual(read({ amount: 0, currency: "USD" }, { amount: 9900, currency: "USD" }), [99, true]);
+    assert.deepEqual(read({ amount: 0, currency: "USD" }, { amount: 5000, currency: "EUR" }), [null, false]);
+    assert.deepEqual(read({ amount: 0, currency: "USD" }, { amount: 0, currency: "USD" }), [0, true]);
   });
 
   it("each decline of unknown amount is logged with its expense id and why", () => {
@@ -627,5 +657,32 @@ describe("the dashboard's payment problems leave a card check out themselves (mo
     const m = alertsV2(c, "open");
     assert.deepEqual(m.payments.map((p) => p.event.externalId).sort(), ["decline:expense_legacy", "decline:real"]);
     assert.equal(m.payments.find((p) => p.event.externalId === "decline:expense_legacy")?.amount, null, "a billed $0.00 is shown as unknown, not $0.00");
+  });
+});
+
+describe("the dashboard's payments-failing tile does not add an unknown amount as $0 (model.ts tiles.outstanding)", () => {
+  const page = (events: PaymentEventRow[]) => {
+    const c = context(CONFIG, { read: { services: SERVICES, contributors: CONTRIBUTORS, facts: FACTS }, alerts: [], events, cards: [], fresh: [], coverage: new Map([["brex", "2026-09-01"]]), profiles: new Map() }, NOW);
+    const m = alertsV2(c, "open");
+    return { m, shown: String(alertsV2View(m, { now: NOW, timeZone: CONFIG.org.time_zone, url: new URL("http://x/alerts") })) };
+  };
+  /** A critical decline of a known amount ($250 tried), and a stored ledger decline whose $500 is not what was tried (`attempted` null). */
+  const BIG = decline(51, "decline:big", "2026-12-14T03:40:00Z", 250, "EXAMPLE*SUITE");
+  const STORED = decline(3002, "decline:expense_stored", "2026-12-14T03:40:00Z", 500, "docusign", null, null);
+
+  it("sums only the known amounts and counts the unknown ones apart", () => {
+    const { m, shown } = page([BIG, STORED]);
+    assert.equal(m.tiles.failing, 2);
+    assert.equal(m.tiles.outstanding, 250, "the stored $500 is not what was tried: not added");
+    assert.equal(m.tiles.unknownAmounts, 1);
+    assert.match(shown, /about \$250 outstanding · 1 amount unknown/);
+  });
+
+  it("with only unknown amounts the tile says so, not 'about $0 outstanding'", () => {
+    const { m, shown } = page([LEGACY]);
+    assert.equal(m.tiles.failing, 1);
+    assert.equal(m.tiles.unknownAmounts, 1);
+    assert.doesNotMatch(shown, /about \$0 outstanding/);
+    assert.match(shown, /1 amount unknown/);
   });
 });

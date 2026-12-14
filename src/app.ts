@@ -97,11 +97,11 @@ export function runStart(cmd: string, config: SpendConfig, env: Env, live: boole
 }
 
 /**
- * One `connector_experimental` log line per enabled connector that is experimental (describe.experimental), for the
- * start of a collect: the connector id, its type and why.
+ * One `connector_experimental` log line per enabled connector that is experimental (describe.experimental) and that
+ * this collect reads (in `only`, from collect --only, when given), for the start of a collect: the id, type and why.
  */
-export function experimentalNotices(config: Pick<SpendConfig, "connectors">): Record<string, unknown>[] {
-  return config.connectors.filter((k) => k.enabled && k.connector.describe.experimental).map((k) => ({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental }));
+export function experimentalNotices(config: Pick<SpendConfig, "connectors">, only?: string[]): Record<string, unknown>[] {
+  return config.connectors.filter((k) => k.enabled && k.connector.describe.experimental && (!only || only.includes(k.id))).map((k) => ({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental }));
 }
 
 export async function runApp(o: AppOptions): Promise<AppSummary> {

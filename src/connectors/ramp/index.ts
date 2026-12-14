@@ -107,6 +107,15 @@ export const RAMP_KINDS = { settled: "ramp.settled", unsettled: "ramp.unsettled"
 
 const isUsd = (m: SignedAmount | null | undefined) => (m?.currency ?? "").trim().toUpperCase() === "USD";
 const day = (s: string | null | undefined) => s?.slice(0, 10) || null;
+/**
+ * The UTC day of a Ramp time, the basis of the read bounds (from_date and to_date end in Z), so a swipe is stored on a day
+ * inside the window exactly when the read lists it. A time with no offset is taken as UTC; an unreadable one is null.
+ */
+const utcDay = (s: string | null | undefined): string | null => {
+  if (!s || !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) return day(s);
+  const ms = Date.parse(s);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString().slice(0, 10);
+};
 const fullName = (p: { first_name?: string | null; last_name?: string | null }) => [p.first_name, p.last_name].filter(Boolean).join(" ");
 
 /** The settlement day of a settled transaction (else its accounting day); null when it has not settled. */
@@ -184,10 +193,17 @@ export function declinedCents(t: RampTransaction): unknown {
   return entity && isUsd(entity) && typeof entity.value === "number" && entity.value > 0 ? entity.value : null;
 }
 
-/** A declined refund or credit (a negative declined amount): money back to the business was declined, not a payment by it. */
+/**
+ * A declined refund or credit: money back to the business was declined, not a payment by it. A negative USD declined
+ * amount; or, with no USD declined amount, a negative USD entity amount.
+ */
 export function isDeclinedRefund(t: RampTransaction): boolean {
+  if (t.state !== "DECLINED") return false;
   const cents = declinedCents(t);
-  return t.state === "DECLINED" && typeof cents === "number" && cents < 0;
+  if (typeof cents === "number") return cents < 0;
+  const declined = t.decline_details?.declined_amount;
+  const entity = t.entity_amount;
+  return !(declined?.value != null && isUsd(declined)) && !!entity && isUsd(entity) && typeof entity.value === "number" && entity.value < 0;
 }
 
 /** A declined Ramp transaction on the ledger: the amount tried (declinedCents), why, the card, and when it was swiped. */
@@ -207,11 +223,11 @@ export function ledgerDecline(t: RampTransaction): LedgerDecline {
 const isSettled = (t: RampTransaction) => Boolean(t.state && SETTLED.has(t.state));
 
 /**
- * The raw store day of a transaction: a settled one's settlement day, any other's swipe day. null: it cannot be dated (a
+ * The raw store day of a transaction: a settled one's settlement day, any other's swipe day (its UTC day, utcDay). null: it cannot be dated (a
  * settled transaction with no settlement or accounting date, or another with no swipe time), so it is not stored and the
  * read counts it as unreadable.
  */
-export const storedDay = (t: RampTransaction): string | null => (isSettled(t) ? postedDay(t) : day(t.user_transaction_time));
+export const storedDay = (t: RampTransaction): string | null => (isSettled(t) ? postedDay(t) : utcDay(t.user_transaction_time));
 
 /**
  * Stored Ramp records -> the normalized ledger. Cardholders come from /users, and from the transactions themselves

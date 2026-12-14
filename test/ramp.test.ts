@@ -66,7 +66,9 @@ function fakeRamp(o: { host?: string; token?: { status: number; body: unknown }[
       const from = u.searchParams.get("from_date");
       const to = u.searchParams.get("to_date");
       const swiped = (t: Json) => String(t.user_transaction_time ?? "");
-      if (o.transactions) return respond(200, { data: o.transactions.filter((t) => (!from || swiped(t) >= from) && (!to || swiped(t) < to)), page: { next: null } });
+      // Compared as instants, as Ramp does: a swipe with any UTC offset is inside [from_date, to_date) or not.
+      const at = (s: string) => Date.parse(s);
+      if (o.transactions) return respond(200, { data: o.transactions.filter((t) => (!from || at(swiped(t)) >= at(from)) && (!to || at(swiped(t)) < at(to))), page: { next: null } });
       // As Ramp: without state=ALL, declined transactions are not listed; page.next is the query asked with the next start.
       const page = fixture(u.searchParams.get("start") === "ramp-txn-0003" ? "ramp-transactions-2.json" : "ramp-transactions-1.json") as { data: { state: string }[]; page: { next: string | null } };
       if (u.searchParams.get("state") !== "ALL") page.data = page.data.filter((t) => t.state !== "DECLINED");
@@ -366,6 +368,30 @@ describe("Ramp reads that cannot be trusted, and what they cannot date", () => {
     assert.ok(!logs.some((l) => l.event === "ramp_decline_amount_unknown"), "not an unknown amount");
     assert.deepEqual(logs.find((l) => l.event === "ramp_declined_refunds")?.ids, ["t-decref"]);
     assert.equal(logs.find((l) => l.event === "ramp_read")!.declined_refunds, 1);
+  });
+
+  it("decline: a declined credit with only a negative entity amount (no declined amount) is a declined refund, not an unknown CRITICAL", async () => {
+    const t = txn("t-deccredit", { state: "DECLINED", settlement_date: null, accounting_date: null, entity_amount: { currency: "USD", value: -1450 }, decline_details: { declined_amount: null, reason: "OTHER" } });
+    const { out, logs } = await collect(fakeRamp({ transactions: [t] }));
+    assert.deepEqual(out.paymentEvents, [], "not a declined payment");
+    assert.ok(!logs.some((l) => l.event === "ramp_decline_amount_unknown"), "not an unknown amount");
+    assert.deepEqual(logs.find((l) => l.event === "ramp_declined_refunds")?.ids, ["t-deccredit"]);
+    assert.equal(logs.find((l) => l.event === "ramp_read")!.declined_refunds, 1);
+  });
+
+  it("swipe days are UTC days, the basis of from_date and to_date: a non-UTC swipe near the window end is stored on the day the bounds put it", async () => {
+    // to_date is 2026-12-13T00:00:00Z. Late on 2026-12-12 in California is 2026-12-13 in UTC: Ramp leaves it out.
+    // Early on 2026-12-13 east of UTC is still 2026-12-12 in UTC: Ramp lists it.
+    const outside = txn("t-west", { state: "PENDING", settlement_date: null, accounting_date: null, user_transaction_time: "2026-12-12T20:00:00-08:00" });
+    const inside = txn("t-east", { state: "PENDING", settlement_date: null, accounting_date: null, user_transaction_time: "2026-12-13T02:00:00+05:00" });
+    const declined = txn("t-east-dec", { state: "DECLINED", settlement_date: null, accounting_date: null, user_transaction_time: "2026-12-13T03:00:00+05:00", decline_details: { declined_amount: { currency: "USD", value: 5000 }, reason: "AUTHORIZER_CARD_LIMIT" } });
+    const f = fakeRamp({ transactions: [outside, inside, declined] });
+    const out = await ramp.fetch!({ id: "ramp", options: OPTIONS, secrets: SECRETS, window: WINDOW, now: new Date("2026-12-13T06:00:00Z"), fetchImpl: f.fetch, log: () => {} });
+    const unsettled = out.records.filter((r) => r.kind === "ramp.unsettled").map((r) => [r.key, r.day]);
+    assert.deepEqual(unsettled, [["t-east", "2026-12-12"], ["t-east-dec", "2026-12-12"]], "both listed swipes are stored inside the window the read covers, so a later read of that window can delete them");
+    // The one Ramp left out is stored, when a later read lists it, on 2026-12-13: outside this window, so this read never deletes it.
+    const later = await ramp.fetch!({ id: "ramp", options: OPTIONS, secrets: SECRETS, window: { ...WINDOW, to: "2026-12-13" }, now: new Date("2026-12-13T06:00:00Z"), fetchImpl: f.fetch, log: () => {} });
+    assert.deepEqual(later.records.filter((r) => r.key === "t-west").map((r) => r.day), ["2026-12-13"]);
   });
 
   it("decline: a decline with no swipe time is never dated 1970; it is counted and logged as unreadable", async () => {

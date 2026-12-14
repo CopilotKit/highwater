@@ -296,6 +296,9 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
     assert.match(al.body, /Acknowledged \(1\)/);
     assert.match(al.body, /CI runner is 4\.1x its usual day/);
     assert.match(al.body, /card declined: limit reached/);
+    assert.ok(al.body.includes("EXAMPLE*SUITE"), "control: a card decline that tried money is listed");
+    // A $0.00 card check is not a payment problem: not listed (no green "Watch" row among the failures).
+    assert.ok(!al.body.includes("EXAMPLE*CARDCHECK"), "no $0.00 card check among the payment problems");
     assert.match(al.body, /HTTP 503 from the card API/);
     assert.match(al.body, /92%/); // Ops card: 4,600 of 5,000
     assert.match(al.body, /Ops card/); // cards live here, on the payment health page

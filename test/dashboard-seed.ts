@@ -107,6 +107,8 @@ export async function seedDashboard(db: Db, config: SpendConfig, today: string, 
     { externalId: "ev-old", vendor: "Example Old", type: "failed", amount: 1, currency: "USD", card: null, summary: "long ago", seenAt: new Date(now.getTime() - 90 * 86_400_000) },
     // A card decline that names its card's last four and holder (admin only): what the merchant tried, and why.
     { externalId: "ev-4", vendor: "Example Suite", type: "declined", amount: 30.94, currency: "USD", card: "Eng card", cardLast4: "4242", cardholder: "Robin Example", reason: "card budget limit reached", summary: "card declined at EXAMPLE*SUITE", seenAt: new Date(now.getTime() - 3 * 3_600_000) },
+    // A card check: the card ledger says the merchant tried $0.00. Not a failed payment, so not a payment problem.
+    { externalId: "ev-5", vendor: "Example Store", type: "declined", amount: 0, currency: "USD", card: "Eng card", reason: "invalid expiration date", summary: "card declined at EXAMPLE*CARDCHECK", attempted: true, seenAt: new Date(now.getTime() - 2 * 3_600_000) },
   ]);
   await upsertCards(db, "cards", [
     { externalId: "card-ops", name: "Ops card", limit: 5000, available: 400, period: "monthly", currency: "USD" },

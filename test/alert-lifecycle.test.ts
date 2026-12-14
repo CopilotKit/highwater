@@ -3,13 +3,15 @@ import { dirname, join } from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
-import type { FactInput } from "../src/connectors/types.ts";
-import { connect, finishRun, migrate, startRun, syncRegistry, upsertCards, upsertFacts, type Db } from "../src/db.ts";
+import type { FactInput, PaymentEventInput } from "../src/connectors/types.ts";
+import { CARD_CHECK_SQL, connect, finishRun, loadPaymentEventsByScope, migrate, startRun, syncRegistry, upsertCards, upsertFacts, upsertPaymentEvents, type Db } from "../src/db.ts";
 import type { NotionApi } from "../src/notion-http.ts";
 import { LogOutputs, SlackOutputs } from "../src/outputs/sinks.ts";
 import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "../src/spend/alert-store.ts";
-import { TREND_SKIPS_MONTHLY, type AlertRow } from "../src/spend/alerts.ts";
+import { PAYMENT_EVENT_MISSING, SCOPE_UNREGISTERED, TREND_SKIPS_BILLED, ZERO_DECLINE_NOT_FAILED, type AlertRow } from "../src/spend/alerts.ts";
+import { isZeroDecline } from "../src/spend/evaluate.ts";
 import { collectOnce } from "../src/spend/run.ts";
+import { PAYMENT_EVENT_LIMIT, readPaymentEvents } from "../src/dashboard/queries.ts";
 import { addDays } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
@@ -20,7 +22,6 @@ import { refuseUnlessTestDatabase } from "./helpers.ts";
  */
 const URL_ = process.env.TEST_DATABASE_URL;
 const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
-
 
 /** A made-up Notion database id, dashed as Notion shows it (built, so the leak check sees no id shape). */
 const ALERTS_DB = ["ab".repeat(4), "cd".repeat(2), "ef".repeat(2), "01".repeat(2), "23".repeat(6)].join("-");
@@ -299,7 +300,7 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
   });
 });
 
-/** A metered service, a card billed service and an invoice billed service. */
+/** A metered service, a card billed service and an invoice billed service (PAYMENTS_OFF: the same, payment checks off). */
 const BILLED_YAML = `
 version: 1
 org: { name: Example Co, time_zone: America/Los_Angeles }
@@ -316,6 +317,7 @@ outputs:
   digest: { time: "23:59" }
 `;
 const BILLED = parseConfig(BILLED_YAML);
+const PAYMENTS_OFF = parseConfig(`${BILLED_YAML}checks: { payment: { enabled: false } }\n`);
 
 /** The 12:09 AM PST run of Dec 14 (a dry run: nothing is posted). */
 const NOW_14 = new Date("2026-12-14T08:09:00Z");
@@ -392,27 +394,35 @@ describe("trend-skipped alerts close with their reason, on Postgres", { skip: !U
   const charge = (service: string, date: string, amount: number): FactInput => ({ service, date, kind: "usage", basis: "charge", path: [{ kind: "card", id: "c1", name: `${service} card` }], list: amount, discount: 0, net: amount, currency: "USD", quantity: null, unit: null });
 
   it("a card billed service's open spike with no data in the window closes as trend-skipped", async () => {
-    assert.deepEqual(await closedAs(openAlert("spike", "service:railway")), ["closed", TREND_SKIPS_MONTHLY]);
+    assert.deepEqual(await closedAs(openAlert("spike", "service:railway")), ["closed", TREND_SKIPS_BILLED]);
   });
 
   it("an invoice billed service's open spike with no data in the window closes as trend-skipped", async () => {
-    assert.deepEqual(await closedAs(openAlert("spike", "service:vendorx")), ["closed", TREND_SKIPS_MONTHLY]);
+    assert.deepEqual(await closedAs(openAlert("spike", "service:vendorx")), ["closed", TREND_SKIPS_BILLED]);
   });
 
   it("a card billed service's open week-over-week alert, with its charge in the window, closes as trend-skipped", async () => {
     await upsertFacts(db, "brex", "card", [charge("railway", "2026-11-14", 1850), charge("railway", "2026-12-14", 1950)], 2, "2026-12-14");
-    assert.deepEqual(await closedAs(openAlert("week_over_week", "service:railway")), ["closed", TREND_SKIPS_MONTHLY]);
+    assert.deepEqual(await closedAs(openAlert("week_over_week", "service:railway")), ["closed", TREND_SKIPS_BILLED]);
   });
 
   it("a card billed service's contributor's open spike, with its charge in the window, closes as trend-skipped", async () => {
     await upsertFacts(db, "brex", "card", [charge("railway", "2026-11-14", 1850), charge("railway", "2026-12-14", 1950)], 2, "2026-12-14");
     const { rows } = await db.query<{ id: number }>("select id from contributor where service_id = 'railway' and kind = 'card'");
     assert.equal(rows.length, 1, "the charge's card contributor is stored");
-    assert.deepEqual(await closedAs(openAlert("spike", `contributor:railway:card:${rows[0].id}`)), ["closed", TREND_SKIPS_MONTHLY]);
+    assert.deepEqual(await closedAs(openAlert("spike", `contributor:railway:card:${rows[0].id}`)), ["closed", TREND_SKIPS_BILLED]);
   });
 
   it("a metered service's vanished spike is still 'corrected by vendor'", async () => {
     assert.deepEqual(await closedAs(openAlert("spike", "service:ci-runner")), ["closed", "corrected by vendor"]);
+  });
+
+  it("a spike whose key names no registered service closes as such, and the run logs the key", async () => {
+    await saveAlert(db, openAlert("spike", "service:gone"));
+    const { logs } = await dryRun(db);
+    const r = (await loadAlerts(db)).find((x) => x.alertKey === "spike|service:gone|2026-12-14");
+    assert.deepEqual([r?.state, r?.closeReason], ["closed", SCOPE_UNREGISTERED]);
+    assert.deepEqual(logs.filter((l) => l.event === "scope_key_unresolved"), [{ event: "scope_key_unresolved", key: "service:gone" }]);
   });
 
   it("a posted trend-skipped alert produces its CLOSED notice with the reason", async () => {
@@ -420,7 +430,178 @@ describe("trend-skipped alerts close with their reason, on Postgres", { skip: !U
     const { logs, messages } = await dryRun(db);
     const t = logs.find((l) => l.event === "alert_transition" && l.key === "spike|service:railway|2026-12-14");
     assert.equal(t?.notice, "closed", JSON.stringify(t));
-    assert.equal(t?.reason, `closed: ${TREND_SKIPS_MONTHLY}`);
-    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(TREND_SKIPS_MONTHLY)), messages.join("\n"));
+    assert.equal(t?.reason, `closed: ${TREND_SKIPS_BILLED}`);
+    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(TREND_SKIPS_BILLED)), messages.join("\n"));
+  });
+});
+
+/**
+ * An open alert on a decline that tried $0.00 (a card check) closes as one. The decline is looked up by its scope key
+ * (connector and event id) in payment_event, whatever its age and whether or not payment checks run: the alert's evidence
+ * never says it (an alert on a card check was opened by an earlier release, before `attempted`). A $0.00 not known to be
+ * tried (a billed $0 stored before this release and not read since, or a billing email's first dollar figure) is not one.
+ */
+describe("$0.00 decline alerts close with their reason, on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+  });
+  beforeEach(async () => freshBilledDb(db));
+  after(async () => db?.end());
+
+  /** An alert an earlier release opened on Dec 13 for a decline, with the evidence it recorded then (no `attempted`). */
+  const opened = (connector: string, externalId: string, amount: number | null, state: AlertRow["state"] = "open") => ({
+    ...openAlert("payment_failed", `payment:${connector}:${externalId}`, {
+      day: "2026-12-13",
+      evidence: { text: "APPLE.COM/BILL: declined", vendor: "APPLE.COM/BILL", type: "declined", amount, reason: "invalid expiration date", card: null, cardLast4: null, cardholder: null, declining_since: "2026-12-14T03:40:00.000Z" },
+    }),
+    state,
+  });
+  /**
+   * A decline as stored: `attempted` true when the amount is what the merchant tried (a card ledger read by this
+   * release); undefined (stored null) when it is not known: a decline stored before this release, or a billing email.
+   */
+  const seen = (connector: string, externalId: string, amount: number, attempted: boolean | undefined, seenAt = "2026-12-14T03:40:00Z") =>
+    upsertPaymentEvents(db, connector, [{ externalId, vendor: "APPLE.COM/BILL", type: "declined", amount, currency: "USD", card: null, seenAt: new Date(seenAt), summary: "card declined at APPLE.COM/BILL", attempted }]);
+  const after_ = async (a: AlertRow, config = BILLED) => {
+    await saveAlert(db, a);
+    await dryRun(db, config);
+    const r = (await loadAlerts(db)).find((x) => x.alertKey === a.alertKey);
+    return [r?.state, r?.closeReason];
+  };
+
+  it("a $0 card decline's open alert, the decline in the window, closes as a $0 decline", async () => {
+    await seen("brex", "decline:expense_a", 0, true);
+    assert.deepEqual(await after_(opened("brex", "decline:expense_a", 0)), ["closed", ZERO_DECLINE_NOT_FAILED]);
+  });
+
+  it("a $0 card decline's open alert, the decline older than the loaded window, closes as a $0 decline", async () => {
+    await seen("brex", "decline:expense_a", 0, true, "2026-11-01T03:40:00Z");
+    assert.deepEqual(await after_(opened("brex", "decline:expense_a", 0)), ["closed", ZERO_DECLINE_NOT_FAILED]);
+  });
+
+  it("a $0 card decline's open alert closes as a $0 decline when payment checks are off", async () => {
+    await seen("brex", "decline:expense_a", 0, true);
+    assert.deepEqual(await after_(opened("brex", "decline:expense_a", 0), PAYMENTS_OFF), ["closed", ZERO_DECLINE_NOT_FAILED]);
+  });
+
+  it("an acknowledged $0 card decline alert closes as a $0 decline too", async () => {
+    await seen("brex", "decline:expense_a", 0, true);
+    assert.deepEqual(await after_(opened("brex", "decline:expense_a", 0, "acknowledged")), ["closed", ZERO_DECLINE_NOT_FAILED]);
+  });
+
+  it("a posted $0 card decline alert produces its CLOSED notice with the reason", async () => {
+    await seen("brex", "decline:expense_a", 0, true);
+    await markSent(db, await saveAlert(db, opened("brex", "decline:expense_a", 0)), 1, "2026-12-13", new Date("2026-12-14T04:08:00Z"));
+    const { logs, messages } = await dryRun(db);
+    const t = logs.find((l) => l.event === "alert_transition" && l.key === "payment_failed|payment:brex:decline:expense_a|2026-12-13");
+    assert.equal(t?.notice, "closed", JSON.stringify(t));
+    assert.equal(t?.reason, `closed: ${ZERO_DECLINE_NOT_FAILED}`);
+    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(ZERO_DECLINE_NOT_FAILED)), messages.join("\n"));
+  });
+
+  it("a decline that tried money, older than the loaded window, closes as resolved (not as a $0 decline)", async () => {
+    await seen("brex", "decline:expense_b", 42, true, "2026-11-01T03:40:00Z");
+    assert.deepEqual(await after_(opened("brex", "decline:expense_b", 42)), ["closed", "resolved"]);
+  });
+
+  it("a decline stored before this release with the billed $0 stays open while in the window, and is not closed as a $0 decline after", async () => {
+    await seen("brex", "decline:expense_old", 0, undefined);
+    assert.deepEqual(await after_(opened("brex", "decline:expense_old", 0)), ["open", null]);
+    await seen("brex", "decline:expense_old", 0, undefined, "2026-11-01T03:40:00Z");
+    assert.deepEqual(await after_(opened("brex", "decline:expense_old", 0)), ["closed", "resolved"]);
+  });
+
+  it("a billing-mail decline read as $0.00 stays open while in the window, and closes as resolved once it ages out", async () => {
+    await seen("billing-mail", "mail-msg-0001", 0, undefined);
+    assert.deepEqual(await after_(opened("billing-mail", "mail-msg-0001", 0)), ["open", null]);
+    // The same decline, now older than the loaded window.
+    await seen("billing-mail", "mail-msg-0001", 0, undefined, "2026-11-01T03:40:00Z");
+    assert.deepEqual(await after_(opened("billing-mail", "mail-msg-0001", 0)), ["closed", "resolved"]);
+  });
+
+  it("an open decline alert whose event is no longer stored closes as such, not 'resolved', and the run logs it", async () => {
+    await saveAlert(db, opened("brex", "decline:expense_gone", 42));
+    const { logs } = await dryRun(db);
+    const r = (await loadAlerts(db)).find((x) => x.alertKey === "payment_failed|payment:brex:decline:expense_gone|2026-12-13");
+    assert.deepEqual([r?.state, r?.closeReason], ["closed", PAYMENT_EVENT_MISSING]);
+    assert.deepEqual(logs.filter((l) => l.event === "payment_alert_event_missing"), [{ event: "payment_alert_event_missing", key: "payment:brex:decline:expense_gone" }]);
+  });
+
+  it("the dashboard's payment list keeps a billed $0.00 stored before this release and a billing email's $0.00: neither is a card check", async () => {
+    await seen("brex", "decline:expense_old", 0, undefined);
+    await seen("billing-mail", "mail-msg-0001", 0, undefined);
+    await seen("brex", "decline:expense_check", 0, true);
+    const shown = await readPaymentEvents(db, new Date("2026-11-14T00:00:00Z"));
+    assert.deepEqual(shown.map((e) => e.externalId).sort(), ["decline:expense_old", "mail-msg-0001"]);
+  });
+
+  it("the dashboard's payment list leaves card checks out before its row limit, so a real decline behind them still shows", async () => {
+    await seen("brex", "decline:expense_real", 42, true, "2026-12-10T12:00:00Z");
+    const checks = Array.from({ length: PAYMENT_EVENT_LIMIT + 5 }, (_, i) => ({ externalId: `decline:expense_check_${i}`, vendor: "APPLE.COM/BILL", type: "declined" as const, amount: 0, currency: "USD", card: null, seenAt: new Date(Date.UTC(2026, 11, 13, 0, i)), summary: "card declined at APPLE.COM/BILL", attempted: true }));
+    await upsertPaymentEvents(db, "brex", checks);
+    const shown = await readPaymentEvents(db, new Date("2026-11-14T00:00:00Z"));
+    assert.deepEqual(shown.map((e) => e.externalId), ["decline:expense_real"]);
+  });
+});
+
+/**
+ * One card-check definition: db.ts CARD_CHECK_SQL (the dashboard's list) and evaluate.ts isZeroDecline (alerts, runs,
+ * levels) agree on every (type, attempted, amount, currency) combination, NULLs included, on real Postgres. And migration
+ * 008's check holds `attempted` true to a USD decline with an amount that is not negative; whole cents are held before
+ * the write (db.ts upsertPaymentEvents), since numeric(18,2) rounds before any check sees the value.
+ */
+describe("the card check: one definition in SQL and TypeScript, and what `attempted` may hold, on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+    await freshBilledDb(db);
+  });
+  after(async () => db?.end());
+
+  it("CARD_CHECK_SQL and isZeroDecline agree on every combination", async () => {
+    const rows: { type: string; attempted: boolean | null; amount: number | null; currency: string | null }[] = [];
+    for (const type of ["declined", "failed", "succeeded"])
+      for (const attempted of [true, false, null])
+        for (const amount of [0, -0, 0.01, 5, -5, null])
+          for (const currency of ["USD", "EUR", null]) rows.push({ type, attempted, amount, currency });
+    const r = await db.query<{ i: number; card_check: boolean | null; kept: boolean }>(
+      `select i, ${CARD_CHECK_SQL} as card_check, coalesce(not ${CARD_CHECK_SQL}, false) as kept
+         from unnest($1::text[], $2::boolean[], $3::numeric[], $4::text[]) with ordinality as t(type, attempted, amount, currency, i) order by i`,
+      [rows.map((x) => x.type), rows.map((x) => x.attempted), rows.map((x) => x.amount), rows.map((x) => x.currency)],
+    );
+    assert.equal(r.rows.length, rows.length);
+    const disagree = rows.filter((x, k) => r.rows[k].card_check !== isZeroDecline(x) || r.rows[k].kept === isZeroDecline(x));
+    assert.deepEqual(disagree, [], "SQL and TypeScript disagree (or SQL yields null, which `not` would drop)");
+    assert.equal(rows.filter((x) => isZeroDecline(x)).length, 6, "control: the card checks are the attempted $0 (and -0) declines, any currency");
+  });
+
+  const event = (externalId: string, o: Partial<PaymentEventInput>): PaymentEventInput => ({ externalId, vendor: "EXAMPLE*STORE", type: "declined", amount: 0, currency: "USD", card: null, seenAt: new Date("2026-12-14T03:40:00Z"), summary: "card declined at EXAMPLE*STORE", attempted: true, ...o });
+  const insert = (e: PaymentEventInput) =>
+    db.query("insert into payment_event (connector, external_id, vendor, type, amount, currency, card, summary, seen_at, attempted) values ('brex', $1, $2, $3, $4, $5, null, $6, $7, $8)", [e.externalId, e.vendor, e.type, e.amount, e.currency, e.summary, e.seenAt, e.attempted ?? null]);
+
+  it("the check refuses `attempted` true on a non-decline, a null amount, a non-USD amount or a negative amount", async () => {
+    for (const [id, o] of [["c-failed", { type: "failed" }], ["c-null", { amount: null }], ["c-eur", { currency: "EUR" }], ["c-nocur", { currency: null }], ["c-neg", { amount: -5 }]] as const) {
+      await assert.rejects(insert(event(id, o as Partial<PaymentEventInput>)), (e: { code?: string; constraint?: string }) => e.code === "23514" && e.constraint === "payment_event_attempted_check", id);
+    }
+    await insert(event("c-ok", {}));
+    await insert(event("c-legacy", { attempted: undefined, amount: -5, currency: null }));
+    await insert(event("c-unknown", { attempted: false, amount: null, currency: null }));
+    assert.equal((await db.query("select count(*)::int as n from payment_event where external_id like 'c-%'")).rows[0].n, 3, "control: valid rows are stored");
+  });
+
+  it("upsertPaymentEvents refuses a fraction of a cent marked attempted before writing any row of the batch", async () => {
+    await assert.rejects(upsertPaymentEvents(db, "brex", [event("f-ok", { amount: 1 }), event("f-frac", { amount: 0.004 })]), /f-frac/);
+    assert.equal((await db.query("select count(*)::int as n from payment_event where external_id like 'f-%'")).rows[0].n, 0);
+    assert.equal(await upsertPaymentEvents(db, "brex", [event("f-ok", { amount: 1 }), event("f-cents", { amount: 0.07 }), event("f-frac-unknown", { amount: 0.004, attempted: false })]), 3);
+  });
+
+  it("loadPaymentEventsByScope finds events by their alert keys, external ids holding ':' included, and nothing else", async () => {
+    await upsertPaymentEvents(db, "brex", [event("decline:s:1", { amount: 3 }), event("decline:s2", { amount: 4 })]);
+    await upsertPaymentEvents(db, "billing-mail", [event("decline:s:1", { attempted: undefined, amount: 9 })]);
+    const got = await loadPaymentEventsByScope(db, ["payment:brex:decline:s:1", "payment:billing-mail:decline:s:1", "payment:brex:nope", "service:brex", "payment:brex"]);
+    assert.deepEqual(got.map((e) => `${e.connector}|${e.externalId}|${e.amount}`).sort(), ["billing-mail|decline:s:1|9", "brex|decline:s:1|3"]);
   });
 });

@@ -3,10 +3,10 @@ import type { CardRow, ContributorRow, FactRow, PaymentEventRow, ServiceRow } fr
 import type { SourceFreshness } from "../../freshness.ts";
 import { actionsFrom, POINT_CHECKS, UNSEEN_CHECK, type AlertRow } from "../../spend/alerts.ts";
 import { median, replaySpike, type DailySeries, type DayEval, type Episode } from "../../spend/checks.ts";
-import { budgetFor, cardUsedShare, isSettled, paymentLevel, type DeclineRule } from "../../spend/evaluate.ts";
+import { budgetFor, cardUsedShare, declineAmount, isSettled, isZeroDecline, paymentLevel, type DeclineRule } from "../../spend/evaluate.ts";
 import { checkName, routeFor } from "../../spend/messages.ts";
 import { isExcludedSource } from "../../spend/exclusions.ts";
-import { buildSeries, contributorOwner, denseDays, keyService, monthProjection, monthToDate, trendChecked, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
+import { buildSeries, contributorKey, contributorOwner, denseDays, keyService, monthProjection, monthToDate, trendChecked, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
 import { unseenAlertText, unseenCardLabel, unseenTitle } from "../../spend/unseen.ts";
 import { localDays, localToday } from "../../local-day.ts";
 import { addDays, addMonths, daysInMonth, fmtDay, monthEnd, monthStart } from "../../time.ts";
@@ -354,6 +354,8 @@ export interface Ctx extends V2Read {
   period: Period;
   /** Each service's chart color, the same on every page, period and basis (serviceColors). */
   colors: Map<string, string>;
+  /** The registered service ids, for keyService over every alert. */
+  serviceIds: ReadonlySet<string>;
 }
 
 /**
@@ -379,7 +381,7 @@ export function context(config: SpendConfig, r: V2Read, now: Date, month?: strin
   for (const f of read.facts) if (!isExcludedSource(f.connector)) seen.set(f.service, (seen.get(f.service) ?? new Set<string>()).add(f.connector));
   const sourcesOf = (svc: ServiceRow) => (svc.primaryConnector ? [svc.primaryConnector] : [...(seen.get(svc.id) ?? [])]);
   const cal = calendar(today, month && months.includes(month) ? month : undefined);
-  return { ...r, read, alerts, coverage, config, today, cal, months, sourcesOf, view, period: periodFor(cal, view.span), colors: serviceColors(read.services, r.profiles), set: buildSeries(config, read.services, read.contributors, read.facts, today) };
+  return { ...r, read, alerts, coverage, config, today, cal, months, sourcesOf, view, period: periodFor(cal, view.span), colors: serviceColors(read.services, r.profiles), serviceIds: new Set(read.services.map((s) => s.id)), set: buildSeries(config, read.services, read.contributors, read.facts, today) };
 }
 
 /**
@@ -413,11 +415,13 @@ const isLive = (a: AlertRow) => a.state === "open" || a.state === "acknowledged"
 const isSpend = (a: AlertRow) => !POINT_CHECKS.has(a.check);
 const worstFirst = (a: AlertRow, b: AlertRow) => b.level - a.level || a.openedOn.localeCompare(b.openedOn) || a.scopeLabel.localeCompare(b.scopeLabel);
 /** Whether an alert is on a service or one of its contributors: the service its scope key names exactly (series.ts keyService). */
-const ofService = (c: Ctx, a: AlertRow, id: string) => keyService(c.read.services, a.scopeKey) === id;
+const ofService = (c: Ctx, a: AlertRow, id: string) => keyService(c.serviceIds, a.scopeKey) === id;
 const personName = (config: SpendConfig, id: string | null) => (id ? (config.people[id]?.name ?? id) : null);
 
 export interface PaymentProblem {
   event: PaymentEventRow;
+  /** The amount shown: for a decline, what the merchant tried (evaluate.ts declineAmount), null when unknown. */
+  amount: number | null;
   settled: boolean;
   /** Failing (critical), watch (a small card decline, warn; a limit notice, urgent), or settled by a later payment (ok). */
   level: LevelValue;
@@ -434,12 +438,13 @@ function cardShown(e: PaymentEventRow, admin: boolean): string | null {
   return `${unseenCardLabel({ card: e.card, cardLast4: e.cardLast4 })} (${e.cardholder ?? "holder unknown"})`;
 }
 
+/** Every payment event but a success and a card check (a decline that tried $0.00, isZeroDecline: not a failed payment). */
 function paymentProblems(events: PaymentEventRow[], rule: DeclineRule, admin: boolean): PaymentProblem[] {
   return events
-    .filter((e) => e.type !== "succeeded")
+    .filter((e) => e.type !== "succeeded" && !isZeroDecline(e))
     .map((event) => {
       const settled = isSettled(event, events);
-      return { event, settled, level: settled ? Level.OK : BAD_PAYMENTS.has(event.type) ? paymentLevel(event, events, rule) : Level.URGENT, card: cardShown(event, admin) };
+      return { event, amount: declineAmount(event), settled, level: settled ? Level.OK : BAD_PAYMENTS.has(event.type) ? paymentLevel(event, events, rule) : Level.URGENT, card: cardShown(event, admin) };
     })
     .sort((a, b) => b.level - a.level || b.event.seenAt.getTime() - a.event.seenAt.getTime());
 }
@@ -475,15 +480,16 @@ function serviceStatus(c: Ctx, svc: ServiceRow): Status {
   return out.sort((a, b) => b.level - a.level)[0] ?? { level: Level.OK, text: "OK" };
 }
 
-/**
- * Days the spike check flags on a series (replayed with people's actions), and the newest episode. None on a card or
- * invoice billed scope: the spike check does not run there (series.ts trendChecked, the rule evaluateTrends uses).
- */
+/** Days the spike check flags on a series (replayed with people's actions), and the newest episode. */
 export interface Spikes {
   flagged: Map<string, DayEval>;
   current: Episode | null;
 }
 
+/**
+ * The spike days and newest episode of a series (the service and contributors pages). None on a card or invoice billed
+ * scope: the spike check does not run there (series.ts trendChecked, the rule evaluateTrends uses).
+ */
 function spikesOf(c: Ctx, x: ScopedSeries | undefined, floor: number): Spikes {
   if (!x || !trendChecked(c.read.services, x.scope)) return { flagged: new Map(), current: null };
   const eps = replaySpike(x.scope, x.series, c.config.checks, floor, actionsFrom(c.alerts).get(`spike|${x.scope.key}`) ?? [], c.today);
@@ -1198,7 +1204,7 @@ export function contributorsV2(c: Ctx, id: string): ContributorsV2 | null {
 
   const budgetOf = (n: ContributorRow) => {
     const pseudo: ScopedSeries = {
-      scope: { key: `contributor:${id}:${n.kind}:${n.id}`, label: n.name, level: "contributor", service: id, category, owner: null, kind: n.kind },
+      scope: { key: contributorKey(id, n.kind, n.id), label: n.name, level: "contributor", service: id, category, owner: null, kind: n.kind },
       series: EMPTY,
       connector: svc.primaryConnector,
       name: n.name,
@@ -1403,7 +1409,7 @@ export function alertsV2(c: Ctx, tab: AlertTab, admin = false): AlertsV2 {
       open: live.length,
       byLevel: levels.map((level) => ({ level, n: live.filter((a) => a.level === level).length })),
       failing: failing.length,
-      outstanding: failing.reduce((t, p) => t + (p.event.amount ?? 0), 0),
+      outstanding: failing.reduce((t, p) => t + (p.amount ?? 0), 0),
       cardsNear: cards.filter((k) => k.used != null && k.used >= 0.9).length,
       cardsAll: cards.length,
       sourcesOk: c.fresh.filter((f) => f.ok).length,

@@ -115,10 +115,15 @@ export interface PlanInput {
   /** Keys of alerts recorded quietly as a new source's history on an earlier run: they stay quiet. */
   quietNewSource?: ReadonlySet<string>;
   /**
-   * Whether spike and week over week no longer check a scope: the service and contributor scopes of card and invoice
-   * billed services (evaluate.ts trendSkipped), for the close reason.
+   * How spike and week over week treat a scope (evaluate.ts trendScope), for the close reason: "skipped" on the service
+   * and contributor scopes of card and invoice billed services, "unresolved" on a key that names no registered service.
    */
-  trendSkipped: (scopeKey: string) => boolean;
+  trendScope: (scopeKey: string) => "checked" | "skipped" | "unresolved";
+  /**
+   * What an open payment alert's own event says (evaluate.ts paymentAlertEvent), for the close reason: a card check, found,
+   * or missing (no stored event has its key); null for any other alert.
+   */
+  paymentEvent: (r: AlertRow) => "card_check" | "found" | "missing" | null;
 }
 
 function evidenceOf(e: Episode): Record<string, unknown> {
@@ -137,13 +142,33 @@ export const MONTH_PACE_REPLACED = "month pace no longer extrapolates monthly bi
  * Close reason of an open spike or week-over-week alert on a service or contributor scope of a card or invoice billed
  * service: those two checks skip them now. Not for month pace or budgets, which still check them.
  */
-export const TREND_SKIPS_MONTHLY = "spike and week over week no longer check card or invoice billed services";
+export const TREND_SKIPS_BILLED = "spike and week over week no longer check card or invoice billed services";
+
+/**
+ * Close reason of an open spike or week-over-week alert whose service or contributor key names no registered service:
+ * nothing can say whether the vendor corrected anything, so it does not say so.
+ */
+export const SCOPE_UNREGISTERED = "its service is no longer registered";
+
+/** Close reason of an open alert on a decline that tried $0.00 (a card check): a decline of nothing is not a failed payment. */
+export const ZERO_DECLINE_NOT_FAILED = "a $0.00 card decline is not a failed payment";
+
+/**
+ * Close reason of an open payment alert whose event is no longer stored: nothing can say whether it was resolved, so it
+ * does not say so.
+ */
+export const PAYMENT_EVENT_MISSING = "its payment event is no longer stored";
 
 /** Why a trend or point alert that nothing produces any more is closed. */
 function vanishedReason(r: AlertRow, i: PlanInput): string {
+  const event = r.check === "payment_failed" ? i.paymentEvent(r) : null;
+  if (event === "card_check") return ZERO_DECLINE_NOT_FAILED;
+  if (event === "missing") return PAYMENT_EVENT_MISSING;
   if (POINT_CHECKS.has(r.check)) return "resolved";
   if (r.check === "month_pace" && r.evidence.billing == null) return MONTH_PACE_REPLACED;
-  if ((r.check === "spike" || r.check === "week_over_week") && i.trendSkipped(r.scopeKey)) return TREND_SKIPS_MONTHLY;
+  const trend = r.check === "spike" || r.check === "week_over_week" ? i.trendScope(r.scopeKey) : null;
+  if (trend === "skipped") return TREND_SKIPS_BILLED;
+  if (trend === "unresolved") return SCOPE_UNREGISTERED;
   return "corrected by vendor";
 }
 

@@ -72,6 +72,16 @@ connectors:
   billing-mail:
     type: billing-mail
     enabled: false
+  # EXPERIMENTAL, needs testers (docs/connectors.md): Mercury debit and credit card charges. A Read Only API token;
+  # environment: sandbox reads the Mercury sandbox with a sandbox token.
+  mercury-cards:
+    type: mercury
+    enabled: false
+    merchants:
+      - { match: "^vercel", service: vercel }
+    # Cardholders by last four or Mercury user id; else the Mercury user; else "unknown (card ••1234)".
+    card_owners: { "4321": Alex Example }
+    auth: { token_env: MERCURY_API_TOKEN, environment: production }
 
 services:
   vercel: { name: Vercel, category: hosting, cost_type: card, primary_connector: cards }

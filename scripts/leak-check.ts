@@ -29,6 +29,8 @@ const SHAPES: { name: string; re: RegExp }[] = [
   // A Gmail message id is 16 lowercase hex digits, starting with 1, holding a letter; fixtures use ids like "mail-msg-0001".
   { name: "Gmail message id", re: /\b1(?=[0-9a-f]*[a-f])[0-9a-f]{15}\b/g },
   { name: "token", re: new RegExp(["gh[pousr]_[A-Za-z0-9]{20,}", "github_pat_[A-Za-z0-9_]{20,}", "xox[abprs]-[A-Za-z0-9-]{10,}", "AKIA[0-9A-Z]{16}", "sk-[A-Za-z0-9]{20,}", "hooks\\.slack\\.com/services/T", "-----BEGIN [A-Z ]*PRIVATE" + " KEY-----"].join("|"), "g") },
+  // Ramp access tokens (ramp_business_tok_..., ramp_user_jwt_...) and client secrets (ramp_sec_...); fixtures use "placeholder-...".
+  { name: "Ramp token", re: new RegExp("ramp_(?:(?:business|user)_(?:tok|jwt)|sec|tok)_" + "[A-Za-z0-9_-]{16,}", "g") },
   // A domain is fake only when one of its whole labels is a reserved name (x.example.com, foo.test), so
   // addresses at latest.com or contest.io are still findings.
   { name: "email at a real domain", re: /\b[\w.+-]+@(?!(?:[\w-]+\.)*(?:example|invalid|test|localhost)(?![\w-]))[\w-]+(\.[\w-]+)+\b/g },

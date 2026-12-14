@@ -400,11 +400,14 @@ export const legend = (items: { name: Part; color: string; tri?: boolean }[]): H
   html`<div class="legend">${items.map((i) => html`<span><i style="background:${i.color}${i.tri ? ";clip-path:polygon(50% 0,100% 100%,0 100%);border-radius:0" : ""}"></i>${i.name}</span>`)}</div>`;
 
 /**
- * The [admin] tag on the label of an admin-only part (the Excluded row, the personal-looking charges, the per-person
- * Claude Code rows), so an admin can tell it apart from what everyone sees. It is text, not color alone. Only an admin's
- * page draws the parts, so only an admin sees it; its style is in ADMIN_CSS. A part everyone sees has none.
+ * The [admin] tag on the label of an admin-only part (the Excluded row; the personal-looking charges, on the overview
+ * and as /personal's own heading; the per-person Claude Code rows; on /alerts, the card and holder columns), so an admin
+ * can tell it apart from what everyone sees. It is text, not color alone. The brackets are for the eye: a screen reader
+ * hears "admin only" (the heading focused after "Mark as company" too). It has no title, so a row's own tooltip (the
+ * Excluded row's breakdown) still shows over it. Only an admin's page draws the parts, so only an admin sees it; its
+ * style is in ADMIN_CSS. A part everyone sees has none.
  */
-export const adminTag: Html = html` <span class="tag adm" title="Only admins see this">[admin]</span>`;
+export const adminTag: Html = html` <span class="tag adm"><span aria-hidden="true">[admin]</span><span class="sr">admin only</span></span>`;
 
 // ---- frame ----
 

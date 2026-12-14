@@ -4,7 +4,7 @@ Each release has a section here. The release workflow uses the section as the Gi
 
 ## Unreleased
 
-- **Admin-only parts say so.** On the dashboard, the label of each part only an admin sees carries a small "[admin]" tag: the Excluded row under Spend by service, the personal-looking charges (on the overview and on /personal), and the per-person column of the Claude Code section. A part everyone sees has no tag, and a non-admin sees neither the parts nor the tag.
+- **Admin-only parts say so.** On the dashboard, these parts only an admin sees carry a small "[admin]" tag on their label: the Excluded row under Spend by service; the personal-looking charges, on the overview and on /personal (its page heading and its section); the per-person column of the Claude Code section; and on /alerts, the Card column of the payment problems (when a card there names its last four or holder) and the Card and What happened columns of the cards paying an account highwater can't see. A part everyone sees has no tag, and a non-admin sees neither the parts nor the tag. A screen reader reads the tag as "admin only", without the brackets, and it does not hide the Excluded row's breakdown tooltip.
 
 ## 0.8.5 (2026-12-14)
 

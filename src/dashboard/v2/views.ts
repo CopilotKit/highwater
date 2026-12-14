@@ -325,13 +325,14 @@ function cardLabel(c: PersonalRow["c"]): string {
 
 /** /personal (admin only): the personal-looking charges of the period on a page of their own. */
 export function personalV2View(a: AdminOverview, covers: Period, k: ViewClock): Html {
-  return html`<h1>Personal-looking charges</h1>
+  return html`<h1>Personal-looking charges${adminTag}</h1>
 ${personalSection(a, dayRange(covers.from, covers.to), k)}`;
 }
 
 /**
  * The admin-only sections at the end of the overview (m.admin is null for anyone else, so none of this is drawn or
- * read for them). The next admin-only section (e.g. per-person Claude Team usage rows) goes here, from AdminOverview.
+ * read for them). The next admin-only overview section goes here, from AdminOverview. (The per-person Claude Code rows
+ * are not here: they are drawn on the Claude Team service page, claudeCodeView, from ClaudeCodeSection.people.)
  */
 export function adminSections(a: AdminOverview, range: string, k: ViewClock): Html {
   return personalSection(a, range, k);
@@ -698,7 +699,7 @@ const budgets = m.budgets.length
     : html`<p class="empty">No sources are enabled.</p>`;
 
   const payments = m.payments.length
-    ? html`<div class="scroll"><table><tr><th>State</th><th>Vendor</th><th>What happened</th><th class="n">Amount</th><th>Card</th><th>Owner</th></tr>${m.payments.map(
+    ? html`<div class="scroll"><table><tr><th>State</th><th>Vendor</th><th>What happened</th><th class="n">Amount</th><th>Card${m.admin && m.payments.some((p) => p.event.cardLast4 || p.event.cardholder) ? adminTag : ""}</th><th>Owner</th></tr>${m.payments.map(
         (p) =>
           html`<tr><td>${st(markOf(p.level), p.settled ? "Settled" : p.level === Level.CRITICAL ? "Failing" : "Watch")}</td><td class="k">${p.event.vendor}</td><td>${cap(p.event.type.replace(/_/g, " "))} ${fmtWhen(p.event.seenAt, k.now, k.timeZone)}<br><small>${p.event.summary}${p.event.reason ? ` · ${p.event.reason}` : ""}${p.settled ? " · settled by a later payment" : ""}</small></td><td class="n">${p.amount == null ? "" : money(p.amount)}</td><td class="muted">${p.card ?? (p.event.cardLast4 || p.event.cardholder ? "shown to admins" : "unknown")}</td><td class="muted">${m.paymentOwner.get(`${p.event.connector}:${p.event.externalId}`) ?? ""}</td></tr>`,
       )}</table></div>`
@@ -711,9 +712,11 @@ const budgets = m.budgets.length
       )}</table></div>`
     : html`<p class="empty">No cards recorded.</p>`;
 
-  // Paying an account we can't see: its own heading. The model leaves out the card and holder for anyone not an admin.
+  // Paying an account we can't see: its own heading. The model leaves out the card and holder for anyone not an admin;
+  // an admin gets both, in the Card column and in the alert's text, so both columns are tagged.
+  const ua = m.admin ? adminTag : "";
   const unseen = m.unseen.length
-    ? html`<div class="scroll"><table><tr><th>Level</th><th>Vendor</th><th>Card</th><th>What happened</th><th class="n">Since</th><th>State</th></tr>${m.unseen.map(
+    ? html`<div class="scroll"><table><tr><th>Level</th><th>Vendor</th><th>Card${ua}</th><th>What happened${ua}</th><th class="n">Since</th><th>State</th></tr>${m.unseen.map(
         (u) => html`<tr><td>${st(markOf(u.level), LEVEL_WORDS[u.level])}</td><td class="k">${u.vendor}</td><td class="muted">${u.card ?? "shown to admins"}</td><td><b>${u.title}</b><br>${u.text}</td><td class="n">${fmtDay(u.openedOn)}</td><td class="muted">${alertState(u.row, cal.today)}</td></tr>`,
       )}</table></div>`
     : html`<p class="empty">No card is paying a vendor account highwater can't see.</p>`;

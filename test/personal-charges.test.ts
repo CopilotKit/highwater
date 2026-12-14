@@ -209,7 +209,7 @@ describe("the overview's personal-looking charges", { skip: !URL_ ? "TEST_DATABA
     const o = await page("/");
     assert.equal(o.status, 200);
     const s = section(o.body);
-    assert.match(s, /<h2>Personal-looking charges, [^<]* <span class="tag adm"[^>]*>\[admin\]<\/span><\/h2>/);
+    assert.match(s, /<h2>Personal-looking charges, [^<]* <span class="tag adm"><span aria-hidden="true">\[admin\]<\/span><span class="sr">admin only<\/span><\/span><\/h2>/);
     const unknown = s.indexOf("<b>unknown (card ••5858)</b>");
     const ada = s.indexOf("<b>Ada Lovelace</b>");
     assert.ok(unknown > 0 && ada > unknown, "unknown ($96.12) above Ada ($76.19)");

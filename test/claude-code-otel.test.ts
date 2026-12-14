@@ -435,16 +435,30 @@ describe("Claude Team page on Postgres, behind the real login", { skip: !URL_ ? 
     assert.deepEqual(logs.map((l) => [l.admin, l.people]), [[true, 2], [false, null]]);
   });
 
-  it("G4: the section is shared, so its heading has no [admin] tag; the per-person column an admin alone gets is tagged", async () => {
-    await seed(100);
-    const { res } = await login(a);
-    const admin = await page(cookieHeader({ [SESSION]: cookiesOf(res)[SESSION] }));
-    assert.match(admin.body, /<h2>Claude Code by person → model, [^<]*<\/h2>/, "the shared heading: no tag");
-    assert.ok(admin.body.includes('<th>Person / model <span class="tag adm" title="Only admins see this">[admin]</span></th>'), "the per-person column's label is tagged");
-    assert.equal(admin.body.split("[admin]").length - 1, 1, "tagged once");
-    const member = await page(await signIn(a, issuer, MEMBER));
-    assert.ok(member.body.includes("<th>Model</th>") && !member.body.includes("[admin]"), "a member: per-model rows, no tag");
-  });
+it("G4: the section is shared, so its heading has no [admin] tag; the per-person column an admin alone gets is tagged, in a full load and the swap fetch", async () => {
+  const TAG = ' <span class="tag adm"><span aria-hidden="true">[admin]</span><span class="sr">admin only</span></span>';
+  const tags = (body: string) => body.split('class="tag adm"').length - 1;
+  const swapped = async (cookie: string) => (await fetch(`${a.url}/service?id=claude-team`, { redirect: "manual", headers: { cookie, "X-Highwater-Swap": "1" } })).text();
+  await seed(100);
+  const { res } = await login(a);
+  const adminCookie = cookieHeader({ [SESSION]: cookiesOf(res)[SESSION] });
+  const memberCookie = await signIn(a, issuer, MEMBER);
+  for (const swap of [false, true]) {
+    const admin = swap ? await swapped(adminCookie) : (await page(adminCookie)).body;
+    assert.match(admin, /<h2>Claude Code by person → model, [^<]*<\/h2>/, `the shared heading: no tag${swap ? " (swap)" : ""}`);
+    assert.ok(admin.includes(`<th>Person / model${TAG}</th>`), `the per-person column's label is tagged${swap ? " (swap)" : ""}`);
+    assert.equal(tags(admin), 1, "tagged once");
+    const member = swap ? await swapped(memberCookie) : (await page(memberCookie)).body;
+    assert.ok(member.includes("<th>Model</th>") && tags(member) === 0 && !member.includes("[admin]"), `a member: per-model rows, no tag${swap ? " (swap)" : ""}`);
+  }
+  // An admin with no reported usage: no table, so no per-person column and no tag.
+  await db.query("delete from reported_usage");
+  for (const swap of [false, true]) {
+    const empty = swap ? await swapped(adminCookie) : (await page(adminCookie)).body;
+    assert.match(empty, /Claude Code by person → model/, "the section is still there");
+    assert.ok(!empty.includes("data-person") && tags(empty) === 0 && !empty.includes("[admin]"), `no usage: no tag${swap ? " (swap)" : ""}`);
+  }
+});
 
   it("G2: when Claude Code reported more than was billed, unattributed is $0 with a note, and it is logged", async () => {
     await seed(25);

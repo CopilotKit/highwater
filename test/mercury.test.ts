@@ -189,6 +189,50 @@ describe("mercury (experimental)", () => {
     assert.ok(!d.held.some((h) => ["txn-example-0101", "txn-example-0102"].includes(h.externalId)));
   });
 
+  it("a card purchase kind with money coming in (the opposite sign) is never booked as spend: a refund with refund evidence, else skipped and counted", async () => {
+    const back = (id: string, over: Record<string, unknown>) => ({ id, amount: 45.0, createdAt: "2026-12-11T10:00:00Z", postedAt: "2026-12-11T12:00:00Z", status: "sent", kind: "debitCardTransaction", counterpartyName: "Vercel", bankDescription: "VERCEL INC.", cardId: "card-example-1001", merchant: null, relatedTransactions: [], ...over });
+    const extra = [
+      back("txn-example-0301", { merchant: { categoryCode: "5734", category: "Software", currency: "USD", amount: 45 } }),
+      back("txn-example-0302", { kind: "creditCardTransaction", relatedTransactions: [{ id: "txn-example-0001", accountId: "acct-example-credit", relationKind: "MerchantRefundToOriginalCharge", amount: -45.0 }] }),
+      back("txn-example-0303", { counterpartyName: "Mercury IO", bankDescription: "ADJUSTMENT" }),
+    ];
+    const { out, logs } = await read({ extra });
+    assert.deepEqual([charge(out.records, "txn-example-0301")?.kind, charge(out.records, "txn-example-0301")?.usd], ["refund", { cents: 4500 }], "a merchant MCC is refund evidence");
+    assert.equal(charge(out.records, "txn-example-0302")?.kind, "refund", "a MerchantRefundToOriginalCharge link is refund evidence");
+    assert.equal(charge(out.records, "txn-example-0303")?.kind, null, "no refund evidence: skipped, never spend");
+    const r = logs.find((l) => l.event === "mercury_read");
+    assert.equal(r?.sign_unexpected, 3);
+    assert.equal(r?.purchases_sign_skipped, 1, "the purchase-kind row with the opposite sign and no refund evidence");
+    const { out: d } = derive(out.records);
+    assert.ok(!d.facts.some((f) => f.date === "2026-12-11" && f.kind === "usage"), JSON.stringify(d.facts.filter((f) => f.date === "2026-12-11")));
+    assert.ok(!d.held.some((h) => h.externalId === "txn-example-0303"));
+  });
+
+  it("users: a changed response shape, a network failure and the page cap fail the read (only 403, 404 and 5xx are read as no users)", async () => {
+    const base = fakeMercury().fetchImpl;
+    const withUsers = (users: FetchLike): FetchLike => async (url, init) => (new URL(url).pathname === "/api/v1/users" ? users(url, init) : base(url, init));
+    const readWith = (fetchImpl: FetchLike) => {
+      const logs: Record<string, unknown>[] = [];
+      const p = mercury.fetch!({ id: "mercury-cards", options: options(), secrets: SECRETS, window: WINDOW, now: new Date("2026-12-12T17:00:00Z"), fetchImpl, log: (m) => logs.push(m) });
+      return { p, logs };
+    };
+    const shape = readWith(withUsers(async () => respond(200, { members: [] })));
+    await assert.rejects(shape.p, (e: unknown) => e instanceof ApiError && e.status === 200 && /unexpected response shape/.test(e.message));
+    assert.ok(!shape.logs.some((l) => l.event === "mercury_users_unreadable"));
+    const network = readWith(withUsers(async () => {
+      throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    }));
+    await assert.rejects(network.p, (e: unknown) => e instanceof ApiError && e.status === null);
+    assert.ok(!network.logs.some((l) => l.event === "mercury_users_unreadable"));
+    let n = 0;
+    const cap = readWith(withUsers(async () => respond(200, { users: [{ userId: `user-example-${++n}`, firstName: "A", lastName: "B" }], page: { nextPage: `user-example-${n}` } })));
+    await assert.rejects(cap.p, (e: unknown) => e instanceof ApiError && /more than \d+ pages/.test(e.message));
+    assert.ok(!cap.logs.some((l) => l.event === "mercury_users_unreadable"));
+    const down = readWith(withUsers(async () => respond(503, {})));
+    await assert.doesNotReject(down.p);
+    assert.ok(down.logs.some((l) => l.event === "mercury_users_unreadable" && l.status === 503));
+  });
+
   it("a missing amount and a fraction of a cent are unreadable (invalid_amounts), never non-USD or rounded", async () => {
     const usage = (id: string, amount: unknown) => ({ id, amount, createdAt: "2026-12-11T10:00:00Z", postedAt: "2026-12-11T12:00:00Z", status: "sent", kind: "debitCardTransaction", counterpartyName: "Vercel", bankDescription: "VERCEL INC.", cardId: "card-example-1001", merchant: { categoryCode: "5734" }, relatedTransactions: [] });
     const { out } = await read({ extra: [usage("txn-example-0201", null), usage("txn-example-0202", -10.005), usage("txn-example-0203", -1.1)] });

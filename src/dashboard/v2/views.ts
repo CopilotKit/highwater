@@ -337,6 +337,10 @@ export function adminSections(a: AdminOverview, range: string, k: ViewClock): Ht
   return personalSection(a, range, k);
 }
 
+/** "2 charges, 1 refund": a refund or credit (a negative amount) is never counted as a charge. */
+const chargeWords = (charges: number, refunds: number): string =>
+  [charges || !refunds ? `${charges} charge${charges === 1 ? "" : "s"}` : "", refunds ? `${refunds} refund${refunds === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ");
+
 /**
  * The [X] that marks one charge as company (client.ts markCompany posts it to dashboard/review.ts). Its tooltip says
  * what it does; its label also names the charge, so a screen reader can tell the rows' buttons apart.
@@ -358,13 +362,15 @@ function personalSection(m: AdminOverview, range: string, k: ViewClock): Html {
     const head =
       r.g === prev
         ? ""
-        : html`<tr class="pgrp"><td colspan="5" class="k"><b>${r.g.holder}</b> <small class="muted">${r.g.charges.length} charge${r.g.charges.length === 1 ? "" : "s"}</small></td><td class="n"><b data-personal-total="${r.g.total.toFixed(2)}">${money(r.g.total)}</b></td>${m.reviews ? html`<td class="pcxc"></td>` : ""}</tr>`;
+        : html`<tr class="pgrp"><td colspan="5" class="k"><b>${r.g.holder}</b> <small class="muted">${chargeWords(r.g.count, r.g.refunds)}</small></td><td class="n"><b data-personal-total="${r.g.total.toFixed(2)}">${money(r.g.total)}</b></td>${m.reviews ? html`<td class="pcxc"></td>` : ""}</tr>`;
     prev = r.g;
-    return html`${head}<tr><td>${fmtDay(r.c.day)}</td><td class="k">${r.c.merchant}</td><td>${cardLabel(r.c)}</td><td>${r.g.known ? r.g.holder : html`<span class="muted">${r.g.holder}</span>`}</td><td><small>${r.c.detail ?? "personal-looking"}</small></td><td class="n">${money(r.c.amount)}</td>${m.reviews ? html`<td class="pcxc">${m.decided.has(r.c.id) ? "" : markCompanyButton(r.c)}</td>` : ""}</tr>`;
+    return html`${head}<tr><td>${fmtDay(r.c.day)}</td><td class="k">${r.c.merchant}</td><td>${cardLabel(r.c)}</td><td>${r.g.known ? r.g.holder : html`<span class="muted">${r.g.holder}</span>`}</td><td><small>${r.c.amount < 0 ? html`<span class="tag">refund</span> ` : ""}${r.c.detail ?? "personal-looking"}</small></td><td class="n">${money(r.c.amount)}</td>${m.reviews ? html`<td class="pcxc">${m.decided.has(r.c.id) ? "" : markCompanyButton(r.c)}</td>` : ""}</tr>`;
   });
   const total = m.personal.reduce((t, g) => t + g.total, 0);
+  const count = m.personal.reduce((t, g) => t + g.count, 0);
+  const refunds = m.personal.reduce((t, g) => t + g.refunds, 0);
   return html`<div class="card" id="pc"><h2>Personal-looking charges, ${range}</h2>
-<p class="sub">Card charges that look personal (drugstores, groceries, barbers, dry cleaning, tobacco, liquor and the like), ${range}, and who holds the card. They are not counted in any total; an allow-list in the config clears business uses${m.reviews ? ", and × marks one charge as company" : ""}.${rows.length ? ` ${rows.length} charge${rows.length === 1 ? "" : "s"}, ${money(total)}.` : ""}</p>
+<p class="sub">Card charges that look personal (drugstores, groceries, barbers, dry cleaning, tobacco, liquor and the like), ${range}, and who holds the card. They are not counted in any total; an allow-list in the config clears business uses${m.reviews ? ", and × marks one charge as company" : ""}.${rows.length ? ` ${chargeWords(count, refunds)}, ${money(total)}.` : ""}</p>
 ${rows.length ? html`${pl.controls}<div class="scroll"><table><tr><th>Date</th><th>Merchant</th><th>Card</th><th>Cardholder</th><th>Why flagged</th><th class="n">Amount</th>${m.reviews ? html`<th class="pcxc"><span class="sr">Mark as company</span></th>` : ""}</tr>${body}</table></div>${pl.toggle}` : html`<p class="empty">No personal-looking charges in ${range}.</p>`}
 ${m.reviewedCount ? html`<p class="sub" data-reviewed="${m.reviewedCount}">${m.reviewedCount} charge${m.reviewedCount === 1 ? "" : "s"} in ${range} reviewed as business (marked as company, or the config's reviewed_charges), not listed here.</p>` : ""}
 </div>`;

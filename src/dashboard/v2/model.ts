@@ -647,21 +647,52 @@ export function adminOverview(period: Period, r: AdminReads): AdminOverview {
   };
 }
 
-/** One cardholder's personal-looking charges. `holder` is "unknown (card ••5858)" when the card has no known holder. */
+/**
+ * One cardholder's personal-looking charges. `holder` is "unknown (card ••5858)" when the card has no known holder.
+ * `charges` holds every row, refunds and credits (negative amounts) too; `count` counts the charges only, `refunds` the rest.
+ */
 export interface PersonalGroup {
   holder: string;
   known: boolean;
   total: number;
+  count: number;
+  refunds: number;
   charges: PersonalCharge[];
 }
 
-/** Charges grouped by cardholder (unknown holders by card), biggest total first, each group oldest charge first. */
+/** A full refund cancels its charge when it posts on or up to this many days after it. */
+const REFUND_WINDOW_DAYS = 30;
+
+/**
+ * The rows less each charge that a full refund cancels, and that refund: same card and merchant, the same amount, the
+ * refund posted on or up to REFUND_WINDOW_DAYS days after the charge. Each refund cancels at most one charge, the latest.
+ */
+function withoutFullRefunds(rows: PersonalCharge[]): PersonalCharge[] {
+  const cents = (n: number) => Math.round(n * 100);
+  const same = (a: PersonalCharge, b: PersonalCharge) => a.card === b.card && a.cardLast4 === b.cardLast4 && a.merchant === b.merchant;
+  const gone = new Set<PersonalCharge>();
+  const refunds = rows.filter((r) => r.amount < 0).sort((a, b) => a.day.localeCompare(b.day));
+  for (const r of refunds) {
+    const charge = rows
+      .filter((c) => c.amount > 0 && !gone.has(c) && same(c, r) && cents(c.amount) === -cents(r.amount) && c.day <= r.day && addDays(c.day, REFUND_WINDOW_DAYS) >= r.day)
+      .sort((a, b) => b.day.localeCompare(a.day))[0];
+    if (charge) gone.add(charge).add(r);
+  }
+  return rows.filter((r) => !gone.has(r));
+}
+
+/**
+ * Charges grouped by cardholder (unknown holders by card), biggest total first, each group oldest charge first. A charge
+ * and its full refund are left out (withoutFullRefunds); a partial refund stays a row and nets its group's total.
+ */
 export function personalByHolder(rows: PersonalCharge[]): PersonalGroup[] {
   const by = new Map<string, PersonalGroup>();
-  for (const r of rows) {
+  for (const r of withoutFullRefunds(rows)) {
     const holder = r.cardholder ?? `unknown (card ••${r.cardLast4 ?? r.card ?? "?"})`;
-    const g = by.get(holder) ?? { holder, known: r.cardholder != null, total: 0, charges: [] };
+    const g = by.get(holder) ?? { holder, known: r.cardholder != null, total: 0, count: 0, refunds: 0, charges: [] };
     g.total += r.amount;
+    if (r.amount < 0) g.refunds++;
+    else g.count++;
     g.charges.push(r);
     by.set(holder, g);
   }

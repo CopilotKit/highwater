@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
-import { heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
+import { experimentalNotices, heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
 import { createWebAuth } from "./auth/index.ts";
 import { checkEnv, checkWebEnv, ConfigError, configPath, isLive, loadConfig, printable, pushConnectors, pushEnvProblem, pushSecrets, webAuthSecrets, type SpendConfig } from "./config/index.ts";
 import { connect, migrate, migrationsDir, type Db } from "./db.ts";
@@ -97,6 +97,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     const issues = checkEnv(config, env).filter((i) => !/connectors\./.test(i.path)); // a connector without its env var fails alone, as a stale source
     if (issues.length) throw new ConfigError(issues);
     jsonLog(runStart("collect", config, env, live));
+    for (const n of experimentalNotices(config)) jsonLog(n);
     return withDb(config, env, async (db) => {
       await migrateLogged(db, env);
       const notionToken = env[config.outputs.notion.token_env]?.trim();

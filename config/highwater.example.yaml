@@ -51,6 +51,15 @@ connectors:
         - { note: offsite groceries, card: "offsite" }
     # Cardholders by last four or Brex user id; else the Brex user (users.readonly); else "unknown (card ••1234)".
     card_owners: { "1234": Alex Example }
+  # EXPERIMENTAL, needs testers (docs/connectors.md): card charges from linked accounts through Plaid. No MCC, so use
+  # `match` rules; no cardholder, so name holders in card_owners by account mask or Plaid account id.
+  plaid-cards:
+    type: plaid
+    enabled: false
+    merchants:
+      - { match: "^vercel", service: vercel }
+    card_owners: { "1001": Alex Example }
+    auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }
   billing-mail:
     type: billing-mail
     enabled: false

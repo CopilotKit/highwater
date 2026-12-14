@@ -11,6 +11,7 @@ import {
   loadFacts,
   loadMonthTotals,
   loadPaymentEvents,
+  loadPaymentEventsByScope,
   loadServices,
   markerNames,
   putMarker,
@@ -33,7 +34,7 @@ import { Level, LEVEL_NAMES, type FetchLike } from "../types.ts";
 import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
 import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { Scope } from "./checks.ts";
-import { cardConditions, evaluateTrends, paymentConditions, staleConditions, type Condition } from "./evaluate.ts";
+import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, staleConditions, trendScope, type Condition } from "./evaluate.ts";
 import { alertRoute, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rederive } from "./derive.ts";
@@ -212,19 +213,36 @@ async function deliver(o: CollectOptions, key: string, channels: string[], text:
 
 /** Marker of a connector's derive version (ConnectorDescription.deriveVersion) whose whole raw coverage was rebuilt. */
 const deriveVersionMarker = (id: string, v: number) => `derive-version#${id}#${v}`;
+/** Marker of one failed try at that rebuild (`#<try>`), counted so a rebuild that keeps failing is given up. */
+const deriveVersionFailedPrefix = (id: string, v: number) => `derive-version-failed#${id}#${v}#`;
+/** Tries at a connector's rebuild, one per run, before it is given up. */
+export const DERIVE_REBUILD_TRIES = 3;
 
 /**
  * A connector whose derive produces something new from records already stored (its deriveVersion went up): rebuild its
- * whole raw coverage once, from the raw store alone (no vendor call), then remember the version.
+ * whole raw coverage once, from the raw store alone (no vendor call), then remember the version. One connector's failed
+ * rebuild is logged (derive_version_rebuild_failed) and never stops the others or the run's alerts, digest and Notion;
+ * the next run tries again, and after DERIVE_REBUILD_TRIES failed runs it is given up (derive_version_rebuild_abandoned,
+ * the version marked done): it does not retry forever. The next reads still re-derive their own days.
  */
 async function rebuildNewDerives(o: CollectOptions): Promise<void> {
   for (const k of o.config.connectors) {
     const v = k.connector.describe.deriveVersion;
     if (!v || !k.enabled || !rawPair(k.connector) || (await getMarker(o.db, deriveVersionMarker(k.id, v)))) continue;
     const t0 = Date.now();
-    const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
-    await putMarker(o.db, deriveVersionMarker(k.id, v));
-    o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: r?.state ?? "skipped", ranges: r?.ranges.length ?? 0, facts: r?.facts ?? 0, revised: r?.revised ?? 0, removed: r?.removed ?? 0, ms: Date.now() - t0 });
+    try {
+      const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
+      await putMarker(o.db, deriveVersionMarker(k.id, v));
+      o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: r?.state ?? "skipped", ranges: r?.ranges.length ?? 0, facts: r?.facts ?? 0, revised: r?.revised ?? 0, removed: r?.removed ?? 0, ms: Date.now() - t0 });
+    } catch (e) {
+      const tries = (await markerNames(o.db, deriveVersionFailedPrefix(k.id, v))).length + 1;
+      await putMarker(o.db, `${deriveVersionFailedPrefix(k.id, v)}${tries}`);
+      o.log({ event: "derive_version_rebuild_failed", connector: k.id, version: v, try: tries, of: DERIVE_REBUILD_TRIES, ...errorFields(e), ms: Date.now() - t0 });
+      if (tries >= DERIVE_REBUILD_TRIES) {
+        await putMarker(o.db, deriveVersionMarker(k.id, v));
+        o.log({ event: "derive_version_rebuild_abandoned", connector: k.id, version: v, tries });
+      }
+    }
   }
 }
 
@@ -284,7 +302,9 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   if (goLive) log({ event: "go_live_decision", live: o.outputs.live, quiet: quiet.size });
   const newSource = await newSourceScopes(o, sources, goLive);
   const quietNewSource = new Set((await markerNames(db, NEW_SOURCE_PREFIX)).map((m) => m.slice(NEW_SOURCE_PREFIX.length, -1)));
-  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource });
+  // Each open payment alert's own event, whatever its age and whether or not payment checks run: its close reason.
+  const alertEvents = await loadPaymentEventsByScope(db, existing.filter((r) => r.check === "payment_failed" && isOpen(r.state)).map((r) => r.scopeKey));
+  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource, trendScope: (k) => trendScope(set, k, log), paymentEvent: (r) => paymentAlertEvent(r, alertEvents, log) });
 
   const ctx: MessageContext = { config, set, todayVendor: today, now };
   let notices = 0;

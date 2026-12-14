@@ -7,7 +7,7 @@ import type { FactInput } from "../src/connectors/types.ts";
 import { finishRun, startRun, syncRegistry, upsertCards, upsertFacts, upsertPaymentEvents, type Db } from "../src/db.ts";
 import { recordAction, saveAlert } from "../src/spend/alert-store.ts";
 import type { AlertRow } from "../src/spend/alerts.ts";
-import { denseDays } from "../src/spend/series.ts";
+import { contributorKey, denseDays } from "../src/spend/series.ts";
 import { addDays } from "../src/time.ts";
 import { Level, type LevelValue } from "../src/types.ts";
 
@@ -91,7 +91,10 @@ export async function seedDashboard(db: Db, config: SpendConfig, today: string, 
     closedOn: null, closeReason: null, actionOn: null, actionBy: null, evidence: { text }, owner: "alex", notionPageId: null, lastSentDay: null,
   });
   await saveAlert(db, alert("spike|service:ci-runner|a", "spike", "service:ci-runner", "CI runner", Level.CRITICAL, addDays(today, -9), "CI runner is 4.1x its usual day"));
-  const ack = await saveAlert(db, alert("new_spender|contributor:ci-runner:repo:api|a", "new_spender", "contributor:ci-runner:repo:api", "CI runner repo api", Level.WARN, addDays(today, -9), "new repo api spent $189"));
+  // A contributor's key holds its row id (series.ts contributorKey), as the collector writes it.
+  const api = (await db.query<{ id: number }>("select id from contributor where service_id = 'ci-runner' and kind = 'repo' and name = 'api'")).rows[0].id;
+  const apiKey = contributorKey("ci-runner", "repo", Number(api));
+  const ack = await saveAlert(db, alert(`new_spender|${apiKey}|a`, "new_spender", apiKey, "CI runner repo api", Level.WARN, addDays(today, -9), "new repo api spent $189"));
   await recordAction(db, ack, "acknowledged", addDays(today, -8), "sam@example.com");
   const closed = await saveAlert(db, alert("month_pace|service:build-cache|a", "month_pace", "service:build-cache", "Build cache", Level.URGENT, addDays(today, -20), "on pace for 140% of last month"));
   await recordAction(db, closed, "closed", addDays(today, -5), "alex@example.com");
@@ -104,6 +107,8 @@ export async function seedDashboard(db: Db, config: SpendConfig, today: string, 
     { externalId: "ev-old", vendor: "Example Old", type: "failed", amount: 1, currency: "USD", card: null, summary: "long ago", seenAt: new Date(now.getTime() - 90 * 86_400_000) },
     // A card decline that names its card's last four and holder (admin only): what the merchant tried, and why.
     { externalId: "ev-4", vendor: "Example Suite", type: "declined", amount: 30.94, currency: "USD", card: "Eng card", cardLast4: "4242", cardholder: "Robin Example", reason: "card budget limit reached", summary: "card declined at EXAMPLE*SUITE", seenAt: new Date(now.getTime() - 3 * 3_600_000) },
+    // A card check: the card ledger says the merchant tried $0.00. Not a failed payment, so not a payment problem.
+    { externalId: "ev-5", vendor: "Example Store", type: "declined", amount: 0, currency: "USD", card: "Eng card", reason: "invalid expiration date", summary: "card declined at EXAMPLE*CARDCHECK", attempted: true, seenAt: new Date(now.getTime() - 2 * 3_600_000) },
   ]);
   await upsertCards(db, "cards", [
     { externalId: "card-ops", name: "Ops card", limit: 5000, available: 400, period: "monthly", currency: "USD" },

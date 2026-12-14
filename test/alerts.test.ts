@@ -47,7 +47,7 @@ function row(over: Partial<AlertRow>): AlertRow {
   };
 }
 
-const base = { conditions: [] as Condition[], todayVendor: "2026-12-12", todayLocal: "2026-12-12", notifyWindowDays: 2, localDayOf: (d: Date) => d.toISOString().slice(0, 10) };
+const base = { conditions: [] as Condition[], todayVendor: "2026-12-12", todayLocal: "2026-12-12", notifyWindowDays: 2, localDayOf: (d: Date) => d.toISOString().slice(0, 10), trendScope: () => "checked" as const, paymentEvent: () => null };
 
 describe("alert life cycle", () => {
   it("posts when a recent alert opens", () => {

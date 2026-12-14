@@ -656,6 +656,13 @@ function sourceStatus(s: SourceFreshness): Html {
   return st(s.hoursAgo != null && s.hoursAgo >= s.maxLagHours * 2 ? "crit" : "warn", `Stale ${Math.round(s.hoursAgo ?? 0)} h${s.lastError ? ` · ${s.lastError}` : ""}`);
 }
 
+/** What the failing payments owe: the sum of the known amounts, and how many amounts are unknown (never added as $0). */
+function owedLine(t: AlertsV2["tiles"]): string {
+  const known = t.failing - t.unknownAmounts;
+  const parts = [...(known ? [`about ${compactUsd(t.outstanding)} outstanding`] : []), ...(t.unknownAmounts ? [`${t.unknownAmounts} amount${t.unknownAmounts === 1 ? "" : "s"} unknown`] : [])];
+  return parts.join(" · ");
+}
+
 export function alertsV2View(m: AlertsV2, k: ViewClock): Html {
   const { cal } = m;
   const t = m.tiles;
@@ -687,7 +694,7 @@ const budgets = m.budgets.length
   const payments = m.payments.length
     ? html`<div class="scroll"><table><tr><th>State</th><th>Vendor</th><th>What happened</th><th class="n">Amount</th><th>Card</th><th>Owner</th></tr>${m.payments.map(
         (p) =>
-          html`<tr><td>${st(markOf(p.level), p.settled ? "Settled" : p.level === Level.CRITICAL ? "Failing" : "Watch")}</td><td class="k">${p.event.vendor}</td><td>${cap(p.event.type.replace(/_/g, " "))} ${fmtWhen(p.event.seenAt, k.now, k.timeZone)}<br><small>${p.event.summary}${p.event.reason ? ` · ${p.event.reason}` : ""}${p.settled ? " · settled by a later payment" : ""}</small></td><td class="n">${p.event.amount == null ? "" : money(p.event.amount)}</td><td class="muted">${p.card ?? (p.event.cardLast4 || p.event.cardholder ? "shown to admins" : "unknown")}</td><td class="muted">${m.paymentOwner.get(`${p.event.connector}:${p.event.externalId}`) ?? ""}</td></tr>`,
+          html`<tr><td>${st(markOf(p.level), p.settled ? "Settled" : p.level === Level.CRITICAL ? "Failing" : "Watch")}</td><td class="k">${p.event.vendor}</td><td>${cap(p.event.type.replace(/_/g, " "))} ${fmtWhen(p.event.seenAt, k.now, k.timeZone)}<br><small>${p.event.summary}${p.event.reason ? ` · ${p.event.reason}` : ""}${p.settled ? " · settled by a later payment" : ""}</small></td><td class="n">${p.amount == null ? "" : money(p.amount)}</td><td class="muted">${p.card ?? (p.event.cardLast4 || p.event.cardholder ? "shown to admins" : "unknown")}</td><td class="muted">${m.paymentOwner.get(`${p.event.connector}:${p.event.externalId}`) ?? ""}</td></tr>`,
       )}</table></div>`
     : html`<p class="empty">No failed, declined or past-due payments in the last 30 days.</p>`;
 
@@ -711,7 +718,7 @@ const budgets = m.budgets.length
 <div class="filters">${seg((["open", "acknowledged", "closed"] as const).map((tab) => ({ label: `${TAB_LABEL[tab]} (${m.counts[tab]})`, href: tab === "open" ? "/alerts" : `/alerts?state=${tab}`, on: tab === m.tab })))}${seg([{ label: "All owners", on: true }, { label: "Mine", soon: true }])}${notYet("Mine")}<span class="fresh">${route}</span></div>
 <div class="row c4">
 ${tile("Open spend alerts", String(t.open), byLevel || "none open")}
-${tile("Payments failing or past due", String(t.failing), t.failing ? `about ${compactUsd(t.outstanding)} outstanding` : "every bill paid")}
+${tile("Payments failing or past due", String(t.failing), t.failing ? owedLine(t) : "every bill paid")}
 ${tile("Cards at 90% or more", String(t.cardsNear), `of ${t.cardsAll} card${t.cardsAll === 1 ? "" : "s"}`)}
 ${tile("Sources reporting on time", `${t.sourcesOk} of ${t.sourcesAll}`, `${t.stale} stale · ${t.never} not connected`)}
 </div>

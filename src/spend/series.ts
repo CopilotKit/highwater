@@ -1,6 +1,7 @@
 import { isExcludedSource } from "./exclusions.ts";
 import type { ContributorRule, SpendConfig } from "../config/index.ts";
 import type { ContributorRow, FactRow, ServiceRow } from "../db.ts";
+import { CONTRIBUTOR_KINDS } from "../taxonomy.ts";
 import { addDays, addMonths, daysBetween, monthStart } from "../time.ts";
 import { billingOf, paceAt, type Billing, type DailySeries, type Scope } from "./checks.ts";
 
@@ -136,7 +137,7 @@ export function buildSeries(config: SpendConfig, services: ServiceRow[], contrib
     const targets: { scope: Scope; connector?: string; name?: string; firstSeen?: string | null }[] = [
       { scope: { key: "company", label: "All spend", level: "company", service: null, category: null, owner: null, kind: null } },
       { scope: { key: `category:${category}`, label: catName.get(category) ?? category, level: "category", service: null, category, owner: null, kind: null } },
-      { scope: { key: `service:${f.service}`, label: svc?.name ?? f.service, level: "service", service: f.service, category, owner: svc?.owner ?? null, kind: null } },
+      { scope: { key: serviceKey(f.service), label: svc?.name ?? f.service, level: "service", service: f.service, category, owner: svc?.owner ?? null, kind: null } },
     ];
     const kinds = svcCfg.get(f.service)?.check_kinds ?? [];
     if (kinds.length) {
@@ -144,7 +145,7 @@ export function buildSeries(config: SpendConfig, services: ServiceRow[], contrib
         if (!kinds.includes(node.kind as (typeof kinds)[number])) continue;
         targets.push({
           scope: {
-            key: `contributor:${f.service}:${node.kind}:${node.id}`,
+            key: contributorKey(f.service, node.kind, node.id),
             label: `${svc?.name ?? f.service} ${node.kind} ${node.name}`,
             level: "contributor",
             service: f.service,
@@ -224,8 +225,39 @@ export function monthProjection(s: DailySeries, day: string, billing: Billing = 
  * How a scope is billed: its service's cost type (card and invoice services are monthly bills). Company and category
  * scopes mix both and are treated as metered (they are not in the default trend scopes).
  */
-export function scopeBilling(services: ServiceRow[], scope: Scope): Billing {
+export function scopeBilling(services: ServiceRow[], scope: Pick<Scope, "service">): Billing {
   return scope.service ? billingOf(services.find((s) => s.id === scope.service)?.costType) : "metered";
+}
+
+/**
+ * Whether spike and week over week check a scope: metered scopes only. A card or invoice service is billed now and then
+ * (usually once a month), so a charge day is never a daily rate (a monthly prepayment against a month of $0 days is not a spike).
+ * evaluateTrends, the dashboard's spike days and the close reason of an open alert (evaluate.ts trendScope) all ask here.
+ */
+export const trendChecked = (services: ServiceRow[], scope: Pick<Scope, "service">): boolean => scopeBilling(services, scope) === "metered";
+
+/** A service's scope key: the format keyService reads back. */
+export const serviceKey = (service: string): string => `service:${service}`;
+
+/** A contributor's scope key: the format keyService reads back. `id` is the contributor's row id (contributor.id, bigserial). */
+export const contributorKey = (service: string, kind: string, id: number): string => `contributor:${service}:${kind}:${id}`;
+
+/**
+ * A contributor scope key split as built: `contributor:<service>:<kind>:<row id>`. The kind is one of CONTRIBUTOR_KINDS
+ * and the row id is digits, so the service is everything between, whatever ":" it holds.
+ */
+const CONTRIBUTOR_KEY = new RegExp(`^contributor:(.+):(?:${CONTRIBUTOR_KINDS.join("|")}):\\d+$`);
+
+/**
+ * The registered service a service or contributor scope key belongs to; null for company and category keys and for a
+ * service not in `services` (the rows, or their ids as a set, for a caller that asks for many keys). The key is split
+ * by its format, then looked up exactly: a service id holding ":" (a connector's `service` option is free text), or one
+ * that is another's id plus ":card", cannot take another's keys.
+ */
+export function keyService(services: readonly ServiceRow[] | ReadonlySet<string>, key: string): string | null {
+  const id = key.startsWith("service:") ? key.slice("service:".length) : CONTRIBUTOR_KEY.exec(key)?.[1];
+  if (id == null) return null;
+  return ("has" in services ? services.has(id) : services.some((s) => s.id === id)) ? id : null;
 }
 
 /** Contributor scopes of one service and kind, ranked by list price over the last `days` days. */

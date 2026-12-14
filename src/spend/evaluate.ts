@@ -1,9 +1,11 @@
 import type { BudgetConfig, SpendConfig } from "../config/index.ts";
+import { LEDGER_DECLINE_PREFIX } from "../connectors/types.ts";
 import type { CardRow, PaymentEventRow, RunInfo } from "../db.ts";
 import { DAY_MS, fmtDay } from "../time.ts";
-import { Level, type LevelValue } from "../types.ts";
+import { Level, type LevelValue, type LogFn } from "../types.ts";
 import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
-import { connectorMatches, globMatch, scopeBilling, topContributors, type ScopedSeries, type SeriesSet } from "./series.ts";
+import { connectorMatches, globMatch, keyService, scopeBilling, topContributors, trendChecked, type ScopedSeries, type SeriesSet } from "./series.ts";
+import type { AlertRow } from "./alerts.ts";
 import { unseenCardLabel } from "./unseen.ts";
 
 /**
@@ -56,9 +58,12 @@ export function evaluateTrends(i: TrendInput): Episode[] {
     const isContributor = s.level === "contributor";
     const budget = budgetFor(config, x);
     if (want.has(s.level) && (!isContributor || trendContributors.has(s.key))) {
-      const floor = isContributor ? c.spike.floor_contributor : c.spike.floor_service;
-      out.push(...replaySpike(s, x.series, c, floor, acts("spike", s), today));
-      out.push(...replayWeekOverWeek(s, x.series, c, today));
+      // Spike and week over week: metered scopes only (series.ts trendChecked). Month pace knows card and invoice bills.
+      if (trendChecked(set.services, s)) {
+        const floor = isContributor ? c.spike.floor_contributor : c.spike.floor_service;
+        out.push(...replaySpike(s, x.series, c, floor, acts("spike", s), today));
+        out.push(...replayWeekOverWeek(s, x.series, c, today));
+      }
       out.push(...replayMonthPace(s, x.series, c, budget?.monthly ?? null, today, scopeBilling(set.services, s)));
     }
     // Budgets apply wherever one is set, whatever the trend scopes.
@@ -68,7 +73,23 @@ export function evaluateTrends(i: TrendInput): Episode[] {
   return out;
 }
 
-/** A condition true right now (not replayed): a failed payment, a card near its limit, a stale source. */
+/**
+ * How spike and week over week treat an open alert's scope, for its close reason, by the scope key (series.ts keyService),
+ * so with or without data in the window, and by the same rule as evaluateTrends (trendChecked):
+ * - "skipped": a service or contributor scope of a card or invoice billed service;
+ * - "unresolved": a service or contributor key that names no registered service (logged, scope_key_unresolved): its
+ *   alert closes as such, never as "corrected by vendor";
+ * - "checked": anything else, company and category scopes included.
+ */
+export function trendScope(set: SeriesSet, scopeKey: string, log?: LogFn): "checked" | "skipped" | "unresolved" {
+  const service = keyService(set.services, scopeKey);
+  if (service != null) return trendChecked(set.services, { service }) ? "checked" : "skipped";
+  if (!/^(service|contributor):/.test(scopeKey)) return "checked";
+  log?.({ event: "scope_key_unresolved", key: scopeKey });
+  return "unresolved";
+}
+
+/** A condition true right now (not replayed): a failed payment, a card near its limit, a stale source, a card paying an account we can't see. */
 export interface Condition {
   check: string;
   scope: Scope;
@@ -105,25 +126,37 @@ export const DEFAULT_DECLINE_RULE: DeclineRule = { decline_critical_at: 100, dec
 const declineRun = (e: PaymentEventRow) => `${e.connector}|${e.vendor}|${e.cardLast4 ?? e.card ?? ""}`;
 
 /**
- * When the run of declines that `e` belongs to began: the first decline from the same merchant on the same card after the
- * vendor's last successful payment before `e`. `e` itself when it starts the run; null when it is not a decline.
+ * When the run of declines that `e` belongs to began: the first decline (not a $0.00 card check, isZeroDecline)
+ * from the same merchant on the same card after the vendor's last successful payment before `e`. `e` itself when it
+ * starts the run; null when it is not a decline.
  */
 export function declineRunStart(e: PaymentEventRow, events: PaymentEventRow[]): Date | null {
   if (e.type !== "declined") return null;
   const paid = Math.max(-Infinity, ...events.filter((x) => x.type === "succeeded" && x.vendor === e.vendor && x.seenAt < e.seenAt).map((x) => x.seenAt.getTime()));
   const run = declineRun(e);
-  const first = Math.min(e.seenAt.getTime(), ...events.filter((x) => x.type === "declined" && declineRun(x) === run && x.seenAt.getTime() > paid && x.seenAt <= e.seenAt).map((x) => x.seenAt.getTime()));
+  const first = Math.min(e.seenAt.getTime(), ...events.filter((x) => x.type === "declined" && !isZeroDecline(x) && declineRun(x) === run && x.seenAt.getTime() > paid && x.seenAt <= e.seenAt).map((x) => x.seenAt.getTime()));
   return new Date(first);
 }
 
 /**
- * A payment problem's level. Failed and past due: CRITICAL. A card decline: CRITICAL at `decline_critical_at` or more (the
- * amount the merchant tried), or when its amount is unknown, or when the same merchant and card have kept declining for
- * more than `decline_repeat_days`; WARN otherwise. Shared with the dashboard.
+ * A decline's amount for its level and text: what the merchant tried. A card ledger's decline (LEDGER_DECLINE_PREFIX)
+ * not marked `attempted` has none known: null, though a decline stored before `attempted` and not read again still
+ * holds the billed $0.00. Any other event's amount as stored (a billing email's first dollar figure).
+ */
+export const declineAmount = (e: Pick<PaymentEventRow, "type" | "externalId" | "amount" | "attempted">): number | null =>
+  e.type === "declined" && e.externalId.startsWith(LEDGER_DECLINE_PREFIX) && e.attempted !== true ? null : e.amount;
+
+/**
+ * A payment problem's level. Any event that is not a decline (failed, past due): CRITICAL; callers pass payment problems
+ * only. A decline that tried $0.00 (isZeroDecline): OK, a card check. Another decline: CRITICAL at `decline_critical_at`
+ * or more (declineAmount: what the merchant tried), or when that amount is unknown, or when the same merchant and card
+ * have kept declining for more than `decline_repeat_days`; WARN otherwise. Shared with the dashboard.
  */
 export function paymentLevel(e: PaymentEventRow, events: PaymentEventRow[], rule: DeclineRule = DEFAULT_DECLINE_RULE): LevelValue {
   if (e.type !== "declined") return Level.CRITICAL;
-  if (e.amount == null || e.amount >= rule.decline_critical_at) return Level.CRITICAL;
+  if (isZeroDecline(e)) return Level.OK;
+  const amount = declineAmount(e);
+  if (amount == null || amount >= rule.decline_critical_at) return Level.CRITICAL;
   const start = declineRunStart(e, events);
   return start && e.seenAt.getTime() - start.getTime() > rule.decline_repeat_days * DAY_MS ? Level.CRITICAL : Level.WARN;
 }
@@ -139,7 +172,39 @@ function declineText(e: PaymentEventRow, start: Date | null, rule: DeclineRule):
   const card = e.cardLast4 || e.card ? ` on card ${unseenCardLabel({ card: e.card, cardLast4: e.cardLast4 })} (${e.cardholder ?? "holder unknown"})` : "";
   const why = e.reason ? ` (${e.reason})` : "";
   const run = start && e.seenAt.getTime() - start.getTime() > rule.decline_repeat_days * DAY_MS ? `. Declining since ${fmtDay(start.toISOString().slice(0, 10))}` : "";
-  return `${e.vendor}: declined${e.amount != null ? ` ${usd(e.amount)}` : ""}${why}${card}${run}. "${e.summary}"`;
+  const amount = declineAmount(e);
+  return `${e.vendor}: declined${amount != null ? ` ${usd(amount)}` : ""}${why}${card}${run}. "${e.summary}"`;
+}
+
+/**
+ * A card check: a decline whose ledger says the merchant tried $0.00 in USD (`attempted`, such as Apple's authorization
+ * of a card on file). Not a failed payment: no alert, no part of a run of declines, not a payment problem on the
+ * dashboard. Only a known $0.00 tried: an unknown or non-USD amount is not $0, nor is a billed $0 (a decline stored
+ * before this release, until it is read again) or a billing email's first dollar figure ("balance $0.00"), none of
+ * which is `attempted`. USD is held by `attempted` itself (Brex parseBrexMoney, migration 008's check): this does not
+ * check `currency` again. The same rule in SQL: db.ts CARD_CHECK_SQL.
+ */
+export const isZeroDecline = (e: Pick<PaymentEventRow, "type" | "amount" | "attempted">) => e.type === "declined" && e.attempted === true && e.amount === 0;
+
+/** A payment event's alert scope key: `payment:<connector id>:<event id>` (db.ts paymentScopeParts reads it back). */
+export const paymentScopeKey = (e: Pick<PaymentEventRow, "connector" | "externalId">) => `payment:${e.connector}:${e.externalId}`;
+
+/**
+ * What an open payment alert's own event says, for its close reason: "card_check" (isZeroDecline), "found" (another
+ * event), or "missing" when no event has its scope key (logged, payment_alert_event_missing: it closes as such, never as
+ * "resolved"); null for an alert that is not a payment alert. By the event as stored now, found among `events`, which
+ * the caller loads by key whatever their age and whether or not payment checks run (db.ts loadPaymentEventsByScope).
+ * Never by the alert's evidence: an alert on a card check was opened by a release before `attempted`, so its evidence
+ * cannot say the $0.00 was tried.
+ */
+export function paymentAlertEvent(r: Pick<AlertRow, "check" | "scopeKey">, events: readonly PaymentEventRow[], log?: LogFn): "card_check" | "found" | "missing" | null {
+  if (r.check !== "payment_failed") return null;
+  const e = events.find((x) => paymentScopeKey(x) === r.scopeKey);
+  if (e == null) {
+    log?.({ event: "payment_alert_event_missing", key: r.scopeKey });
+    return "missing";
+  }
+  return isZeroDecline(e) ? "card_check" : "found";
 }
 
 export function paymentConditions(events: PaymentEventRow[], now: Date, rule: DeclineRule = DEFAULT_DECLINE_RULE, keepDays = 7): Condition[] {
@@ -147,16 +212,16 @@ export function paymentConditions(events: PaymentEventRow[], now: Date, rule: De
   const bad = new Set(["failed", "declined", "past_due"]);
   for (const e of events) {
     if (now.getTime() - e.seenAt.getTime() > keepDays * DAY_MS) continue;
-    if (isSettled(e, events)) continue;
+    if (isSettled(e, events) || isZeroDecline(e)) continue;
     const amount = e.amount != null ? ` ${usd(e.amount)}` : "";
     if (bad.has(e.type)) {
       const start = declineRunStart(e, events);
       out.push({
         check: "payment_failed",
-        scope: pointScope(`payment:${e.connector}:${e.externalId}`, `${e.vendor} payment`),
+        scope: pointScope(paymentScopeKey(e), `${e.vendor} payment`),
         level: paymentLevel(e, events, rule),
         text: e.type === "declined" ? declineText(e, start, rule) : `${e.vendor}: ${e.type.replace("_", " ")}${amount}. "${e.summary}"`,
-        evidence: { vendor: e.vendor, type: e.type, amount: e.amount, ...(e.type === "declined" ? { reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null } : {}) },
+        evidence: { vendor: e.vendor, type: e.type, amount: e.amount, ...(e.type === "declined" ? { attempted: e.attempted ?? null, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null } : {}) },
         since: e.seenAt,
       });
     } else if (e.type === "limit_warning") {

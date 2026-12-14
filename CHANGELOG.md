@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Admin-only parts say so.** On the dashboard, these parts only an admin sees carry a small "[admin]" tag on their label: the Excluded row under Spend by service; the personal-looking charges, on the overview and on /personal (its page heading and its section); the per-person column of the Claude Code section; and on /alerts, the Card column of the payment problems (when a card there names its last four or holder) and the Card and What happened columns of the cards paying an account highwater can't see. A part everyone sees has no tag, and a non-admin sees neither the parts nor the tag. A screen reader reads the tag as "admin only", without the brackets, and it does not hide the Excluded row's breakdown tooltip.
+
 ## 0.8.5 (2026-12-14)
 
 - **Refunds and credits are not charges.** In the dashboard's personal-looking charges, a negative amount is a refund or credit: its row is tagged "refund" and it is counted apart ("2 charges, 1 refund"), in each cardholder's header and in the summary. A charge and its full refund (same card and merchant, the same amount, the refund posted on or up to 30 days after the charge) leave the list, and a cardholder with nothing else left leaves it too. A partial refund, or a refund with no matching charge, stays as a refund row, and the totals still net it. Each refund cancels the earliest charge it can, so every pair that can be matched is. A charge refunded in the next month is listed in neither month (refunds are matched over 30 days around the days shown, up to today). A refund of a charge reviewed as business, full or partial, is not listed either and does not lower the total: a refund on the same card and merchant, posted on or up to 30 days after that charge, and no larger than the part of it not yet refunded (the earliest such charge takes it). A refund row has no [X] ("Mark as company"), and the "reviewed as business" line and the `web_personal` log count charges only (the log also gives `refunds`).

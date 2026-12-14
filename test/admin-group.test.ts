@@ -15,6 +15,9 @@ import { PERSONAL_REASON } from "../src/connectors/spend-source/classify.ts";
 import type { HeldChargeInput } from "../src/connectors/types.ts";
 import { parseConfig } from "../src/config/index.ts";
 import { connect, migrate, upsertHeldCharges, type Db } from "../src/db.ts";
+import { saveAlert } from "../src/spend/alert-store.ts";
+import { UNSEEN_CHECK } from "../src/spend/alerts.ts";
+import { Level } from "../src/types.ts";
 import { localToday } from "../src/local-day.ts";
 import { addDays, isoDay } from "../src/time.ts";
 import { DASH_YAML, seedDashboard } from "./dashboard-seed.ts";
@@ -87,6 +90,9 @@ const ADMIN_MARKERS = [
   "excl",
   "data-excluded",
   "not counted in any total",
+  // The [admin] tag (v2/html.ts adminTag) and its style.
+  'class="tag adm"',
+  ".tag.adm",
 ];
 
 /** The denial page names who is signed in and nothing else: no app chrome, no nav, no data. */
@@ -129,6 +135,12 @@ describe("access over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false
       held("x3", addDays(m1, 4), "CVS/PHARMACY #01234", 9.99, "Grace Hopper"),
       held("x4", m0, "WEWORK", 900, "Ada Lovelace", "coworking and rent"),
     ]);
+    // A card paying a vendor account highwater can't see: its card and holder are admin only on /alerts (SYNTHETIC).
+    await saveAlert(db, {
+      id: null, alertKey: "unseen|unseen:hosting:4242|a", check: UNSEEN_CHECK, scopeKey: "unseen:hosting:4242", scopeLabel: "Example Hosting · card ••4242", level: Level.WARN, peakLevel: Level.WARN, sentLevel: Level.OK,
+      state: "open", openedOn: addDays(today, -2), lastFlaggedOn: today, closedOn: null, closeReason: null, actionOn: null, actionBy: null, owner: null, notionPageId: null, lastSentDay: null,
+      evidence: { vendor: "Example Hosting", service: "hosting", card: "Eng card", cardLast4: "4242", cardholder: "Robin Example", total: 120, since: addDays(today, -2), charges: [{ id: "u1", day: addDays(today, -2), amount: 120 }], paidFor: "credits" },
+    });
     issuer = await fakeIssuer();
     a = await app(issuer, { dbUrl: URL_!, yaml: DASH_YAML, ...lists });
     for (const who of [ADMIN, MEMBER, STRAY_ADMIN, OUTSIDER]) cookies[who] = await signIn(a, issuer, who);
@@ -167,6 +179,51 @@ describe("access over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false
     }
     assert.ok(a.logs.some((l) => l.event === "web_page" && l.path === "/" && l.admin === true));
   });
+
+// The [admin] tag (v2/html.ts adminTag): on the label of each admin-only part, and nowhere else. Its brackets are for
+// the eye only; a screen reader hears "admin only". It has no title of its own (the Excluded row's tooltip wins).
+const TAG = ' <span class="tag adm"><span aria-hidden="true">[admin]</span><span class="sr">admin only</span></span>';
+const tags = (body: string) => body.split('class="tag adm"').length - 1;
+
+it("AT1: an admin's overview and /personal tag each admin-only part's label with [admin], in a full load and the swap fetch", async () => {
+  for (const swap of [false, true]) {
+    const o = await page(ADMIN, "/?span=3", swap);
+    assert.equal(o.status, 200);
+    assert.ok(o.body.includes(`<summary>Excluded${TAG}</summary>`), `the Excluded row's label${swap ? " (swap)" : ""}`);
+    assert.match(o.body, /<tr class="exrow" title="[^"]+">/, "the Excluded row keeps its breakdown tooltip");
+    assert.ok(o.body.includes(`${TAG}</h2>`) && /<h2>Personal-looking charges, [^<]*<span class="tag adm">/.test(o.body), `the personal-looking charges' heading${swap ? " (swap)" : ""}`);
+    assert.equal(tags(o.body), 2, "one tag per admin-only part");
+    const p = await page(ADMIN, "/personal?span=3", swap);
+    assert.ok(p.body.includes(`<h1>Personal-looking charges${TAG}</h1>`), `the /personal page's own heading${swap ? " (swap)" : ""}`);
+    assert.equal(tags(p.body), 2, "the /personal page: its heading and its section");
+  }
+});
+
+it("AT2: the parts every viewer sees carry no tag, for an admin too; on /alerts the admin-only card and holder columns are tagged", async () => {
+  const o = await page(ADMIN, "/?span=3");
+  for (const h of o.body.match(/<h2>.*?<\/h2>/g) ?? []) if (!h.startsWith("<h2>Personal-looking charges")) assert.ok(!h.includes("tag adm"), `shared heading untagged: ${h}`);
+  for (const path of ["/service?id=hosting", "/contributors?service=hosting"]) assert.equal(tags((await page(ADMIN, path)).body), 0, `${path}: nothing admin-only, no tag`);
+  for (const swap of [false, true]) {
+    const al = (await page(ADMIN, "/alerts", swap)).body;
+    assert.ok(al.includes("••4242") && al.includes("Robin Example"), "the admin sees the card and its holder");
+    assert.ok(al.includes(`<th>What happened</th><th class="n">Amount</th><th>Card${TAG}</th>`), `payment problems: the Card column is tagged${swap ? " (swap)" : ""}`);
+    assert.ok(al.includes(`<th>Vendor</th><th>Card${TAG}</th><th>What happened${TAG}</th>`), `paying an account we can't see: the Card and What happened columns are tagged${swap ? " (swap)" : ""}`);
+    assert.equal(tags(al), 3, "and nothing else on /alerts");
+  }
+});
+
+it("AT3: a non-admin sees neither the admin-only parts nor the tag, on any page, in a full load and the swap fetch", async () => {
+  for (const path of [...OVERVIEWS, "/service?id=hosting", "/contributors?service=hosting", "/alerts"]) {
+    for (const swap of [false, true]) {
+      const o = await page(MEMBER, path, swap);
+      assert.equal(o.status, 200, path);
+      assert.equal(tags(o.body), 0, `${path}${swap ? " (swap)" : ""}: no tag`);
+      assert.ok(!o.body.includes("[admin]") && !o.body.includes(".tag.adm"), `${path}${swap ? " (swap)" : ""}: no tag text or style`);
+    }
+  }
+  const al = (await page(MEMBER, "/alerts")).body;
+  assert.ok(al.includes("<th>Card</th>") && al.includes("<th>What happened</th>") && !al.includes("Robin Example"), "a member's /alerts: untagged columns, no card holder");
+});
 
   it("A6: the other pages carry nothing admin-only for a non-admin either", async () => {
     for (const path of ["/service?id=hosting", "/contributors?service=hosting", "/alerts"]) {

@@ -5,7 +5,7 @@ import { addDays, daysInMonth, fmtDay } from "../../time.ts";
 import { Level, type LevelValue } from "../../types.ts";
 import { html, type Html, type Part } from "../html.ts";
 import { weekStart } from "../model.ts";
-import { change, COLORS, columnChart, compactUsd, dayRange, delta, fmtWhen, inlineBar, legend, LEVEL_WORDS, markOf, meter, money, monthTick, notYet, pct, seg, SERIES_COLORS, spark, st, stackedChart, type Column } from "./html.ts";
+import { adminTag, change, COLORS, columnChart, compactUsd, dayRange, delta, fmtWhen, inlineBar, legend, LEVEL_WORDS, markOf, meter, money, monthTick, notYet, pct, seg, SERIES_COLORS, spark, st, stackedChart, type Column } from "./html.ts";
 import type { ClaudeCodeSection, ModelUsage } from "./claude-code.ts";
 import { byValue, changeOf, costSorts, list, type ListSpec, type SortOption } from "../table.ts";
 import { BASES, CAP, cap, defaultGrain, GRAINS, jointGap, kindMany, kindOne, monthFirst, monthName, monthParam, spanMonths, windowName, type AlertsV2, type Basis, type Bucket, type Grain, type MonthCell, type SpendChart, type View, SPANS, type BudgetLine, type Calendar, type ChildLine, type ContributorsV2, type LineItem, type Mover, type OverviewV2, type AdminOverview, type Period, type PersonalGroup, type RootLine, type ServiceLineV2, type ServicePeriod, type ServiceV2, type SourceSplit } from "./model.ts";
@@ -325,13 +325,14 @@ function cardLabel(c: PersonalRow["c"]): string {
 
 /** /personal (admin only): the personal-looking charges of the period on a page of their own. */
 export function personalV2View(a: AdminOverview, covers: Period, k: ViewClock): Html {
-  return html`<h1>Personal-looking charges</h1>
+  return html`<h1>Personal-looking charges${adminTag}</h1>
 ${personalSection(a, dayRange(covers.from, covers.to), k)}`;
 }
 
 /**
  * The admin-only sections at the end of the overview (m.admin is null for anyone else, so none of this is drawn or
- * read for them). The next admin-only section (e.g. per-person Claude Team usage rows) goes here, from AdminOverview.
+ * read for them). The next admin-only overview section goes here, from AdminOverview. (The per-person Claude Code rows
+ * are not here: they are drawn on the Claude Team service page, claudeCodeView, from ClaudeCodeSection.people.)
  */
 export function adminSections(a: AdminOverview, range: string, k: ViewClock): Html {
   return personalSection(a, range, k);
@@ -369,7 +370,7 @@ function personalSection(m: AdminOverview, range: string, k: ViewClock): Html {
   const total = m.personal.reduce((t, g) => t + g.total, 0);
   const count = m.personal.reduce((t, g) => t + g.count, 0);
   const refunds = m.personal.reduce((t, g) => t + g.refunds, 0);
-  return html`<div class="card" id="pc"><h2>Personal-looking charges, ${range}</h2>
+  return html`<div class="card" id="pc"><h2>Personal-looking charges, ${range}${adminTag}</h2>
 <p class="sub">Card charges that look personal (drugstores, groceries, barbers, dry cleaning, tobacco, liquor and the like), ${range}, and who holds the card. They are not counted in any total; an allow-list in the config clears business uses${m.reviews ? ", and × marks one charge as company" : ""}.${rows.length ? ` ${chargeWords(count, refunds)}, ${money(total)}.` : ""}</p>
 ${rows.length ? html`${pl.controls}<div class="scroll"><table><tr><th>Date</th><th>Merchant</th><th>Card</th><th>Cardholder</th><th>Why flagged</th><th class="n">Amount</th>${m.reviews ? html`<th class="pcxc"><span class="sr">Mark as company</span></th>` : ""}</tr>${body}</table></div>${pl.toggle}` : html`<p class="empty">No personal-looking charges in ${range}.</p>`}
 ${m.reviewedCount ? html`<p class="sub" data-reviewed="${m.reviewedCount}">${m.reviewedCount} charge${m.reviewedCount === 1 ? "" : "s"} in ${range} reviewed as business (marked as company, or the config's reviewed_charges), not listed here.</p>` : ""}
@@ -544,7 +545,7 @@ function serviceChartCard(c: SpendChart, name: string, cal: Calendar): Html {
 function excludedRow(x: AdminOverview["excluded"], showBudget: boolean): Html | "" {
   if (!x) return "";
   const hover = x.reasons.map((r) => `${r.reason} ${money(r.total)}: ${r.items.map((i) => `${i.name} ${money(i.total)}`).join(", ")}`).join(" · ");
-  const detail = html`<details class="excl"><summary>Excluded</summary><table class="nw">${x.reasons.map(
+  const detail = html`<details class="excl"><summary>Excluded${adminTag}</summary><table class="nw">${x.reasons.map(
     (r) => html`<tr><td class="k">${r.reason}</td><td class="n">${money(r.total)}</td></tr>${r.items.map((i) => html`<tr class="child"><td class="muted">${i.name}</td><td class="n muted">${money(i.total)}</td></tr>`)}`,
   )}</table></details>`;
   return html`<tr class="exrow" title="${hover}"><td class="k">${detail}<small>not counted in any total · ${x.reasons.length} reason${x.reasons.length === 1 ? "" : "s"}</small></td><td><span class="tag">excluded</span></td><td class="n muted" data-excluded="${x.total.toFixed(2)}">${money(x.total)}</td><td class="n muted">—</td>${x.months.map((t) => html`<td class="n muted">${money(t)}</td>`)}${showBudget ? html`<td></td>` : ""}<td></td></tr>`;
@@ -698,7 +699,7 @@ const budgets = m.budgets.length
     : html`<p class="empty">No sources are enabled.</p>`;
 
   const payments = m.payments.length
-    ? html`<div class="scroll"><table><tr><th>State</th><th>Vendor</th><th>What happened</th><th class="n">Amount</th><th>Card</th><th>Owner</th></tr>${m.payments.map(
+    ? html`<div class="scroll"><table><tr><th>State</th><th>Vendor</th><th>What happened</th><th class="n">Amount</th><th>Card${m.admin && m.payments.some((p) => p.event.cardLast4 || p.event.cardholder) ? adminTag : ""}</th><th>Owner</th></tr>${m.payments.map(
         (p) =>
           html`<tr><td>${st(markOf(p.level), p.settled ? "Settled" : p.level === Level.CRITICAL ? "Failing" : "Watch")}</td><td class="k">${p.event.vendor}</td><td>${cap(p.event.type.replace(/_/g, " "))} ${fmtWhen(p.event.seenAt, k.now, k.timeZone)}<br><small>${p.event.summary}${p.event.reason ? ` · ${p.event.reason}` : ""}${p.settled ? " · settled by a later payment" : ""}</small></td><td class="n">${p.amount == null ? "" : money(p.amount)}</td><td class="muted">${p.card ?? (p.event.cardLast4 || p.event.cardholder ? "shown to admins" : "unknown")}</td><td class="muted">${m.paymentOwner.get(`${p.event.connector}:${p.event.externalId}`) ?? ""}</td></tr>`,
       )}</table></div>`
@@ -711,9 +712,11 @@ const budgets = m.budgets.length
       )}</table></div>`
     : html`<p class="empty">No cards recorded.</p>`;
 
-  // Paying an account we can't see: its own heading. The model leaves out the card and holder for anyone not an admin.
+  // Paying an account we can't see: its own heading. The model leaves out the card and holder for anyone not an admin;
+  // an admin gets both, in the Card column and in the alert's text, so both columns are tagged.
+  const ua = m.admin ? adminTag : "";
   const unseen = m.unseen.length
-    ? html`<div class="scroll"><table><tr><th>Level</th><th>Vendor</th><th>Card</th><th>What happened</th><th class="n">Since</th><th>State</th></tr>${m.unseen.map(
+    ? html`<div class="scroll"><table><tr><th>Level</th><th>Vendor</th><th>Card${ua}</th><th>What happened${ua}</th><th class="n">Since</th><th>State</th></tr>${m.unseen.map(
         (u) => html`<tr><td>${st(markOf(u.level), LEVEL_WORDS[u.level])}</td><td class="k">${u.vendor}</td><td class="muted">${u.card ?? "shown to admins"}</td><td><b>${u.title}</b><br>${u.text}</td><td class="n">${fmtDay(u.openedOn)}</td><td class="muted">${alertState(u.row, cal.today)}</td></tr>`,
       )}</table></div>`
     : html`<p class="empty">No card is paying a vendor account highwater can't see.</p>`;
@@ -758,7 +761,7 @@ export function claudeCodeView(s: ClaudeCodeSection, range: string, admin: boole
   const share = (n: number) => (s.reported > 0 ? n / s.reported : 0);
   const modelRow = (u: ModelUsage, sub: boolean) =>
     html`<tr${sub ? html` class="child"` : ""} data-model="${u.model}"><td class="${sub ? "muted" : "k"}">${u.model}</td><td class="n">${money(u.cost)}</td><td>${inlineBar(share(u.cost), sub ? COLORS.light : undefined)}</td><td><small>${tokenWords(u)}</small></td></tr>`;
-  const head = html`<tr><th>${s.people ? "Person / model" : "Model"}</th><th class="n">Reported cost</th><th></th><th>Tokens</th></tr>`;
+  const head = html`<tr><th>${s.people ? html`Person / model${adminTag}` : "Model"}</th><th class="n">Reported cost</th><th></th><th>Tokens</th></tr>`;
   const rows = s.people
     ? s.people.map((p) => html`<tr class="pgrp" data-person="${p.email}"><td class="k"><b>${p.email || "(no email sent)"}</b></td><td class="n"><b>${money(p.cost)}</b></td><td>${inlineBar(share(p.cost))}</td><td><small>${count(p.tokenTotal)} tokens</small></td></tr>${p.models.map((u) => modelRow(u, true))}`)
     : s.models.map((u) => modelRow(u, false));

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="512" height="512" role="img" aria-label="highwater">
+<!-- highwater mark: the original's dashed high-water line, broken by Crest's single wave. Wordmark: JetBrains Mono Bold (OFL), outlined so it needs no font. -->
+<rect width="32" height="32" fill="#0a0a0f"/>
+<g transform="translate(16 16.6) scale(.7) translate(-16 -15)" fill="none" stroke="#ffd23f" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13H4M7.5 13H8.5M23.5 13H24.5M28 13H29" stroke-width="2"/><path d="M3.5 24C12.5 24 14 6 16 6S19.5 24 28.5 24" stroke-width="2.5"/></g>
+</svg>

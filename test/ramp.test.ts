@@ -213,7 +213,7 @@ describe("Ramp pagination", () => {
     const f = fakeRamp();
     const elsewhere: FetchLike = async (url, init) => (new URL(url).pathname === "/developer/v1/users" ? respond(200, { data: [], page: { next: "https://attacker.example.com/developer/v1/users?start=x" } }) : f.fetch(url, init));
     await assert.rejects(collect({ fetch: elsewhere, calls: f.calls }), /ramp: a next page outside https:\/\/api\.ramp\.com/);
-    assert.ok(!f.calls.some((c) => c.url.includes("attacker.example.com")));
+    assert.ok(!f.calls.some((c) => new URL(c.url).host === "attacker.example.com"));
   });
 });
 

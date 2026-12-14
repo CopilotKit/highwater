@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import type { SpendConfig } from "./config/index.ts";
+import type { ReviewedCharge } from "./connectors/spend-source/classify.ts";
 import type { AccountPaymentInput, CardChargeInput, CardInput, ContributorRef, FactInput, HeldChargeInput, PaymentEventInput, ReportedUsageInput } from "./connectors/types.ts";
 import { addDays } from "./time.ts";
 import { UNCATEGORIZED } from "./taxonomy.ts";
@@ -373,6 +374,55 @@ export async function upsertHeldCharges(db: Db, connector: string, held: HeldCha
   return { written: held.length, removed };
 }
 
+/** Reviews of single charges given in the dashboard (charge_review), as every derive applies them (classify.ts mergeReviews). */
+export async function loadChargeReviews(db: Db): Promise<ReviewedCharge[]> {
+  const r = await db.query<{ id: string; verdict: ReviewedCharge["verdict"]; category: string | null; note: string }>("select id, verdict, category, note from charge_review order by id");
+  return r.rows.map((x) => ({ id: x.id, verdict: x.verdict, category: x.category, note: x.note }));
+}
+
+/** A held charge as a review sees it: enough to classify it again. */
+export interface HeldForReview {
+  connector: string;
+  externalId: string;
+  merchant: string;
+  mcc: string | null;
+  card: string | null;
+  amount: number;
+}
+
+/** What a held charge is after a review (classify.ts: a reviewed charge is always excluded). */
+export interface HeldClassification {
+  disposition: "excluded" | "unclassified";
+  reason: string | null;
+  detail: string | null;
+}
+
+/**
+ * Store one review (charge_review, by the vendor's transaction id) and classify the held charges with that id again
+ * (`classify`), in one transaction, so the dashboard shows the answer at once instead of after the next derive.
+ * Null when no held charge has the id: then nothing is stored. Otherwise what each held charge with the id is now.
+ * Runs as the web's review login: select, insert and update on charge_review; select and update (disposition,
+ * reason, detail) on held_charge (docs/deploy.md).
+ */
+export async function storeChargeReview(db: Db, log: DbLog, review: ReviewedCharge & { reviewedBy: string }, classify: (h: HeldForReview) => HeldClassification): Promise<HeldClassification[] | null> {
+  return inTransaction(db, log, `review ${review.id}`, async (c) => {
+    const held = await c.query<{ connector: string; merchant: string; mcc: string | null; card: string | null; amount: number }>("select connector, merchant, mcc, card, amount from held_charge where external_id = $1 order by connector", [review.id]);
+    if (!held.rows.length) return null;
+    await c.query(
+      `insert into charge_review (id, verdict, category, note, reviewed_by) values ($1, $2, $3, $4, $5)
+       on conflict (id) do update set verdict = excluded.verdict, category = excluded.category, note = excluded.note, reviewed_by = excluded.reviewed_by, reviewed_at = now()`,
+      [review.id, review.verdict, review.category, review.note, review.reviewedBy],
+    );
+    const out: HeldClassification[] = [];
+    for (const h of held.rows) {
+      const cls = classify({ connector: h.connector, externalId: review.id, merchant: h.merchant, mcc: h.mcc, card: h.card, amount: Number(h.amount) });
+      await c.query("update held_charge set disposition = $3, reason = $4, detail = $5 where connector = $1 and external_id = $2", [h.connector, review.id, cls.disposition, cls.reason, cls.detail]);
+      out.push(cls);
+    }
+    return out;
+  });
+}
+
 /**
  * One connector's card charges to services (CardChargeInput), by external id. With `opts.window`, rows in the window the
  * derive no longer produced (a charge now mapped elsewhere, or excluded) are removed, as for held charges.
@@ -538,6 +588,8 @@ export async function loadExcluded(db: Db, fromDay: string, toDay: string): Prom
 
 /** A card charge a personal rule flagged (held_charge, reason PERSONAL_REASON): one row of the overview's list. */
 export interface PersonalCharge {
+  /** The card vendor's transaction id (what a review names). */
+  id: string;
   day: string;
   merchant: string;
   amount: number;
@@ -550,21 +602,34 @@ export interface PersonalCharge {
   detail: string | null;
 }
 
-/** Personal-looking charges (held_charge with `reason`) posted in [fromDay, toDay], oldest first. */
-export async function loadPersonalCharges(db: Db, reason: string, fromDay: string, toDay: string): Promise<PersonalCharge[]> {
-  const r = await db.query<{ day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null; detail: string | null }>(
-    `select to_char(day, 'YYYY-MM-DD') as day, merchant, amount, card, card_last4, cardholder, detail
-     from held_charge where disposition = 'excluded' and reason = $1 and day between $2 and $3
-     order by day, merchant, external_id`,
-    [reason, fromDay, toDay],
+/**
+ * A charge a stored review (charge_review) clears as business, unless the config's reviewed_charges name it (`$n`: the
+ * ids they name; they win, classify.ts mergeReviews). SQL on held_charge `h`.
+ */
+const storedBusiness = (n: number) => `exists (select 1 from charge_review r where r.id = h.external_id and r.verdict = 'business' and r.id <> all($${n}::text[]))`;
+
+/**
+ * Personal-looking charges (held_charge with `reason`) posted in [fromDay, toDay], oldest first. A charge a stored
+ * review clears as business is left out even while its held row still says personal-looking (a derive that read the
+ * reviews before the click wrote it back): the next derive rewrites it. `configured`: the ids the config's
+ * reviewed_charges name (they win over a stored review).
+ */
+export async function loadPersonalCharges(db: Db, reason: string, fromDay: string, toDay: string, configured: string[] = []): Promise<PersonalCharge[]> {
+  const r = await db.query<{ id: string; day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null; detail: string | null }>(
+    `select h.external_id as id, to_char(h.day, 'YYYY-MM-DD') as day, h.merchant, h.amount, h.card, h.card_last4, h.cardholder, h.detail
+     from held_charge h where h.disposition = 'excluded' and h.reason = $1 and h.day between $2 and $3 and not ${storedBusiness(4)}
+     order by h.day, h.merchant, h.external_id`,
+    [reason, fromDay, toDay, configured],
   );
-  return r.rows.map((x) => ({ day: x.day, merchant: x.merchant, amount: Number(x.amount), card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, detail: x.detail }));
+  return r.rows.map((x) => ({ id: x.id, day: x.day, merchant: x.merchant, amount: Number(x.amount), card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, detail: x.detail }));
 }
 
-/** How many held charges with these external ids were posted in [fromDay, toDay]. */
-export async function countHeldCharges(db: Db, externalIds: string[], fromDay: string, toDay: string): Promise<number> {
-  if (!externalIds.length) return 0;
-  const r = await db.query<{ n: number }>("select count(*)::int as n from held_charge where external_id = any($1::text[]) and day between $2 and $3", [externalIds, fromDay, toDay]);
+/**
+ * How many held charges posted in [fromDay, toDay] were reviewed as business: the config's reviewed_charges
+ * (`businessIds`), or a stored review for a charge the config does not name (`configured`: every id it names).
+ */
+export async function countReviewedCharges(db: Db, businessIds: string[], configured: string[], fromDay: string, toDay: string): Promise<number> {
+  const r = await db.query<{ n: number }>(`select count(*)::int as n from held_charge h where h.day between $1 and $2 and (h.external_id = any($3::text[]) or ${storedBusiness(4)})`, [fromDay, toDay, businessIds, configured]);
   return r.rows[0]?.n ?? 0;
 }
 

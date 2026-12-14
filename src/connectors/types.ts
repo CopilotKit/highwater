@@ -2,6 +2,7 @@ import type { Schema } from "../config/schema.ts";
 import type { ContributorKind, CostType } from "../taxonomy.ts";
 import type { OwnersConfig, PlatformLimits } from "../ai-config.ts";
 import type { FetchLike, LogFn, StateStore, UsageSnapshot, Watch } from "../types.ts";
+import type { ReviewedCharge } from "./spend-source/classify.ts";
 
 /** One credential a connector needs. Values come from the environment only. */
 export interface CredentialSpec {
@@ -115,6 +116,11 @@ export interface DeriveContext<O> {
   window: CollectWindow;
   now: Date;
   log: LogFn;
+  /**
+   * Reviews of single charges stored in the database (charge_review: "Mark as company" in the dashboard), for spend
+   * sources. The derive's caller loads them, so a derive stays pure. Absent: none.
+   */
+  chargeReviews?: ReviewedCharge[];
 }
 
 /** One node in a contributor path: org > repo > sku, account > sku, card, ... */
@@ -366,10 +372,10 @@ export interface Connector<O = unknown> {
    */
   serviceRefs?(options: O): { path: string; id: string }[];
   /**
-   * The SpendSource capability (a card or payment ledger, spend-source/index.ts): the transaction ids its options clear
-   * as reviewed business charges. Only ledgers have it; the core never asks which vendor a ledger is.
+   * The SpendSource capability (a card or payment ledger, spend-source/index.ts): the transaction ids its options review
+   * (reviewed_charges), each with whether it is cleared as business. Only ledgers have it; the core never asks which vendor a ledger is.
    */
-  reviewedCharges?(options: O): string[];
+  reviewedCharges?(options: O): { id: string; business: boolean }[];
   /** Spend facts, payment events and cards for a window. Read-only and safe to re-run. */
   collect?(ctx: CollectContext<O>): Promise<CollectOutput>;
   /** The vendor read alone: raw records for a window, no rules applied. With `derive`, collect stores them first. */

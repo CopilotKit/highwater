@@ -98,7 +98,7 @@ describe("cardholders", () => {
         [PERSONAL_REASON, "groceries (MCC 5411)", "5858", null, "5858"],
       ],
     );
-    const groups = personalByHolder(held.map((h) => ({ day: h.date, merchant: h.merchant, amount: h.amount, card: h.card, cardLast4: h.cardLast4 ?? null, cardholder: h.cardholder ?? null, detail: h.detail ?? null })));
+    const groups = personalByHolder(held.map((h) => ({ id: h.externalId, day: h.date, merchant: h.merchant, amount: h.amount, card: h.card, cardLast4: h.cardLast4 ?? null, cardholder: h.cardholder ?? null, detail: h.detail ?? null })));
     assert.deepEqual(groups.map((g) => [g.holder, g.known, g.total]), [["unknown (card ••5858)", false, 96.12], ["Ada Lovelace", true, 4.19]]);
   });
 

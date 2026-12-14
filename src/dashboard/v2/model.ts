@@ -606,8 +606,12 @@ export interface AdminOverview {
   excluded: (ExcludedSpend & { months: number[] }) | null;
   /** Personal-looking card charges over the days shown, by cardholder, biggest total first. */
   personal: PersonalGroup[];
-  /** Charges a person reviewed (config reviewed_charges) posted over the days shown: never listed as personal-looking. */
+  /** Charges a person reviewed (config reviewed_charges, or marked as company here) posted over the days shown: never listed as personal-looking. */
   reviewedCount: number;
+  /** Each personal-looking charge can be marked as company here (the [X], dashboard/review.ts)... */
+  reviews: boolean;
+  /** ...except those the config's reviewed_charges decide (they win over a click, so they get no [X]). */
+  decided: ReadonlySet<string>;
 }
 
 /** The admin-only reads for a period, as read: excluded per month of the period (newest first, as Period.months), the rest over the period. */
@@ -615,6 +619,10 @@ export interface AdminReads {
   excluded: ExcludedSpend[];
   personal: PersonalCharge[];
   reviewedCount: number;
+  /** AdminOverview.reviews. */
+  reviews?: boolean;
+  /** The ids the config's reviewed_charges name (AdminOverview.decided). */
+  decided?: string[];
 }
 
 /** The admin-only parts from their reads. */
@@ -624,6 +632,8 @@ export function adminOverview(period: Period, r: AdminReads): AdminOverview {
     excluded: all.reasons.length ? { ...all, months: period.span > 1 ? r.excluded.map((x) => x.total) : [] } : null,
     personal: personalByHolder(r.personal),
     reviewedCount: r.reviewedCount,
+    reviews: r.reviews ?? false,
+    decided: new Set(r.decided ?? []),
   };
 }
 

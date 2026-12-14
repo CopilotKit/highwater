@@ -1,0 +1,176 @@
+# AGENTS.md
+
+Guidance for AI coding agents (Claude Code, Codex, Cursor and others) that read this repository for a person. Use it to tell that person how to set highwater up, how to run it, and where to look when they audit it. Every statement here points to a file in this repository. When this file and the code disagree, the code is right: say so to the person.
+
+## 1. What highwater is
+
+highwater reads what an engineering org spends at its vendors (clouds, AI APIs, SaaS bills, card ledgers and billing mail) into Postgres, every hour or every 6 hours per source. It keeps every vendor response in a raw store, derives spend facts from it, runs anomaly checks (spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, paying an account it cannot see), posts alerts to Slack, and serves a dashboard behind OpenID Connect sign-in. Every connector is read-only. Sources: `README.md` ("What it does", "Sources", "Alerts"), `docs/reference.md`.
+
+## 2. Set up
+
+### Prerequisites
+
+- Node.js 22.18 or later (`package.json` `engines`, `README.md` "Quick start"). The Docker image uses `node:22-slim` (`Dockerfile`).
+- Postgres 16 or later (`README.md`, `docs/deploy.md`). CI tests against Postgres 18 (`.github/workflows/ci.yml`).
+
+### Run the CLI from a checkout
+
+From a clone, run the CLI as `node src/cli.ts <command>` or `npm run highwater -- <command>` (`package.json` `scripts.highwater`). After `npm run build`, `node dist/highwater.mjs <command>` also works (`scripts/build.mjs`).
+
+Do not tell the person to run `npx highwater` from a clone. The package is private and `npx` does not find its own `bin` there, so `npx` can fetch an unrelated package named `highwater` from the npm registry. `README.md` "Quick start" and `docs/reference.md` "Use" show `npx highwater`; treat that as `node src/cli.ts`.
+
+`node src/cli.ts help` prints every command and flag (`src/cli.ts`, `USAGE`).
+
+### Config and environment
+
+- One YAML file: `config/highwater.yaml` by default, or the path in `HIGHWATER_CONFIG` (`src/config/index.ts`, `README.md` "Configuration").
+- Start from `config/highwater.example.yaml`. It is complete and uses invented values.
+- The config holds only the **names** of environment variables, never values. `.env.example` lists the variables the example config names. `.env` and `.env.*` are git-ignored and docker-ignored (`.gitignore`, `.dockerignore`).
+- The Postgres URL comes from the env var that `storage.database_url_env` names (default `DATABASE_URL`).
+- Validate: `node src/cli.ts config check` (add `--no-env` to skip the env var check). It reports every problem at once, with its path.
+- Show the resolved config, env var names only: `node src/cli.ts config print`.
+- Top-level keys (`org`, `storage`, `collect`, `connectors`, `services`, `taxonomy`, `people`, `contributors`, `budgets`, `checks`, `alerts`, `outputs`, `web`) are described in the `README.md` "Configuration" table. The schema is `src/config/index.ts`.
+
+### Connectors
+
+- 22 connector types, one folder each under `src/connectors/<type>/`, registered in `src/connectors/registry.ts`. The list and what each reads: `README.md` "Sources", `docs/reference.md` "Connectors".
+- Each connector's credentials and their minimum scope are in its `describe.credentials` (for example `src/connectors/brex/index.ts`). `docs/deploy.md` "Credentials and minimum scopes" covers a subset in prose.
+- **Stable:** every connector except the three below.
+- **Experimental, need testers:** `plaid`, `ramp`, `mercury`. Each sets `describe.experimental` (`src/connectors/{plaid,ramp,mercury}/index.ts`), and `collect` logs `connector_experimental` each time it reads one. None has been read against a real account, sandbox or production. Read `docs/connectors.md` "Experimental: needs testers" before you recommend one, and tell the person it is untested.
+- How to write a connector: `docs/connectors.md`.
+
+### Backfill and history
+
+- On a fresh database, the first read starts at `collect.backfill_from` (a `YYYY-MM-DD` date) or, if that is not set, `collect.backfill_days` ago. The default is 90 days (`src/config/index.ts`, `src/spend/run.ts`, `src/spend/windows.ts`).
+- `collect --backfill-from YYYY-MM-DD` later fills only the days from that date that no read has covered (`src/cli.ts`).
+- Some vendors serve only limited history (`describe.historyDays`): `aws-cost-explorer` 420 days, `openai` 364, `anthropic` 364, `neon` 365, `expo` 365. An older start is clipped to that limit and logged as `fetch_history_clipped` (`src/spend/run.ts`).
+
+### Deploy
+
+highwater is one image with two roles (`README.md` "Deploy", `docs/deploy.md`):
+
+| Role | Command | How it runs |
+|---|---|---|
+| Collector | `collect` | Once an hour, exits. Applies migrations first |
+| Web | `web` | Long-running; `/livez` and `/healthz` |
+| Database | | Postgres 16 or later |
+
+- Docker: published image `ghcr.io/copilotkit/highwater` (tags `<version>`, `<major>.<minor>`, `latest`, `main`). Mount the config and set `HIGHWATER_CONFIG`, or build an image `FROM` it with the config inside (`docs/deploy.md` "Your config, outside the image"). Pin a release by digest in production. Build locally with `docker build -t highwater .`.
+- Railway: one worked example, with config-as-code for both services (`docs/deploy.md` "Railway").
+- Database logins: one per role. The collector owns the schema, the web service reads only, and the optional push-ingest and review logins are narrowed by grants and row-level security. The SQL is in `docs/deploy.md` "Database logins".
+- Back up the database: the raw store is the history (`docs/deploy.md` "Backups").
+
+### Slack alerts
+
+- Add one incoming webhook per channel under `outputs.slack.channels.<name>.webhook_env` (`config/highwater.example.yaml`, `src/config/index.ts`).
+- Route alerts with `alerts.default_route` and `alerts.routes` (match on level, category, service or check). Set mentions with `alerts.mentions` and Slack ids under `people`.
+- The morning digest time is `outputs.digest.time` (default `08:00`).
+- Alerts stay in dry run until `alerts.live: true` or `HIGHWATER_LIVE=true`. In dry run, messages go to the log as `message_not_sent`. `HIGHWATER_DRY_RUN=true` forces dry run. The first live run posts one summary of the alerts already open (`docs/deploy.md` "Going live").
+- Optional: Notion output (`outputs.notion`, `NOTION_TOKEN`) and a heartbeat URL (`outputs.heartbeat.url_env`).
+
+### Sign-in, users and admins
+
+- `web` fails closed. Without `web.auth`, it listens on 127.0.0.1 only and serves only `/livez` and `/healthz` (`src/web.ts`, `README.md` "Access control").
+- `web.auth`: Google OpenID Connect with PKCE. The ID token is verified, `email_verified` must be true, and the `hd` claim must be in `allowed_domains` (`src/auth/oidc.ts`, `docs/reference.md` "Web login").
+- `web.auth.authorized_users` decides who gets in. `web.auth.authorized_admins` decides who also sees the admin-only parts. An admin must also be an authorized user (`src/auth/policy.ts`).
+- Register `<web.public_url>/auth/callback` as the redirect URI. Set the client id, client secret and session secret (at least 32 characters) env vars that `web.auth` names.
+
+## 3. Run
+
+| Task | Command (`src/cli.ts`) |
+|---|---|
+| Apply migrations | `node src/cli.ts migrate` (`collect`, `rederive` and `runway` also apply them first) |
+| One collector run | `node src/cli.ts collect [--only a,b] [--force] [--backfill-from YYYY-MM-DD] [--refetch-from YYYY-MM-DD]` |
+| Re-apply rules to stored data | `node src/cli.ts rederive [--source id] [--from YYYY-MM-DD]` (no vendor calls) |
+| Re-read stored days from the vendor | `collect --refetch-from YYYY-MM-DD --only <id>` (needs `--only`; some vendors bill each call) |
+| Dashboard | `node src/cli.ts web` (port from `$PORT`, default 8080) |
+| AI key runway monitor | `node src/cli.ts runway` |
+| Replay checks | `node src/cli.ts backtest --scope service:<id> [--from] [--to]` |
+| Record a decision on an alert | `node src/cli.ts alert <id> acknowledged\|re-baselined\|closed --by <name>` |
+
+- **Schedule.** Run `collect` once an hour. Each run reads only the sources that are due: every hour for `github`, `depot`, `openai`, `anthropic`, `openrouter`, `brex`, `ramp`, `mercury`, `billing-mail`; every 6 hours for `aws-cost-explorer`, `gcp-billing`, `azure-cost`, `datadog`, `vercel`, `neon`, `railway`, `cloudflare`, `expo`, `posthog`, `langsmith`, `plaid` (`describe.everyHours` in each connector). `every_hours` on a connector block overrides it. The Railway example uses cron `5 * * * *` (`docs/deploy.md`).
+- **Exit code.** `collect` exits 1 when any due source failed or a post failed (`collect_done` `good: false`).
+- **Health.** `/livez`: process up and database reachable. `/healthz`: 503 when any enabled source has no good read within its allowed lag (`src/web.ts`). The web pre-deploy step `node dist/schema-check.mjs` waits until every migration in the image is applied.
+- **Logs.** One JSON object per line. Search for `"event":"<name>"`. The event table is in `docs/deploy.md` "Logs". Sign-in events are in `docs/reference.md` "Web login".
+
+## 4. Audit: where to look
+
+### What each connector reads, and the access it needs
+
+- Code: `src/connectors/<type>/index.ts` (`fetch` reads the vendor, `derive` is pure). Card ledgers share `src/connectors/spend-source/`.
+- Credentials and minimum scope: `describe.credentials` in each connector, with `readOnly` per credential. A credential with `readOnly: false` (for example in `depot`, `datadog`, `vercel`, `neon`, `railway`, `langsmith`, `anthropic`, `claude-code`) is one where no read-only scope fits; read its `scope` text. The connector code still only reads. Tell the person to guard and rotate those keys.
+- All vendor HTTP goes through `vendorClient` (`src/connectors/client.ts`): retries, page cap, and errors that carry only source, path and status.
+
+### What is stored
+
+- Schema: `migrations/001_init.sql` to `migrations/008_payment_event_attempted.sql`. Tables include `raw_fetch` and `raw_record` (vendor responses as read), `spend_fact` and `spend_fact_revision`, `held_charge`, `card`, `card_charge`, `payment_event`, `charge_review`, `alert`, `reported_usage` and `push_state`.
+- Migration runner: `src/db.ts`. Raw store: `src/raw-store.ts`.
+
+### What leaves the system
+
+Outbound HTTP destinations, from the code:
+
+- Vendor APIs, only for enabled connectors: `api.github.com`; AWS Cost Explorer through the AWS SDK (`region`, default `us-east-1`); `oauth2.googleapis.com` and `bigquery.googleapis.com` (GCP); `login.microsoftonline.com` and `management.azure.com` (Azure); `api.depot.dev`; `api.<site>` for Datadog (default `datadoghq.com`); `api.vercel.com`; `console.neon.tech`; `backboard.railway.com`; `api.cloudflare.com`; `api.expo.dev`; the PostHog host (default `eu.posthog.com`); the LangSmith host (default `api.smith.langchain.com`); `api.openai.com`; `api.anthropic.com`; `openrouter.ai`; `api.brex.com`; `sandbox.plaid.com` or `production.plaid.com`; `api.ramp.com` or `demo-api.ramp.com`; `api.mercury.com` or `api-sandbox.mercury.com`; `gmail.googleapis.com` and `oauth2.googleapis.com` (billing mail).
+- Sign-in: Google OpenID Connect (`src/auth/oidc.ts`).
+- Outputs: the Slack webhook URLs (`src/outputs/sinks.ts`), `api.notion.com` (`src/notion-http.ts`), and the heartbeat URL (`src/app.ts` `pingHeartbeat`). The webhook and heartbeat URLs come from env vars.
+- Inbound push: `POST /otlp/v1/metrics` for `claude-code`, with its own key and database login (`src/receive.ts`, `docs/deploy.md`).
+
+### Secrets handling
+
+- Secrets come from the environment only. The config names them (`src/config/index.ts`, `CONTRIBUTING.md` "Rules for every change").
+- Logs never carry a secret, token, webhook URL or request body (`src/connectors/client.ts`, `src/outputs/sinks.ts`, `docs/deploy.md` "Logs").
+- `npm run leak-check` (`scripts/leak-check.ts`) fails on shapes of real ids and secrets: Slack ids, 12-digit account numbers, Notion ids, Brex and Gmail ids, Plaid, Ramp and Mercury tokens, other token formats, real email domains. Known fakes go in `scripts/leak-allow.txt`. Pass `--deny <file>` to add an org's own literal deny-list from outside the repository.
+- CI also runs a secret scan (`.github/workflows/sentinel.yml`).
+
+### Admin-only data
+
+- Admin-only parts: the Excluded row, the personal-looking charges (overview and `/personal`), the per-person Claude Code column, and the card columns on `/alerts`. Each carries an `[admin]` tag (`src/dashboard/v2/html.ts` `adminTag`, `CHANGELOG.md` 0.9.0).
+- A non-admin's page has no trace of them, and an admin-only route answers 404 (`src/dashboard/v2/index.ts` `adminOnly`, `test/admin-group.test.ts`).
+
+### Personal-charge review and privacy
+
+- `personal` rules in a card ledger's config mark a charge "personal-looking": it is excluded from spend and listed for admins only (`src/connectors/spend-source/classify.ts`).
+- "Mark as company" stores a review in `charge_review` through its own login (`web.review_database_url_env`). Only admins can do it, and the config's `reviewed_charges` win (`src/dashboard/review.ts`, `docs/reference.md` "Marking a charge as company").
+- Push logs never name a person (`docs/deploy.md` `push_request`).
+
+### Tests that pin behavior
+
+- Sign-in and access: `test/web-auth.test.ts`, `test/admin-group.test.ts`.
+- Personal charges and review: `test/personal-charges.test.ts`, `test/charge-review.test.ts`.
+- Connectors: `test/connectors.test.ts`, `test/spend-source.test.ts`, one file per vendor group (for example `test/plaid.test.ts`, `test/ramp.test.ts`, `test/mercury.test.ts`), `test/experimental-notice.test.ts`.
+- Alerts and delivery: `test/alerts.test.ts`, `test/alert-lifecycle.test.ts`, `test/delivery.test.ts`.
+- Raw store and backfill windows: `test/raw-store.test.ts`, `test/windows.test.ts`. End to end: `test/e2e.test.ts`.
+
+### Audit checklist
+
+Run these from the repository root. None of them needs a credential.
+
+1. `npm ci && npm run leak-check`: no real ids or secrets in the tree.
+2. `grep -rhoE 'https://[a-zA-Z0-9.-]+' src | sort -u`: every hard-coded host. Compare with the list above.
+3. `grep -rn 'vendorClient(\|fetchWithRetry(\|fetchImpl(' src`: every outbound call site.
+4. `grep -rn -A3 'credentials:' src/connectors/*/index.ts src/connectors/*/spend.ts`: each credential, its scope and `readOnly`.
+5. Read `migrations/*.sql` in order: what is stored.
+6. `HIGHWATER_CONFIG=<their config> node src/cli.ts config print`: what is enabled, live or dry run, and which env vars are named.
+7. `npm run typecheck` and `npm test` (with `TEST_DATABASE_URL` for the Postgres suites).
+8. Read `docs/deploy.md` "Database logins" and check the deployed roles match.
+
+## 5. Safety notes for agents
+
+- Never print, log, paste or commit a credential, token, webhook URL or `.env` file. Do not read secret values to check them: `config check` reports only whether each named env var is set.
+- Recommend the narrowest read-only scope each vendor offers (`describe.credentials`, `docs/deploy.md`, `SECURITY.md`).
+- `config/highwater.yaml` is not git-ignored. It holds no secrets, but it can hold real emails, Slack ids and account names. Do not commit it to a public fork; the leak check exists to catch this.
+- Keep alerts in dry run until the person has looked at the logged messages.
+- Do not suggest `collect --refetch-from` without `--only`: re-reading history costs vendor calls.
+- Tell the person that `plaid`, `ramp` and `mercury` have not been run against real accounts.
+- Report bugs as GitHub issues. For experimental connectors, use the titles in `docs/connectors.md` ("Plaid tester report", "Ramp tester report", "Mercury tester report"), and never include tokens, account ids or real transactions. Report vulnerabilities privately, as `SECURITY.md` says, never in a public issue.
+
+## 6. Repository conventions for contributors
+
+- Install: `npm ci`.
+- Typecheck: `npm run typecheck`.
+- Leak check: `npm run leak-check`.
+- Tests: `npm test`. Set `TEST_DATABASE_URL` (the database name must end in `_test`) to run the Postgres suites; without it they are skipped.
+- Build and smoke: `npm run build`, `npm run smoke`.
+- All of them: `npm run verify` (`package.json`, `CONTRIBUTING.md`).
+- Fixtures use invented names, ids, amounts and `example.com` emails. Config holds env var names only. Connectors never write to a vendor. A bug fix comes with a test that fails without it. Logs are one JSON object per line, in the style of the file you edit (`CONTRIBUTING.md`).
+- Add each user-facing change to `CHANGELOG.md` under `## Unreleased`. A release renames that section to `## <version> (<date>)`; the release workflow needs that section (`scripts/release-notes.ts`).

@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **AGENTS.md for coding agents.** A new `AGENTS.md` tells Claude Code, Codex, Cursor and other agents how to set highwater up, how to run it, and where to look when auditing it (connector reads and scopes, the schema, outbound destinations, secrets, admin-only data). `CLAUDE.md` points to it, and the README says "Using an AI agent? Point it at AGENTS.md."
+
 ## 0.9.0 (2026-12-14)
 
 - **Plaid spend source (experimental, needs testers).** A new `plaid` connector reads card transactions from linked accounts with the Plaid Transactions API (`/transactions/sync`), for one or more access tokens, and applies the same card rules as Brex. A purchase is usage. A negative amount on a card is a refund, so it pairs with its charge in the personal-looking charges. Pending transactions wait until they post. Payments to the card, transfers, fees, interest (the legacy `Interest` category included), income on the card (`INCOME`: statement credits, cashback, rewards; not a refund) and non-credit accounts are skipped. Non-USD transactions are skipped and counted. Plaid has no MCC, cardholder or declines: MCC rules match nothing on it, and holders come from `card_owners` (by mask or account id). It has not been run against a real Plaid account. `collect` logs one `connector_experimental` line each time it reads Plaid (not under `--only` another source, not when Plaid is not due or its credentials are missing). What is untested and how to report: [docs/connectors.md](docs/connectors.md#experimental-needs-testers).

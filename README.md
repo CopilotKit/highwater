@@ -6,6 +6,8 @@ highwater reads what your team spends at every engineering vendor (each hour, or
 
 Website: [highwater.copilotkit.dev](https://highwater.copilotkit.dev)
 
+Using an AI agent? Point it at [AGENTS.md](AGENTS.md).
+
 ![highwater](docs/images/hero.png)
 
 ## What it does

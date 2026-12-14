@@ -116,3 +116,46 @@ Never classify in an adapter, and never copy Brex code. Not built yet: `LedgerTr
 - Bespoke auth (service-account JWT, AAD client credentials): `src/connectors/gcp-billing/`, `src/connectors/azure-cost/`.
 - A card ledger: `src/connectors/brex/` on top of `src/connectors/spend-source/`.
 - A push source (the vendor sends to highwater): `src/connectors/claude-code/`.
+
+## Experimental: needs testers
+
+### Ramp (`ramp`)
+
+The `ramp` spend source reads Ramp card transactions, cards and users with the Ramp Developer API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Ramp's published API schema ([developer-api.json](https://docs.ramp.com/openapi/developer-api.json)) and tested only against invented fixtures in that shape and a fake HTTP server. **No real Ramp account, sandbox or production, has been read through it.** When it is enabled, `collect` logs one `connector_experimental` line at start.
+
+Config (credentials come from the environment only, as for every connector):
+
+```yaml
+ramp-cards:
+  type: ramp
+  merchants: [{ match: "^vercel", service: vercel }]
+  card_owners: { "5678": Sam Example }      # by last four or Ramp user id
+  auth: { client_id_env: RAMP_CLIENT_ID, client_secret_env: RAMP_CLIENT_SECRET, base_url_env: RAMP_BASE_URL }
+```
+
+- `RAMP_CLIENT_ID` and `RAMP_CLIENT_SECRET`: a Ramp developer app with the client credentials grant and the scopes `transactions:read`, `cards:read` and `users:read`. They are sent only to the token endpoint, as HTTP Basic auth, never logged. Each read gets one access token; a 401 during the read gets a new token once, then fails. Auth and API errors fail the read; error messages carry only the path and HTTP status.
+- `RAMP_BASE_URL`: optional. `https://demo-api.ramp.com` for the sandbox; unset is `https://api.ramp.com`. Anything else fails the read before any request.
+
+How Ramp maps onto the ledger:
+
+- **Transactions.** `GET /developer/v1/transactions?state=ALL`, paged by `page.next` (followed only on the same host). Ramp filters on the swipe time, not the settlement, so a read asks from 30 days before its window.
+- **Charges.** A `CLEARED` or `COMPLETION` transaction is a charge on its settlement day (the cash basis). A negative `entity_amount` is a refund or credit (`kind: refund`), so the 0.8.5 refund matching pairs it with its charge. Anything else is a purchase (usage). A `PENDING` transaction waits until it settles.
+- **Amounts.** `entity_amount` in USD cents. A transaction settled in another currency is skipped and counted (`skipped_non_usd` in `ramp_classified`), never stored as dollars.
+- **Declines.** A `DECLINED` transaction is a decline (a payment event, never spend), with `decline_details.declined_amount` as the amount tried and its reason in plain words.
+- **Cards and holders.** `GET /developer/v1/cards/physical` and `/cards/virtual` (the legacy `/cards` list is deprecated) and `GET /developer/v1/users`. A card a transaction names that no list has keeps its id as its name, with the holder the transaction names (`card_holder`); without one, the holder is unknown. Card limits live on Ramp funds and are not read.
+
+What is not tested yet, and needs testers:
+
+- **Real Ramp accounts.** The token exchange, the scopes, the `from_date` format (`2026-11-01T00:00:00Z`), and that the default transaction list leaves out declines while `state=ALL` adds them.
+- **Settlement days and refunds.** Compare the days and amounts with Ramp's own export, and check that a refund pairs with its charge.
+- **Multi-entity and non-USD businesses.** A business that settles in another currency reads nothing in dollars.
+- **Virtual cards.** Ramp's virtual card list has no name or last four, so card rules and the dashboard name a virtual card by its id. `card_owners` by Ramp user id is untested.
+
+Sandbox setup:
+
+1. Ask Ramp for sandbox access (docs.ramp.com, "Sandbox access"). The sandbox app is https://demo.ramp.com and its API https://demo-api.ramp.com. Sandbox and production need separate apps.
+2. In the sandbox developer settings, create an app with the client credentials grant and the three read scopes above.
+3. Add test transactions: in the sandbox, press Cmd+J (demo actions) and choose "add transactions".
+4. Set `RAMP_CLIENT_ID`, `RAMP_CLIENT_SECRET` and `RAMP_BASE_URL=https://demo-api.ramp.com`, enable the block, and run `highwater collect --only ramp-cards`.
+
+How to report: open an issue on the highwater GitHub repository, titled "Ramp tester report". Say sandbox or production, the `ramp_read`, `ramp_classified`, `ramp_cardholders` and `ramp_token_refreshed` log lines, and what looked wrong. Never paste a client secret, a token, card numbers or real transactions.

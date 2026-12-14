@@ -97,6 +97,7 @@ Give each connector the narrowest read-only access its vendor offers. The config
 | `aws-cost-explorer` | An IAM user or role allowed `ce:GetCostAndUsage` only |
 | `depot` | An organization API token (Depot has no read-only scope; rotate it) |
 | `brex` | A user token with `cards.readonly`, `transactions.card.readonly`, `users.readonly`, `expenses.card.readonly` |
+| `ramp` (experimental) | A Ramp developer app (client credentials) with scopes `transactions:read`, `cards:read`, `users:read`; `RAMP_BASE_URL=https://demo-api.ramp.com` for the sandbox |
 | `billing-mail` | An internal OAuth client and refresh token for the billing mailbox, scope `gmail.readonly` |
 | `openai`, `anthropic`, `openrouter` | The vendor's admin or management key (read usage and keys) |
 | Slack output | An incoming webhook per channel |
@@ -145,7 +146,7 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `run_start` | Start of `collect` and `runway` | `cmd`, `live`, `live_source`, `connectors_enabled`, `outputs`, `notion`, `heartbeat` |
 | `migrated` | After migrations run (`migrate`, `collect`, `runway`) | `applied`, `ms` |
 | `source_read` / `source_failed` | Each connector read in `collect` | `connector`, `from`, `to`, `backfill`, `inserted`, `updated`, `revised`, `removed`, `rejected`, `unreadable`, `duration_ms`; `error`, `name`, `code` on failure |
-| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
+| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
 | `http_retry` | Before each retry of a vendor, Slack or Notion request (429, 5xx, network error) | `source`, `path` (a Slack post names the channel, never the webhook), `status`, `attempt`, `wait_ms` |
 | `window_zeroing_skipped` | A read was not complete (unreadable rows, or refused facts): stored facts in its window are kept, not zeroed | `connector`, `window`, `reason`, `unreadable` or `rejected` |
 | `facts_written` | Each batch of spend facts stored | `connector`, `rows`, `inserted`, `updated`, `revised`, `removed`, `outcome` (commit or rollback) |

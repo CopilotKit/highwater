@@ -1,6 +1,7 @@
 /**
  * Leak guard for the engine. Fails when a file looks like it holds an org's real identifiers or a secret.
- * Shapes only: Slack ids, 12-digit cloud account numbers, Notion ids, token formats, real email domains.
+ * Shapes only: Slack ids, 12-digit cloud account numbers, Notion ids, Brex expense ids, Gmail message ids, token formats,
+ * real email domains.
  * An org can add its own literal deny-list from outside this folder (it must never live in here):
  *
  *   node scripts/leak-check.ts [--deny <file>] [--allow-path <regex>]...
@@ -23,6 +24,10 @@ const SHAPES: { name: string; re: RegExp }[] = [
   { name: "Slack member or channel id", re: /\b[UCWGB](?=[A-Z0-9]*\d)[A-Z0-9]{8,11}\b/g },
   { name: "12-digit account number", re: /(?<![\d.])\d{12}(?![\d.])/g },
   { name: "Notion id", re: /\b[0-9a-f]{32}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g },
+  // A Brex expense id is "expense_" and 20 or more lowercase letters and digits; fixtures use short made-up ids.
+  { name: "Brex expense id", re: /\bexpense_[a-z0-9]{20,}\b/g },
+  // A Gmail message id is 16 lowercase hex digits, starting with 1, holding a letter; fixtures use ids like "mail-msg-0001".
+  { name: "Gmail message id", re: /\b1(?=[0-9a-f]*[a-f])[0-9a-f]{15}\b/g },
   { name: "token", re: new RegExp(["gh[pousr]_[A-Za-z0-9]{20,}", "github_pat_[A-Za-z0-9_]{20,}", "xox[abprs]-[A-Za-z0-9-]{10,}", "AKIA[0-9A-Z]{16}", "sk-[A-Za-z0-9]{20,}", "hooks\\.slack\\.com/services/T", "-----BEGIN [A-Z ]*PRIVATE" + " KEY-----"].join("|"), "g") },
   // A domain is fake only when one of its whole labels is a reserved name (x.example.com, foo.test), so
   // addresses at latest.com or contest.io are still findings.

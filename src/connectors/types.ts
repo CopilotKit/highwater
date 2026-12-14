@@ -153,11 +153,20 @@ export interface FactInput {
 
 export type PaymentEventType = "succeeded" | "failed" | "declined" | "past_due" | "limit_warning" | "refund";
 
+/**
+ * The external id prefix of a card ledger's decline (spend-source toDeclines: `decline:<ledger id>`). No other source
+ * uses it, so it tells a ledger decline (its amount is what was tried only when `attempted`) from a billing email's.
+ */
+export const LEDGER_DECLINE_PREFIX = "decline:";
+
 export interface PaymentEventInput {
   externalId: string;
   vendor: string;
   type: PaymentEventType;
-  /** For a decline: what the merchant tried to charge (nothing was billed). */
+  /**
+   * For a decline: what the merchant tried to charge (nothing was billed) when `attempted`; null when a card ledger gave
+   * no usable amount; a billing email's first dollar amount otherwise.
+   */
   amount: number | null;
   currency: string | null;
   card: string | null;
@@ -166,6 +175,12 @@ export interface PaymentEventInput {
   cardholder?: string | null;
   /** Why it failed or was declined, in plain words, when the source says. */
   reason?: string | null;
+  /**
+   * Whether `amount` is what the merchant tried to charge: true on a card ledger's decline whose ledger gave it in USD
+   * whole cents, false on one whose amount is unknown. Not a billed amount (a ledger bills $0 on a decline) or a figure
+   * read from an email: left out (null) by every other source.
+   */
+  attempted?: boolean;
   seenAt: Date;
   summary: string;
 }

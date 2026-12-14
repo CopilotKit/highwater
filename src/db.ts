@@ -634,24 +634,39 @@ export async function countReviewedCharges(db: Db, businessIds: string[], config
 }
 
 /**
+ * Whether an event holds `attempted` as stored: false, or true only on a USD decline whose amount is whole cents and not
+ * negative. Migration 008's check holds all but whole cents; numeric(18,2) rounds a fraction of a cent to 0.00 before
+ * any check sees it, so that part is held here, before the write.
+ */
+function attemptedHolds(e: PaymentEventInput): boolean {
+  if (e.attempted !== true) return true;
+  const cents = e.amount == null ? NaN : e.amount * 100;
+  return e.type === "declined" && e.currency === "USD" && cents >= 0 && Math.abs(cents - Math.round(cents)) < 1e-6;
+}
+
+/**
  * Store payment events. An event read again takes the new read (a decline first stored with what was billed, $0,
- * gets the amount the merchant tried to charge, its card and its reason); a row that would not change is not written.
+ * gets the amount the merchant tried to charge, or null when that is unknown, and `attempted`, its card and its reason);
+ * a row that would not change is not written. Throws, before any write, on an event whose `attempted` does not hold
+ * (attemptedHolds): only a source bug makes one.
  * Returns the rows inserted or changed.
  */
 export async function upsertPaymentEvents(db: Db, connector: string, events: PaymentEventInput[]): Promise<number> {
+  const bad = events.filter((e) => !attemptedHolds(e)).map((e) => e.externalId);
+  if (bad.length) throw new Error(`payment events marked attempted that are not a USD decline of whole cents, not negative (${connector}): ${bad.join(", ")}`);
   let n = 0;
   for (const e of events) {
     const r = await db.query(
-      `insert into payment_event (connector, external_id, vendor, type, amount, currency, card, card_last4, cardholder, reason, summary, seen_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `insert into payment_event (connector, external_id, vendor, type, amount, currency, card, card_last4, cardholder, reason, summary, seen_at, attempted)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        on conflict (connector, external_id) do update set vendor = excluded.vendor, type = excluded.type, amount = excluded.amount,
          currency = excluded.currency, card = excluded.card, card_last4 = excluded.card_last4, cardholder = excluded.cardholder,
-         reason = excluded.reason, summary = excluded.summary, seen_at = excluded.seen_at
+         reason = excluded.reason, summary = excluded.summary, seen_at = excluded.seen_at, attempted = excluded.attempted
        where (payment_event.vendor, payment_event.type, payment_event.amount, payment_event.currency, payment_event.card, payment_event.card_last4,
-              payment_event.cardholder, payment_event.reason, payment_event.summary, payment_event.seen_at)
+              payment_event.cardholder, payment_event.reason, payment_event.summary, payment_event.seen_at, payment_event.attempted)
          is distinct from (excluded.vendor, excluded.type, excluded.amount, excluded.currency, excluded.card, excluded.card_last4,
-              excluded.cardholder, excluded.reason, excluded.summary, excluded.seen_at)`,
-      [connector, e.externalId, e.vendor, e.type, e.amount, e.currency, e.card, e.cardLast4 ?? null, e.cardholder ?? null, e.reason ?? null, e.summary, e.seenAt],
+              excluded.cardholder, excluded.reason, excluded.summary, excluded.seen_at, excluded.attempted)`,
+      [connector, e.externalId, e.vendor, e.type, e.amount, e.currency, e.card, e.cardLast4 ?? null, e.cardholder ?? null, e.reason ?? null, e.summary, e.seenAt, e.attempted ?? null],
     );
     n += r.rowCount ?? 0;
   }
@@ -776,20 +791,60 @@ export interface PaymentEventRow {
   reason: string | null;
   summary: string;
   seenAt: Date;
+  /**
+   * Whether `amount` is what the merchant tried (PaymentEventInput.attempted), as stored: true; false (a card ledger's
+   * decline whose amount is unknown); null (an event that is not a card ledger decline, or a ledger decline stored before
+   * `attempted` and not read since). Only true makes the amount what was tried (evaluate.ts declineAmount).
+   */
+  attempted: boolean | null;
 }
 
-type DbPaymentEvent = { id: number; connector: string; external_id: string; vendor: string; type: string; amount: number | null; card: string | null; card_last4: string | null; cardholder: string | null; reason: string | null; summary: string; seen_at: Date };
-const PAYMENT_EVENT_COLS = "id, connector, external_id, vendor, type, amount, card, card_last4, cardholder, reason, summary, seen_at";
-const toPaymentEvent = (x: DbPaymentEvent): PaymentEventRow => ({ id: x.id, connector: x.connector, externalId: x.external_id, vendor: x.vendor, type: x.type, amount: x.amount, card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, reason: x.reason, summary: x.summary, seenAt: x.seen_at });
+type DbPaymentEvent = { id: number; connector: string; external_id: string; vendor: string; type: string; amount: number | null; card: string | null; card_last4: string | null; cardholder: string | null; reason: string | null; summary: string; seen_at: Date; attempted: boolean | null };
+const PAYMENT_EVENT_COLS = "id, connector, external_id, vendor, type, amount, card, card_last4, cardholder, reason, summary, seen_at, attempted";
+const toPaymentEvent = (x: DbPaymentEvent): PaymentEventRow => ({ id: x.id, connector: x.connector, externalId: x.external_id, vendor: x.vendor, type: x.type, amount: x.amount, card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, reason: x.reason, summary: x.summary, seenAt: x.seen_at, attempted: x.attempted });
 
 export async function loadPaymentEvents(db: Db, since: Date): Promise<PaymentEventRow[]> {
   const r = await db.query<DbPaymentEvent>(`select ${PAYMENT_EVENT_COLS} from payment_event where seen_at >= $1 order by seen_at`, [since]);
   return r.rows.map(toPaymentEvent);
 }
 
-/** Payment events of the given types since `since`, newest first, at most `limit`. Read-only (the dashboard). */
+/**
+ * A card check in SQL: a decline whose amount is the $0.00 the merchant tried (evaluate.ts isZeroDecline, the same rule,
+ * held equal by a table test). Never null, so `not` it drops no row: `attempted is true` is false for null (a decline
+ * stored before `attempted` is not one), and `amount is not distinct from 0` is false for a null amount.
+ */
+export const CARD_CHECK_SQL = "(type = 'declined' and attempted is true and amount is not distinct from 0)";
+
+/**
+ * Payment events of the given types since `since`, newest first, at most `limit`, card checks left out before the limit
+ * (they are not payment problems, and must not push one out). Read-only (the dashboard).
+ */
 export async function loadRecentPaymentEvents(db: Db, since: Date, types: readonly string[], limit: number): Promise<PaymentEventRow[]> {
-  const r = await db.query<DbPaymentEvent>(`select ${PAYMENT_EVENT_COLS} from payment_event where seen_at >= $1 and type = any($2::text[]) order by seen_at desc, id desc limit $3`, [since, types, limit]);
+  const r = await db.query<DbPaymentEvent>(`select ${PAYMENT_EVENT_COLS} from payment_event where seen_at >= $1 and type = any($2::text[]) and not ${CARD_CHECK_SQL} order by seen_at desc, id desc limit $3`, [since, types, limit]);
+  return r.rows.map(toPaymentEvent);
+}
+
+/**
+ * A payment alert's scope key (`payment:<connector>:<external id>`, evaluate.ts paymentScopeKey) split into its event's
+ * connector and external id; null for any other key. A connector id holds no ":" (config ID), so the first one after
+ * the prefix ends it, and the external id keeps any it holds ("decline:...").
+ */
+export function paymentScopeParts(key: string): { connector: string; externalId: string } | null {
+  const m = /^payment:([^:]+):(.+)$/.exec(key);
+  return m ? { connector: m[1], externalId: m[2] } : null;
+}
+
+/**
+ * The payment events with these alert scope keys (paymentScopeParts), whatever their age: what an open payment alert is
+ * about, for its close reason. Matched on (connector, external_id), so the table's unique index serves it.
+ */
+export async function loadPaymentEventsByScope(db: Db, scopeKeys: readonly string[]): Promise<PaymentEventRow[]> {
+  const parts = scopeKeys.flatMap((k) => paymentScopeParts(k) ?? []);
+  if (!parts.length) return [];
+  const r = await db.query<DbPaymentEvent>(
+    `select ${PAYMENT_EVENT_COLS} from payment_event where (connector, external_id) in (select * from unnest($1::text[], $2::text[]))`,
+    [parts.map((p) => p.connector), parts.map((p) => p.externalId)],
+  );
   return r.rows.map(toPaymentEvent);
 }
 

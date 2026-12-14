@@ -11,6 +11,16 @@ export function parseAmount(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * Strict integer minor units (cents): a safe integer, or a string of digits with an optional "-" (trimmed). null for
+ * anything else: missing, "", "1e3", "12.5", 0.4, or beyond 2^53 - 1 (Number.MAX_SAFE_INTEGER, where integers stop
+ * being exact; numeric(18,2) holds more, so every value read here fits the database).
+ */
+export function parseCents(v: unknown): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^-?\d+$/.test(v.trim()) ? Number(v.trim()) : null;
+  return n != null && Number.isSafeInteger(n) ? n : null;
+}
+
 /** Integer minor units (cents) to dollars. null when the amount is missing or not a number. */
 export function fromCents(v: unknown): number | null {
   const n = parseAmount(v);

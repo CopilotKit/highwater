@@ -1,6 +1,7 @@
 import { envName, object } from "../../config/schema.ts";
 import { ApiError, listField } from "../../http.ts";
 import { bearer, fieldCursor, vendorClient } from "../client.ts";
+import { parseCents } from "../money.ts";
 import { entityRecords, payloads } from "../raw.ts";
 import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
 import { cardInfo as ledgerCardInfo, spendSource, spendSourceOptions, toCards as ledgerCards, toLedgerFacts, type CardInfo, type LedgerCard, type LedgerCharge, type LedgerFacts, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
@@ -73,7 +74,23 @@ export interface BrexExpense {
   payment?: { paymentInstrument?: { type?: string | null; id?: string | null } | null; status_reason?: string | null } | null;
 }
 
-const isUsd = (m: Money | null | undefined) => (m?.currency ?? "USD").toUpperCase() === "USD";
+/**
+ * A Brex Money's currency, trimmed and upper-cased. Null, missing or "" is USD, Brex's default (as for settled charges):
+ * "" names no currency, so it is read as missing.
+ */
+export const brexCurrency = (m: Money | null | undefined): string => (m?.currency ?? "").trim().toUpperCase() || "USD";
+const isUsd = (m: Money | null | undefined) => brexCurrency(m) === "USD";
+
+/**
+ * The one strict reader of a Brex Money as an attempted amount: its USD cents when it is in USD (brexCurrency) and its
+ * amount is whole cents in the safe integer range (money.ts parseCents: not "1e3", a fraction or beyond 2^53 - 1) and not
+ * negative (a merchant cannot try less than nothing). null otherwise: no USD amount, or one that cannot be read.
+ */
+export function parseBrexMoney(m: Money | null | undefined): number | null {
+  if (m?.amount == null || !isUsd(m)) return null;
+  const cents = parseCents(m.amount);
+  return cents != null && cents >= 0 ? cents : null;
+}
 
 /**
  * The name card rules match (classify.ts `card`): the card's name, else its last four digits (an unnamed card), else
@@ -207,11 +224,23 @@ async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput>
 
 /**
  * What the merchant tried to charge on a declined expense, in USD cents. Brex bills nothing on a decline (billing and USD
- * equivalent are $0), so the purchased amount comes first, then the merchant's original amount, when either is in USD.
+ * equivalent are $0), so neither of those is what was tried. Each amount is read by parseBrexMoney.
+ * - The purchased amount, when it reads and is not $0.00.
+ * - A $0.00 purchased amount when there is no original amount, or the original amount is 0 in any currency: a card
+ *   check (evaluate.ts isZeroDecline). A non-zero original amount (any currency, readable or not) says more was tried,
+ *   so the decline is not a card check: the rules below then apply.
+ * - Else the merchant's original amount, when it reads and is not $0.00: it can raise a decline's level, never silence
+ *   it. So a non-USD or unreadable purchase falls back to a usable original amount, and is never a card check.
+ * - Else unknown: the decline alerts as CRITICAL. A USD amount that is there but does not read is passed on as it is,
+ *   so spend-source attemptedAmount counts and logs it as unreadable; else null (no usable USD amount: none given, or
+ *   only a $0.00 original amount, which cannot be a card check).
  */
-function attemptedCents(e: BrexExpense): unknown {
-  const m = [e.purchased_amount, e.original_amount].find((x) => x?.amount != null && isUsd(x)) ?? (e.usd_equivalent_amount?.amount != null ? e.usd_equivalent_amount : isUsd(e.billing_amount) ? e.billing_amount : null);
-  return m?.amount;
+export function attemptedCents(e: BrexExpense): unknown {
+  const purchased = parseBrexMoney(e.purchased_amount);
+  if (purchased != null && (purchased > 0 || e.original_amount?.amount == null || parseCents(e.original_amount.amount) === 0)) return purchased;
+  const original = parseBrexMoney(e.original_amount);
+  if (original != null && original > 0) return original;
+  return [e.purchased_amount, e.original_amount].find((m) => m?.amount != null && isUsd(m) && parseBrexMoney(m) == null)?.amount ?? null;
 }
 
 /** Brex decline reasons (payment.status_reason) seen on real declines, in plain words. */
@@ -257,7 +286,8 @@ export const brex: Connector<BrexOptions> = spendSource<BrexOptions>({
     // Card charges post up to ~10 days after the swipe (pending -> posted).
     lookback: { days: 10 },
     // 1: per-charge card rows (card_charge) for the "paying an account we can't see" check; stored history is rebuilt once.
-    deriveVersion: 1,
+    // 2: a decline's `attempted` (payment_event, migration 008): every stored decline is marked once, from the raw store.
+    deriveVersion: 2,
   },
   options: optionsSchema,
   fetch: fetchBrex,

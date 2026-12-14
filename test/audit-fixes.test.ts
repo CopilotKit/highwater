@@ -72,7 +72,7 @@ function fakeBrex(expenses: "ok" | 403, seen: string[]): FetchLike {
       if (expenses === 403) return { ok: false, status: 403, json: async () => ({ code: "MISSING_SCOPE" }) };
       return ok({
         items: [
-          { id: "exp_declined", updated_at: "2026-12-11T08:00:00Z", purchased_at: "2026-12-11T07:30:00Z", expense_type: "CARD", payment_status: "DECLINED", status: "SETTLED", merchant: { raw_descriptor: "SEATCO INC", mcc: "5734", country: "USA" }, billing_amount: { amount: 312577, currency: "USD" } },
+          { id: "exp_declined", updated_at: "2026-12-11T08:00:00Z", purchased_at: "2026-12-11T07:30:00Z", expense_type: "CARD", payment_status: "DECLINED", status: "SETTLED", merchant: { raw_descriptor: "SEATCO INC", mcc: "5734", country: "USA" }, billing_amount: { amount: 0, currency: "USD" }, purchased_amount: { amount: 312577, currency: "USD" } },
         ],
         next_cursor: null,
       });
@@ -179,8 +179,8 @@ describe("card declines: the attempted amount, the reason, and a level by amount
   });
   after(async () => db?.end());
 
-  const collect = (expenses: Json[], logs: Json[] = []) =>
-    collectOnce({ config: CONFIG, db, env, now: NOW_, fetchImpl: fakeBrexDeclines(expenses), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["brex"] });
+  const collect = (expenses: Json[], logs: Json[] = [], now = NOW_) =>
+    collectOnce({ config: CONFIG, db, env, now, fetchImpl: fakeBrexDeclines(expenses), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["brex"] });
   const declineAlerts = async () => (await loadAlerts(db)).filter((a) => a.check === "payment_failed" && a.state === "open");
 
   it("a decline Brex billed $0 for shows the $30.94 the merchant tried to charge, the reason in plain words, the card, and is WARN", async () => {
@@ -228,6 +228,140 @@ describe("card declines: the attempted amount, the reason, and a level by amount
     const t = logs.find((l) => l.event === "alert_transition" && l.key === key);
     assert.equal(t?.notice ?? null, null, `no notice: ${JSON.stringify(t)}`);
     assert.equal(logs.filter((l) => l.event === "message_not_sent").length, 0, "nothing would post");
+  });
+
+  /** One decline as Brex returns it, with its purchased and original amounts replaced (undefined: Brex left it out). */
+  const tried = (id: string, money: Json | undefined) => {
+    const e = declineExpense(id, "2026-12-13T12:00:00Z", 0);
+    if (money === undefined) {
+      delete e.purchased_amount;
+      delete e.original_amount;
+    } else {
+      e.purchased_amount = money;
+      e.original_amount = money;
+    }
+    return e;
+  };
+
+  it("a decline that tried $0.00 in USD is a card check: no alert, and the stored row says the amount was tried", async () => {
+    await collect([tried("exp_check", { amount: 0, currency: "USD" })]);
+    assert.deepEqual(await declineAlerts(), []);
+    const r = await db.query("select amount, attempted from payment_event where external_id = 'decline:exp_check'");
+    assert.deepEqual(r.rows.map((x) => [Number(x.amount), x.attempted]), [[0, true]]);
+  });
+
+  /** [amount, attempted] as stored for a decline. */
+  const stored = async (externalId: string) => (await db.query("select amount, attempted from payment_event where external_id = $1", [externalId])).rows.map((x) => [x.amount == null ? null : Number(x.amount), x.attempted]);
+
+  it("a decline tried in euros (no USD amount known) alerts, CRITICAL as an unknown amount, not a $0.00 card check", async () => {
+    await collect([tried("exp_eur", { amount: 50000, currency: "EUR" })]);
+    const [a, ...rest] = await declineAlerts();
+    assert.equal(rest.length, 0);
+    assert.equal(a?.scopeKey, "payment:brex:decline:exp_eur");
+    assert.equal(a.level, Level.CRITICAL);
+    assert.equal(a.evidence.amount, null);
+    assert.deepEqual(await stored("decline:exp_eur"), [[null, false]]);
+  });
+
+  it("a decline with no purchased or original amount alerts, not as a $0.00 card check", async () => {
+    await collect([tried("exp_none", undefined)]);
+    const [a] = await declineAlerts();
+    assert.equal(a?.scopeKey, "payment:brex:decline:exp_none");
+    assert.equal(a.level, Level.CRITICAL);
+    assert.equal(a.evidence.amount, null);
+    assert.deepEqual(await stored("decline:exp_none"), [[null, false]]);
+  });
+
+  it("a decline that tried a fraction of a cent is an unknown amount, not a $0.00 card check: it alerts CRITICAL", async () => {
+    await collect([tried("exp_frac", { amount: 0.4, currency: "USD" })]);
+    const [a] = await declineAlerts();
+    assert.equal(a?.scopeKey, "payment:brex:decline:exp_frac");
+    assert.equal(a.level, Level.CRITICAL);
+    assert.deepEqual(await stored("decline:exp_frac"), [[null, false]]);
+  });
+
+  it("a decline read again that differs only in `attempted` is rewritten, and the derive logs the payment events it wrote", async () => {
+    const written = (logs: Json[]) => logs.filter((l) => l.event === "derived" && l.connector === "brex").reduce((t, l) => t + Number(l.payment_events_written), 0);
+    const check = tried("exp_check", { amount: 0, currency: "USD" });
+    const first: Json[] = [];
+    await collect([check], first);
+    assert.equal(written(first), 1);
+    // As a release before `attempted` stored it: the same row, `attempted` null.
+    await db.query("update payment_event set attempted = null where external_id = 'decline:exp_check'");
+    // Brex is read hourly: the next two reads are an hour apart.
+    const again: Json[] = [];
+    await collect([check], again, new Date(NOW_.getTime() + 3_600_000));
+    assert.equal(written(again), 1);
+    assert.deepEqual(await stored("decline:exp_check"), [[0, true]]);
+    const unchanged: Json[] = [];
+    await collect([check], unchanged, new Date(NOW_.getTime() + 2 * 3_600_000));
+    assert.equal(written(unchanged), 0);
+  });
+
+  it("a decline stored before this release and older than the Brex re-read is marked once from the raw store, with no extra Brex call", async () => {
+    // Read on Nov 20 and again on Dec 12 (its raw record is stored), then left as a release before `attempted` left it:
+    // null, derive version 1. The Dec 13 read starts 10 days before the Dec 12 one and derives from Dec 1, so it does
+    // not read it again.
+    const nov = { ...tried("exp_nov", { amount: 0, currency: "USD" }), purchased_at: "2026-11-20T12:00:00Z", updated_at: "2026-11-20T12:00:00Z" };
+    await collect([nov], [], new Date("2026-11-20T12:08:00Z"));
+    await collect([nov], [], new Date("2026-12-12T12:08:00Z"));
+    await db.query("update payment_event set attempted = null where external_id = 'decline:exp_nov'");
+    await db.query("delete from marker where name like 'derive-version#brex#%'");
+    await db.query("insert into marker (name) values ('derive-version#brex#1')");
+    const calls: string[] = [];
+    const counted: FetchLike = async (url, init) => {
+      calls.push(new URL(url).pathname);
+      return fakeBrexDeclines([])(url, init);
+    };
+    const logs: Json[] = [];
+    await collectOnce({ config: CONFIG, db, env, now: NOW_, fetchImpl: counted, log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["brex"] });
+    assert.deepEqual(await stored("decline:exp_nov"), [[0, true]]);
+    const rebuilt = logs.filter((l) => l.event === "derive_version_rebuilt" && l.connector === "brex");
+    assert.equal(rebuilt.length, 1);
+    assert.equal(rebuilt[0].state, "ok", "the rebuild ran, not skipped");
+    assert.ok(Number(rebuilt[0].ranges) > 0);
+    assert.equal(calls.filter((c) => c === "/v1/expenses").length, 1, "only the run's own read called Brex for expenses");
+    // Once: the version is marked, so the next run does not rebuild again.
+    const next: Json[] = [];
+    await collectOnce({ config: CONFIG, db, env, now: new Date(NOW_.getTime() + 3_600_000), fetchImpl: counted, log: (m) => next.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["brex"] });
+    assert.deepEqual(next.filter((l) => String(l.event).startsWith("derive_version")), []);
+  });
+
+  it("a Brex rebuild that fails is logged and does not stop the run; it is retried, then given up after three runs", async () => {
+    // A stored decline from Nov 20 whose raw record no longer derives (a reason code that is not text): only the rebuild reads it.
+    const nov = { ...tried("exp_nov", { amount: 0, currency: "USD" }), purchased_at: "2026-11-20T12:00:00Z", updated_at: "2026-11-20T12:00:00Z" };
+    await collect([nov], [], new Date("2026-11-20T12:08:00Z"));
+    // Read again on Dec 12, so the runs below (from Dec 13) read from Dec 2 and leave the Nov 20 record to the rebuild.
+    await collect([nov], [], new Date("2026-12-12T12:08:00Z"));
+    await db.query("update raw_record set payload = jsonb_set(payload, '{payment,status_reason}', '404') where connector = 'brex' and key = 'exp_nov'");
+    await db.query("delete from marker where name like 'derive-version#brex#%'");
+    const runs: Json[][] = [];
+    for (let h = 0; h < 4; h++) {
+      const logs: Json[] = [];
+      // A real decline in the run's own read: its alert must still open while the rebuild fails.
+      const summary = await collect([tried("exp_now", { amount: 4200, currency: "USD" })], logs, new Date(NOW_.getTime() + h * 3_600_000));
+      assert.ok(summary.sources.some((x) => x.connector === "brex" && x.state === "ok"), "the run went on");
+      runs.push(logs);
+    }
+    const events = runs.map((logs) => logs.filter((l) => String(l.event).startsWith("derive_version")).map((l) => [l.event, l.try ?? null]));
+    assert.deepEqual(events, [
+      [["derive_version_rebuild_failed", 1]],
+      [["derive_version_rebuild_failed", 2]],
+      [["derive_version_rebuild_failed", 3], ["derive_version_rebuild_abandoned", null]],
+      [],
+    ]);
+    assert.deepEqual((await declineAlerts()).map((a) => a.scopeKey), ["payment:brex:decline:exp_now"]);
+  });
+
+  it("a decline stored before this release with the billed $0, never read again, alerts as an unknown amount (CRITICAL), not as $0.00", async () => {
+    // As an earlier release stored it: the billed $0, no `attempted`. Brex no longer returns it, so nothing rewrites it.
+    await db.query("insert into payment_event (connector, external_id, vendor, type, amount, currency, card, summary, seen_at) values ('brex', 'decline:exp_old', 'WORKSUITE', 'declined', 0, 'USD', null, 'card declined at WORKSUITE*RECUR', '2026-12-12T12:00:00Z')");
+    await collect([]);
+    const [a] = await declineAlerts();
+    assert.equal(a?.scopeKey, "payment:brex:decline:exp_old");
+    assert.equal(a.level, Level.CRITICAL);
+    assert.doesNotMatch(String(a.evidence.text), /\$0\.00/);
+    assert.equal(a.evidence.attempted, null);
   });
 });
 

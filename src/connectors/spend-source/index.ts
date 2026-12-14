@@ -1,8 +1,8 @@
 import { boolean, list, object, record, string, type Schema } from "../../config/schema.ts";
 import { fact } from "../facts.ts";
-import { AmountCounter, fromCents } from "../money.ts";
+import { AmountCounter, fromCents, parseCents } from "../money.ts";
 import { viaRaw } from "../raw.ts";
-import { emptyOutput, type CardChargeInput, type CardInput, type CollectContext, type CollectOutput, type Connector, type ConnectorDescription, type DeriveContext, type FactInput, type FetchOutput, type HeldChargeInput, type PaymentEventInput, type RawRecord } from "../types.ts";
+import { emptyOutput, LEDGER_DECLINE_PREFIX, type CardChargeInput, type CardInput, type CollectContext, type CollectOutput, type Connector, type ConnectorDescription, type DeriveContext, type FactInput, type FetchOutput, type HeldChargeInput, type PaymentEventInput, type RawRecord } from "../types.ts";
 import { classifyCharge, cleanDescriptor, excludeRuleSchema, mergeReviews, merchantRuleSchema, personalSchema, PERSONAL_REASON, reviewedChargeSchema, type ClassifyOptions, type ReviewedCharge } from "./classify.ts";
 
 /**
@@ -60,8 +60,10 @@ export interface LedgerDecline {
   descriptor: string;
   mcc: string | null;
   /**
-   * What the merchant tried to charge, in USD cents, when known. Not the billed amount: a ledger bills nothing on a
-   * decline. A decline is never spend; this amount is for the alert and its level only.
+   * What the merchant tried to charge, in USD cents, when known. null when the ledger has no usable USD amount (none
+   * given, or for Brex only a $0.00 original amount, which cannot be a card check); a USD amount that does not read is
+   * passed as given (attemptedAmount logs it). Not the billed amount: a ledger bills nothing on a decline. A decline is
+   * never spend; this amount is for the alert and its level only.
    */
   attemptedUsdCents: unknown;
   /** Why it was declined, in plain words ("card budget limit reached"), when the ledger says. */
@@ -199,22 +201,36 @@ export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, ca
 }
 
 /**
+ * A decline's attempted amount in dollars, from the ledger's USD cents, when it is known: whole cents (money.ts
+ * parseCents: an integer in the safe range, not "1e3" or a fraction) and not negative. So "exactly $0.00" (a card
+ * check, evaluate.ts isZeroDecline) is decided here, on integer cents, never by numeric(18,2) rounding a fraction of a
+ * cent to 0.00 when it is stored. `unknown`: why it is not known, for the read's log: no usable USD amount, or one that
+ * does not read (not whole cents, negative, out of range, not a number).
+ */
+export function attemptedAmount(cents: unknown): { amount: number | null; unknown: "no_usd_amount" | "invalid_amount" | null } {
+  if (cents == null) return { amount: null, unknown: "no_usd_amount" };
+  const n = parseCents(cents);
+  return n != null && n >= 0 ? { amount: n === 0 ? 0 : n / 100, unknown: null } : { amount: null, unknown: "invalid_amount" };
+}
+
+/**
  * Declines -> "declined" payment events, one each, with the amount the merchant tried to charge, the reason, and the
  * card (name, last four, holder) when the ledger names it. The vendor is the service the merchant maps to (classify.ts,
  * by merchant only, so a decline maps the same whichever card it was tried on), else the cleaned descriptor.
  */
 export function toDeclines(declines: LedgerDecline[], o: ClassifyOptions, cards: Map<string, CardInfo> = new Map()): PaymentEventInput[] {
   return declines.map((d) => {
-    const amount = fromCents(d.attemptedUsdCents);
+    const { amount } = attemptedAmount(d.attemptedUsdCents);
     const cls = classifyCharge({ descriptor: d.descriptor, merchantName: "", mcc: d.mcc, cardName: null, amount }, o);
     const vendor = cls.disposition === "service" ? cls.service : cleanDescriptor(d.descriptor) || d.descriptor;
     const card = d.cardId ? cards.get(d.cardId) : undefined;
     return {
-      externalId: `decline:${d.id}`,
+      externalId: `${LEDGER_DECLINE_PREFIX}${d.id}`,
       vendor,
       type: "declined",
       amount,
       currency: amount != null ? "USD" : null,
+      attempted: amount != null,
       card: card?.name ?? null,
       cardLast4: card?.last4 ?? null,
       cardholder: card?.holder ?? null,
@@ -264,9 +280,12 @@ export function deriveLedger(source: string, read: LedgerRead, ctx: DeriveContex
   out.cardCharges = r.charges;
   out.cards = toCards(read.cards);
   out.paymentEvents = toDeclines(read.declines, ctx.options, info);
+  // A decline whose attempted amount is unknown is still stored (it alerts as CRITICAL); the read logs each by its id, and counts why.
+  const unknown = read.declines.map((d) => attemptedAmount(d.attemptedUsdCents).unknown);
+  read.declines.forEach((d, i) => unknown[i] && ctx.log({ event: `${source}_decline_amount_unknown`, id: d.id, reason: unknown[i] }));
   // Charges with no USD amount or an unreadable amount are not stored: the read is not complete.
   out.unreadable = r.nonUsd + r.invalidAmounts;
-  ctx.log({ event: `${source}_classified`, from: ctx.window.from, to: ctx.window.to, transactions: read.charges.length, facts: out.facts.length, services: r.counts.services, excluded: r.counts.excluded, unclassified: r.counts.unclassified, personal: r.counts.personal, reviewed: r.counts.reviewed, stored_reviews: ctx.chargeReviews?.length ?? 0, held: r.held.length, card_charges: r.charges.length, declines: out.paymentEvents.length, skipped_non_usd: r.nonUsd, invalid_amounts: r.invalidAmounts, unreadable: out.unreadable });
+  ctx.log({ event: `${source}_classified`, from: ctx.window.from, to: ctx.window.to, transactions: read.charges.length, facts: out.facts.length, services: r.counts.services, excluded: r.counts.excluded, unclassified: r.counts.unclassified, personal: r.counts.personal, reviewed: r.counts.reviewed, stored_reviews: ctx.chargeReviews?.length ?? 0, held: r.held.length, card_charges: r.charges.length, declines: out.paymentEvents.length, declines_no_usd_amount: unknown.filter((u) => u === "no_usd_amount").length, declines_invalid_amount: unknown.filter((u) => u === "invalid_amount").length, skipped_non_usd: r.nonUsd, invalid_amounts: r.invalidAmounts, unreadable: out.unreadable });
   return out;
 }
 

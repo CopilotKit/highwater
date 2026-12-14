@@ -244,6 +244,8 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
     assert.ok(!o.body.includes("$9,999"), "the card charge for the CI runner is not counted");
     assert.match(o.body, /href="\/service\?id=ci-runner"/);
     assert.match(o.body, /CI runner is 4\.1x its usual day/); // the alert banner
+    // CI runner's status counts its contributor's acknowledged alert too: its key (contributorKey) names CI runner exactly.
+    assert.match(o.body, /open since [^<]*\(\+1\)/);
     // Top level is services only: how they are paid (cards, payment problems) lives on the payment health page.
     for (const k of ["Ops card", "Dev card", "payment failing", "above 90% of limit", "Card at", "Payment failed"]) assert.ok(!o.body.includes(k), `no ${k} on the overview`);
     assert.match(o.body, /href="\/service\?id=hosting"/);
@@ -294,6 +296,9 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
     assert.match(al.body, /Acknowledged \(1\)/);
     assert.match(al.body, /CI runner is 4\.1x its usual day/);
     assert.match(al.body, /card declined: limit reached/);
+    assert.ok(al.body.includes("EXAMPLE*SUITE"), "control: a card decline that tried money is listed");
+    // A $0.00 card check is not a payment problem: not listed (no green "Watch" row among the failures).
+    assert.ok(!al.body.includes("EXAMPLE*CARDCHECK"), "no $0.00 card check among the payment problems");
     assert.match(al.body, /HTTP 503 from the card API/);
     assert.match(al.body, /92%/); // Ops card: 4,600 of 5,000
     assert.match(al.body, /Ops card/); // cards live here, on the payment health page

@@ -72,13 +72,14 @@ export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, window: 
   const accountPayments = res.accountPayments ? await upsertAccountPayments(d.db, k.id, res.accountPayments, d.log) : null;
   const src = spendSourceCounts(d.config, k.id, kept);
   d.log({ event: "spend_source", connector: k.id, counted: src.counted, payment_only: src.paymentOnly });
-  await upsertPaymentEvents(d.db, k.id, res.paymentEvents);
+  // Rows inserted or changed (a decline read again with a new amount or `attempted`); unchanged rows are not written.
+  const paymentEventsWritten = await upsertPaymentEvents(d.db, k.id, res.paymentEvents);
   await upsertCards(d.db, k.id, res.cards);
   // Usage a source reports per person and model (push sources): replaced for the window, never counted as spend.
   const reported = res.reported ? await replaceReported(d.db, k.id, window, res.reported, d.log) : null;
   if (reported) d.log({ event: "reported_written", connector: k.id, from: window.from, to: window.to, ...reported });
   const out: Derived = { facts: res.facts.length, facts_written: w, excluded: excluded.length, held: held.written, held_removed: held.removed, paymentEvents: res.paymentEvents.length, cards: res.cards.length, unparsed: res.unparsed, unreadable, records: records.length };
-  d.log({ event: "derived", connector: k.id, from: window.from, to: window.to, native: pair.native, records: records.length, facts: res.facts.length, ...w, excluded: excluded.length, held: held.written, held_removed: held.removed, ...(charges ? { card_charges: charges.written, card_charges_removed: charges.removed } : {}), ...(accountPayments != null ? { account_payments: accountPayments } : {}), paymentEvents: res.paymentEvents.length, cards: res.cards.length, unreadable, ms: Date.now() - t0 });
+  d.log({ event: "derived", connector: k.id, from: window.from, to: window.to, native: pair.native, records: records.length, facts: res.facts.length, ...w, excluded: excluded.length, held: held.written, held_removed: held.removed, ...(charges ? { card_charges: charges.written, card_charges_removed: charges.removed } : {}), ...(accountPayments != null ? { account_payments: accountPayments } : {}), paymentEvents: res.paymentEvents.length, payment_events_written: paymentEventsWritten, cards: res.cards.length, unreadable, ms: Date.now() - t0 });
   return out;
 }
 

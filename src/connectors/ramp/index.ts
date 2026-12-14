@@ -1,7 +1,7 @@
-import { envName, object } from "../../config/schema.ts";
+import { envName, number, object } from "../../config/schema.ts";
 import { ConnectorError } from "../../errors.ts";
 import { ApiError, listField, unexpectedShape } from "../../http.ts";
-import { addDays } from "../../time.ts";
+import { addDays, daysBetween } from "../../time.ts";
 import { bearer, oauthToken, vendorClient, type VendorClient } from "../client.ts";
 import { entityRecords, payloads } from "../raw.ts";
 import { spendSource, spendSourceOptions, type LedgerCard, type LedgerCharge, type LedgerDecline, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
@@ -23,7 +23,14 @@ import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types
  *   GET  {base}/developer/v1/users             users, to name cardholders
  */
 const SOURCE = "ramp";
+/** Pages of the card and user lists (100 a page). */
 const MAX_PAGES = 100;
+/**
+ * Default pages (100 transactions each, declines included) per day the transactions read asks for: 1,000 a day. The
+ * read's page cap is this times its days (the window plus SWIPE_TO_SETTLE_DAYS, so at least 310), so a long
+ * backfill gets room in proportion. Past the cap the read fails loudly; `transaction_pages_per_day` raises it.
+ */
+const TRANSACTION_PAGES_PER_DAY = 10;
 /** The production API. The sandbox is https://demo-api.ramp.com. */
 const PRODUCTION = "https://api.ramp.com";
 const HOSTS = new Set(["api.ramp.com", "demo-api.ramp.com"]);
@@ -43,12 +50,17 @@ const STATES = new Set([...SETTLED, "DECLINED", "PENDING", "PENDING_INITIATION",
 /** The common spend source options, card_owners keyed by last four or Ramp user id (a UUID), and the app's credentials. */
 export interface RampOptions extends SpendSourceOptions {
   auth: { client_id_env: string; client_secret_env: string; base_url_env: string };
+  /** The transactions read's page cap per day read (TRANSACTION_PAGES_PER_DAY when unset). */
+  transaction_pages_per_day?: number;
 }
 
-const optionsSchema = spendSourceOptions(
-  /^(\d{4}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/,
-  object({ client_id_env: envName("RAMP_CLIENT_ID"), client_secret_env: envName("RAMP_CLIENT_SECRET"), base_url_env: envName("RAMP_BASE_URL") }),
-);
+const optionsSchema = object({
+  ...spendSourceOptions(
+    /^(\d{4}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/,
+    object({ client_id_env: envName("RAMP_CLIENT_ID"), client_secret_env: envName("RAMP_CLIENT_SECRET"), base_url_env: envName("RAMP_BASE_URL") }),
+  ).shape,
+  transaction_pages_per_day: number({ default: TRANSACTION_PAGES_PER_DAY, min: 1 }),
+});
 
 /** ApiSignedAmount: integer minor units (cents for USD), negative for refunds and credits. */
 interface SignedAmount {
@@ -300,16 +312,28 @@ async function session(ctx: CollectContext<RampOptions>, base: string) {
   };
   /**
    * Every page of a list: `page.next` is the next page's full URL, followed only on the same API host. Only `page.next:
-   * null` ends a list (nextPage): a read that did not reach its end fails, so it never removes what is stored.
+   * null` ends a list (nextPage): a read that did not reach its end fails, so it never removes what is stored. `cap`: a
+   * page cap other than MAX_PAGES, and the option that raises it, named in the error (page_cap_hit is logged too).
    */
-  const list = <T>(path: string, query: Record<string, string>): Promise<T[]> =>
-    client.pages<T, string>(path, async (cursor) => {
-      if (cursor && !URL.canParse(cursor)) throw new ConnectorError(`ramp: a next page that is not a URL (${path}) was not followed`);
-      if (cursor && new URL(cursor).origin !== base) throw new ConnectorError(`ramp: a next page outside ${base} (${path}) was not followed`);
-      const body = await get(cursor ?? `${path}?${new URLSearchParams({ page_size: "100", ...query })}`);
-      const items = listField<T>(body, "data", SOURCE, path);
-      return { items, next: nextPage(body, path) };
-    });
+  const list = <T>(path: string, query: Record<string, string>, cap?: { pages: number; option: string }): Promise<T[]> => {
+    let pages = 0;
+    return client.pages<T, string>(
+      path,
+      async (cursor) => {
+        if (cursor && !URL.canParse(cursor)) throw new ConnectorError(`ramp: a next page that is not a URL (${path}) was not followed`);
+        if (cursor && new URL(cursor).origin !== base) throw new ConnectorError(`ramp: a next page outside ${base} (${path}) was not followed`);
+        const body = await get(cursor ?? `${path}?${new URLSearchParams({ page_size: "100", ...query })}`);
+        const items = listField<T>(body, "data", SOURCE, path);
+        const next = nextPage(body, path);
+        if (cap && next && ++pages >= cap.pages) {
+          ctx.log({ event: "page_cap_hit", source: SOURCE, what: path, pages: cap.pages, option: cap.option });
+          throw new ConnectorError(`ramp: ${path} has more than ${cap.pages} pages; stopped so a partial read is not stored (raise ${cap.option} in the connector's options)`);
+        }
+        return { items, next };
+      },
+      cap ? cap.pages + 1 : undefined,
+    );
+  };
   return { list };
 }
 
@@ -341,7 +365,10 @@ async function fetchRamp(ctx: CollectContext<RampOptions>): Promise<FetchOutput>
   if (!declines) ctx.log({ event: "ramp_declines_skipped", reason: "declines: false" });
   // Without state, Ramp lists every state but DECLINED; ALL adds the declines. to_date is exclusive: swipes through window.to.
   const swiped = { from_date: `${addDays(ctx.window.from, -SWIPE_TO_SETTLE_DAYS)}T00:00:00Z`, to_date: `${addDays(ctx.window.to, 1)}T00:00:00Z` };
-  const txs = await s.list<RampTransaction>("/developer/v1/transactions", { ...swiped, ...(declines ? { state: "ALL" } : {}) });
+  // The page cap grows with the days asked for, so a long backfill or a busy account is not refused for its size.
+  const days = daysBetween(ctx.window.from, ctx.window.to) + 1 + SWIPE_TO_SETTLE_DAYS;
+  const pages = Math.ceil((ctx.options.transaction_pages_per_day ?? TRANSACTION_PAGES_PER_DAY) * days);
+  const txs = await s.list<RampTransaction>("/developer/v1/transactions", { ...swiped, ...(declines ? { state: "ALL" } : {}) }, { pages, option: "transaction_pages_per_day" });
   const cards = new Map<string, RampCard>();
   for (const c of [...physical, ...virtual]) cards.set(c.id, c);
   for (const c of [...physicalTerminated, ...virtualTerminated]) cards.set(c.id, { ...c, listed_terminated: true });

@@ -247,10 +247,17 @@ interface SyncRead {
 }
 
 /**
- * One sync per collect: the run calls fetch once per planned range with the same fetchImpl and `now`, so the ranges
- * share one read of each Item's history (keyed by connector, time, host and a hash of the tokens; one per fetchImpl).
+ * One sync per read: the collect calls fetch once per planned range with the same read cache (CollectContext.readCache),
+ * so the ranges share one read of each Item's history (keyed by connector, time, host and a hash of the tokens). The
+ * collect clears the cache when the read ends, so no Item's history stays in memory after it. Without a read cache
+ * (outside a collect), each fetch syncs on its own.
  */
-const syncs = new WeakMap<FetchLike, { key: string; read: Promise<SyncRead> }>();
+class HeldSync {
+  readonly read: Promise<SyncRead>;
+  constructor(read: Promise<SyncRead>) {
+    this.read = read;
+  }
+}
 
 /**
  * Every access token's Item through /transactions/sync, from the start (this first pass keeps no cursor). An Item that
@@ -320,12 +327,16 @@ async function fetchPlaid(ctx: CollectContext<PlaidOptions>): Promise<FetchOutpu
   const host = plaidHost(ctx.secrets.environment_env, auth.environment_env);
   const tokens = accessTokens(ctx.secrets.access_tokens_env);
   if (!tokens.length) throw new ConnectorError(`plaid: no access token in env var ${auth.access_tokens_env}`);
-  const key = [ctx.id, ctx.now.getTime(), host, createHash("sha256").update(tokens.join("\n")).digest("hex")].join("\u0000");
-  let sync = syncs.get(ctx.fetchImpl);
-  if (sync?.key !== key) {
-    const entry = { key, read: syncAll(ctx, host, tokens) };
-    syncs.set(ctx.fetchImpl, entry);
-    entry.read.catch(() => syncs.get(ctx.fetchImpl) === entry && syncs.delete(ctx.fetchImpl));
+  const key = ["plaid.sync", ctx.id, ctx.now.getTime(), host, createHash("sha256").update(tokens.join("\n")).digest("hex")].join("\u0000");
+  const cache = ctx.readCache;
+  const held = cache?.get(key);
+  let sync = held instanceof HeldSync ? held : null;
+  if (!sync) {
+    const entry = new HeldSync(syncAll(ctx, host, tokens));
+    if (cache) {
+      cache.set(key, entry);
+      entry.read.catch(() => cache.get(key) === entry && cache.delete(key));
+    }
     sync = entry;
   }
   const read = await sync.read;

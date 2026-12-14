@@ -219,6 +219,48 @@ describe("Ramp pagination", () => {
     assert.ok(logs.some((l) => l.event === "page_cap_hit" && l.source === "ramp"), JSON.stringify(logs.filter((l) => l.event === "page_cap_hit")));
   });
 
+  /** The transactions list as `pages` pages of one transaction each (null: it never ends); other lists from fakeRamp. */
+  const pagedTransactions = (pages: number | null): FakeRamp => {
+    const f = fakeRamp();
+    const fetchImpl: FetchLike = async (url, init) => {
+      const u = new URL(url);
+      if (u.pathname !== "/developer/v1/transactions") return f.fetch(url, init);
+      f.calls.push({ url, method: "GET", headers: init?.headers ?? {}, body: undefined });
+      const n = Number(u.searchParams.get("start") ?? "0");
+      const next = new URL(url);
+      next.searchParams.set("start", String(n + 1));
+      return respond(200, { data: [txn(`ramp-txn-p${n}`)], page: { next: pages != null && n + 1 >= pages ? null : next.toString() } });
+    };
+    return { fetch: fetchImpl, calls: f.calls };
+  };
+
+  it("a transactions read longer than 100 pages succeeds: the cap scales with the days read (window plus the 30-day swipe lookback)", async () => {
+    const f = pagedTransactions(150);
+    const { logs } = await collect(f);
+    assert.equal(f.calls.filter((c) => new URL(c.url).pathname === "/developer/v1/transactions").length, 150);
+    assert.equal(logs.find((l) => l.event === "ramp_read")?.transactions, 150);
+    assert.ok(!logs.some((l) => l.event === "page_cap_hit"));
+  });
+
+  it("a transactions list that never ends still fails loudly at the safety cap, naming the option that raises it", async () => {
+    const f = pagedTransactions(null);
+    const logs: Json[] = [];
+    await assert.rejects(
+      ramp.collect!({ id: "ramp", options: { ...OPTIONS, transaction_pages_per_day: 2 }, secrets: SECRETS, window: WINDOW, now: new Date(), fetchImpl: f.fetch, log: (m) => logs.push(m) }),
+      /ramp: .*more than 84 pages.*transaction_pages_per_day/,
+    );
+    assert.equal(f.calls.filter((c) => new URL(c.url).pathname === "/developer/v1/transactions").length, 84, "2 pages a day over 42 days (12 window days + 30)");
+    assert.ok(logs.some((l) => l.event === "page_cap_hit" && l.source === "ramp" && l.pages === 84), JSON.stringify(logs.filter((l) => l.event === "page_cap_hit")));
+  });
+
+  it("transaction_pages_per_day must be at least 1", () => {
+    const yaml = `version: 1\norg: { name: X }\nconnectors:\n  cards: { type: ramp, transaction_pages_per_day: 0 }\n`;
+    assert.throws(() => parseConfig(yaml), /transaction_pages_per_day/);
+    const options = parseConfig(yaml.replace(": 0", ": 25")).connectors.find((x) => x.id === "cards")?.options;
+    assert.ok(options && typeof options === "object" && "transaction_pages_per_day" in options);
+    assert.equal(options.transaction_pages_per_day, 25);
+  });
+
   it("a next page on another host is refused (the bearer token is never sent off Ramp)", async () => {
     const f = fakeRamp();
     const elsewhere: FetchLike = async (url, init) => (new URL(url).pathname === "/developer/v1/users" ? respond(200, { data: [], page: { next: "https://attacker.example.com/developer/v1/users?start=x" } }) : f.fetch(url, init));

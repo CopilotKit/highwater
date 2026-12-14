@@ -282,12 +282,20 @@ describe("plaid review fixes (PR 17)", () => {
   it("5: window.to is honored, and several ranges in one read page Plaid once", async () => {
     const { fetchImpl, calls } = scripted((token) => ({ status: 200, body: syncPage({ added: token === TOKEN_A ? [txn("t-sep", "2026-09-10"), txn("t-oct", "2026-10-15"), txn("t-dec", "2026-12-03"), txn("t-late", "2026-12-11")] : [] }) }));
     const now = new Date("2026-12-12T17:00:00Z");
-    const run = (from: string, to: string) => plaid.fetch!({ id: "plaid-cards", options: options(), secrets: SECRETS, window: { from, to, backfill: true }, now, fetchImpl, log: () => {} });
+    const readCache = new Map<string, unknown>();
+    const run = (from: string, to: string) => plaid.fetch!({ id: "plaid-cards", options: options(), secrets: SECRETS, window: { from, to, backfill: true }, now, fetchImpl, log: () => {}, readCache });
     const first = await run("2026-09-01", "2026-09-30");
     const second = await run("2026-12-01", "2026-12-05");
     assert.deepEqual(txKeys(first.records), ["t-sep 2026-09-10"], "nothing after window.to");
     assert.deepEqual(txKeys(second.records), ["t-dec 2026-12-03", "t-oct 2026-10-15"], "the second range gets its own days and the history between the ranges, nothing after its end");
     assert.deepEqual(calls, [TOKEN_A, TOKEN_B], "each Item is paged once for the whole read");
+  });
+
+  it("5b: outside a collect (no read cache) nothing is kept: a second fetch with the same fetchImpl and time pages Plaid again", async () => {
+    const { fetchImpl, calls } = scripted(() => ({ status: 200, body: syncPage({ added: [txn("t-dec", "2026-12-03")] }) }));
+    await readWith(fetchImpl);
+    await readWith(fetchImpl);
+    assert.deepEqual(calls, [TOKEN_A, TOKEN_B, TOKEN_A, TOKEN_B], "no sync is held in module memory between reads");
   });
 
   it("6: unknown accounts, id-less accounts and removed rows, and missing amounts are counted; cents are rounded safely", async () => {
@@ -356,6 +364,30 @@ describe("plaid review fixes on Postgres (PR 17): what the raw store keeps", { s
     state.status = "HISTORICAL_UPDATE_COMPLETE";
     assert.equal((await collect("2026-12-10T09:00:00Z")).good, true);
     assert.deepEqual(await stored(), ["t-a 2026-12-03", "t-b 2026-12-05", "t-old 2026-11-03"]);
+  });
+
+  it("5c: the sync is held only for one collect: the read cache is empty after it, and a second collect at the same time reads Plaid again", async () => {
+    const original = plaid.fetch!;
+    const caches: Map<string, unknown>[] = [];
+    plaid.fetch = (ctx) => {
+      if (ctx.readCache) caches.push(ctx.readCache);
+      return original(ctx);
+    };
+    try {
+      state.txs = [txn("t-a", "2026-12-03")];
+      state.status = "HISTORICAL_UPDATE_COMPLETE";
+      sync.calls.length = 0;
+      assert.equal((await collect("2026-12-11T15:00:00Z", { backfillFrom: "2026-09-01" })).good, true);
+      assert.ok(caches.length >= 2, "the collect read several ranges, each with the read cache");
+      assert.equal(new Set(caches).size, 1, "one cache for every range of one read");
+      assert.equal(caches[0].size, 0, "nothing is held once the collect ends");
+      state.txs = [txn("t-a", "2026-12-03"), txn("t-new", "2026-12-04")];
+      assert.equal((await collect("2026-12-11T15:00:00Z")).good, true);
+      assert.deepEqual(sync.calls, [TOKEN_A, TOKEN_A], "the second collect synced again, not from the memory of the first");
+      assert.ok((await stored()).includes("t-new 2026-12-04"), "the second collect stored what Plaid sends now");
+    } finally {
+      plaid.fetch = original;
+    }
   });
 
   it("5: a backfill with several ranges pages Plaid once, and each range keeps its own days", async () => {

@@ -392,6 +392,23 @@ describe("refunds and credits are not charges", () => {
     assert.equal(groups[0].total, 30);
   });
 
+  it("R7b: a partial refund of a charge reviewed as business is not listed and does not lower the personal total", () => {
+    const groups = personalByHolder([
+      { ...row("p1", "2026-04-02", "EXAMPLE SALON", 80, "1111", "Kai Example"), reviewed: true },
+      row("p2", "2026-04-05", "EXAMPLE SALON", -30, "1111", "Kai Example"), // part of p1
+      row("p3", "2026-04-20", "EXAMPLE SALON", -50, "1111", "Kai Example"), // the rest of p1
+      row("p4", "2026-04-21", "EXAMPLE SALON", -10, "1111", "Kai Example"), // more than p1 has left: stays
+      { ...row("p5", "2026-03-01", "EXAMPLE FLORIST", 60, "1111", "Kai Example"), reviewed: true },
+      row("p6", "2026-04-01", "EXAMPLE FLORIST", -20, "1111", "Kai Example"), // 31 days after: stays
+      { ...row("p7", "2026-04-03", "EXAMPLE GROCER", 40, "1111", "Kai Example"), reviewed: true },
+      row("p8", "2026-04-04", "EXAMPLE GROCER", -45, "1111", "Kai Example"), // larger than the charge: stays
+      row("p9", "2026-04-07", "EXAMPLE BARBER", 30, "1111", "Kai Example"),
+    ]);
+    assert.deepEqual(groups.map((g) => g.charges.map((c) => c.id)), [["p6", "p8", "p9", "p4"]], "only the refunds that cannot be part of a business charge are listed");
+    assert.equal(groups[0].refunds, 3);
+    assert.equal(groups[0].total, 30 - 10 - 20 - 45);
+  });
+
   it("R8: a pair across the edge of the days shown cancels in both periods; only the days shown are listed", () => {
     const rows = [
       row("x1", "2026-11-28", "EXAMPLE PHARMACY", 25, "4242", "Sam Example"),

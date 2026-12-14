@@ -670,18 +670,32 @@ export const REFUND_WINDOW_DAYS = 30;
 /**
  * The rows less each charge that a full refund cancels, and that refund: same card and merchant, the same amount, the
  * refund posted on or up to REFUND_WINDOW_DAYS days after the charge. Refunds are taken oldest first, and each cancels at
- * most one charge, the earliest it can: so every pair that can be matched is.
+ * most one charge, the earliest it can: so every pair that can be matched is. A refund that cancels no charge is part of
+ * a charge reviewed as business (and left out with it) when it is on the same card and merchant, posted on or up to
+ * REFUND_WINDOW_DAYS days after that charge, and no larger than what that charge has not had refunded yet (the earliest
+ * such charge takes it).
  */
 function withoutFullRefunds(rows: PersonalCharge[]): PersonalCharge[] {
   const cents = (n: number) => Math.round(n * 100);
   const same = (a: PersonalCharge, b: PersonalCharge) => a.card === b.card && a.cardLast4 === b.cardLast4 && a.merchant === b.merchant;
   const gone = new Set<PersonalCharge>();
+  const left = new Map<PersonalCharge, number>(); // a business charge's cents not yet refunded
   const refunds = rows.filter((r) => r.amount < 0).sort((a, b) => a.day.localeCompare(b.day));
   for (const r of refunds) {
     const charge = rows
       .filter((c) => c.amount > 0 && !gone.has(c) && same(c, r) && cents(c.amount) === -cents(r.amount) && c.day <= r.day && addDays(c.day, REFUND_WINDOW_DAYS) >= r.day)
       .sort((a, b) => a.day.localeCompare(b.day))[0];
-    if (charge) gone.add(charge).add(r);
+    if (charge) {
+      gone.add(charge).add(r);
+      continue;
+    }
+    const business = rows
+      .filter((c) => c.amount > 0 && c.reviewed && !gone.has(c) && same(c, r) && (left.get(c) ?? cents(c.amount)) >= -cents(r.amount) && c.day <= r.day && addDays(c.day, REFUND_WINDOW_DAYS) >= r.day)
+      .sort((a, b) => a.day.localeCompare(b.day))[0];
+    if (business) {
+      left.set(business, (left.get(business) ?? cents(business.amount)) + cents(r.amount));
+      gone.add(r);
+    }
   }
   return rows.filter((r) => !gone.has(r));
 }

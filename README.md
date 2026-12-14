@@ -46,6 +46,7 @@ The screenshots come from the website and use invented figures.
 | `claude-code` | Claude Code usage pushed over OpenTelemetry (OTLP/HTTP metrics) to `POST /otlp/v1/metrics`, by person and model; reported usage, never added to totals |
 | `brex` | Brex card charges, cards, limits and declines (a card ledger) |
 | `billing-mail` | Billing notices in a Gmail mailbox (invoices, failed payments, past due) |
+| `mercury` | **Experimental, needs testers.** Mercury debit and credit card charges, cards and cardholders through the Mercury API (a card ledger; no declines). See [docs/connectors.md](docs/connectors.md#mercury-mercury) |
 
 Seat plans that no vendor API reports, such as a Claude Team plan (the Anthropic Admin API covers API spend only), come from the card ledger: map the merchant to its own subscription service, so seats and extra usage never hide inside the API bill.
 

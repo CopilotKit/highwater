@@ -2,6 +2,11 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Mercury spend source (experimental, needs testers).** A new `mercury` connector reads Mercury debit and credit card transactions, cards and cardholders with the Mercury API (`GET /api/v1/transactions`, `/cards`, `/users`) and a Read Only token (`MERCURY_API_TOKEN`), and applies the same card rules as Brex. A card purchase is usage. A card credit is a refund, so it pairs with its charge in the personal-looking charges. Pending, failed and reversed transactions are skipped. ACH, wires, transfers and fees are not card spend. MCC rules work (the merchant category code). Mercury lists no declines. `auth.environment: sandbox` reads the Mercury sandbox. It has not been run against a real Mercury account. `collect` logs one `connector_experimental` line when it is enabled. What is unverified and how to report: [docs/connectors.md](docs/connectors.md#mercury-mercury).
+- **Leak check.** `npm run leak-check` also fails on a Mercury API token.
+
 ## 0.8.5 (2026-12-14)
 
 - **Refunds and credits are not charges.** In the dashboard's personal-looking charges, a negative amount is a refund or credit: its row is tagged "refund" and it is counted apart ("2 charges, 1 refund"), in each cardholder's header and in the summary. A charge and its full refund (same card and merchant, the same amount, the refund posted on or up to 30 days after the charge) leave the list, and a cardholder with nothing else left leaves it too. A partial refund, or a refund with no matching charge, stays as a refund row, and the totals still net it. Each refund cancels the earliest charge it can, so every pair that can be matched is. A charge refunded in the next month is listed in neither month (refunds are matched over 30 days around the days shown, up to today). A refund of a charge reviewed as business, full or partial, is not listed either and does not lower the total: a refund on the same card and merchant, posted on or up to 30 days after that charge, and no larger than the part of it not yet refunded (the earliest such charge takes it). A refund row has no [X] ("Mark as company"), and the "reviewed as business" line and the `web_personal` log count charges only (the log also gives `refunds`).

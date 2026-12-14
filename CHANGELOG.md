@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.8.3 (2026-12-13)
+
+- **Mark a personal-looking charge as company.** Each row of the dashboard's personal-looking charges has an [X] ("Mark as company"). An admin's click stores a review of that one charge (`charge_review`, with who and when) and the row leaves the list. Every later collect and `rederive` applies it. The config's `reviewed_charges` win: a charge they name has no [X], and a click on it is refused. The review writes through its own database login (`web.review_database_url_env`, grants in `docs/deploy.md`); without it there is no [X].
+
 ## 0.8.2 (2026-12-13)
 
 - **Card declines show the attempted amount.** A declined card charge shows what the merchant tried to charge (not the $0 billed), why it was declined in plain words (for example "card budget limit reached") and the card (last four, name and holder, admin only on the dashboard). A decline is a warning under $100 and critical at $100 or more, or when the same merchant and card have kept declining for more than 7 days (`checks.payment.decline_critical_at`, `decline_repeat_days`). Declines still never count as spend.

@@ -3,7 +3,7 @@ import { fact } from "../facts.ts";
 import { AmountCounter, fromCents } from "../money.ts";
 import { viaRaw } from "../raw.ts";
 import { emptyOutput, type CardChargeInput, type CardInput, type CollectContext, type CollectOutput, type Connector, type ConnectorDescription, type DeriveContext, type FactInput, type FetchOutput, type HeldChargeInput, type PaymentEventInput, type RawRecord } from "../types.ts";
-import { classifyCharge, cleanDescriptor, excludeRuleSchema, merchantRuleSchema, personalSchema, PERSONAL_REASON, reviewedChargeSchema, type ClassifyOptions } from "./classify.ts";
+import { classifyCharge, cleanDescriptor, excludeRuleSchema, mergeReviews, merchantRuleSchema, personalSchema, PERSONAL_REASON, reviewedChargeSchema, type ClassifyOptions, type ReviewedCharge } from "./classify.ts";
 
 /**
  * SpendSource: the abstraction for card and payment ledgers (Brex first; Ramp, Rippling, Mercury, Plaid later). The
@@ -153,17 +153,18 @@ const bump = (m: Record<string, number>, k: string) => {
  * Settled charges -> charge facts (the cash basis) on the posted day, one line item under the service the merchant
  * maps to (classify.ts). Purchases are usage; refunds are negative refund facts. Excluded and unclassified charges are
  * returned as `held`, never as facts. A charge with no USD amount is skipped and counted in `nonUsd` (never stored as
- * dollars); an unreadable amount is counted in `invalidAmounts`.
+ * dollars); an unreadable amount is counted in `invalidAmounts`. `stored`: reviews from the database (charge_review),
+ * applied after the config's reviewed_charges (mergeReviews: the config wins).
  */
-export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, cards: Map<string, CardInfo>): LedgerFacts {
+export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, cards: Map<string, CardInfo>, stored: ReviewedCharge[] = []): LedgerFacts {
   const facts: FactInput[] = [];
   const held: HeldChargeInput[] = [];
   const cardCharges: CardChargeInput[] = [];
   const counts: LedgerCounts = { services: {}, excluded: {}, unclassified: {}, personal: {}, reviewed: {} };
   const money = new AmountCounter();
   let nonUsd = 0;
-  // Reviewed charges (config reviewed_charges) go before every rule.
-  const rules: ClassifyOptions = { ...o, reviewed: o.reviewed_charges ?? o.reviewed };
+  // Reviewed charges (config reviewed_charges, then stored reviews) go before every rule.
+  const rules: ClassifyOptions = { ...o, reviewed: mergeReviews(o.reviewed_charges ?? o.reviewed, stored) };
   const reviewedIds = new Set((rules.reviewed ?? []).map((r) => r.id));
   for (const t of charges) {
     const { kind, date } = t;
@@ -229,10 +230,10 @@ export function toCards(cards: LedgerCard[]): CardInput[] {
   return cards.filter((c) => c.active).map((c) => ({ externalId: c.id, name: c.displayName, limit: fromCents(c.limitCents), available: fromCents(c.availableCents), period: c.period, currency: c.currency }));
 }
 
-/** The transaction ids a spend source's reviewed_charges (its parsed options) clear as business: the overview's reviewed count. */
-export function reviewedChargeIds(options: unknown): string[] {
+/** A spend source's reviewed_charges (its parsed options): each transaction id and whether it is cleared as business. */
+export function reviewedChargeIds(options: unknown): { id: string; business: boolean }[] {
   const list = options && typeof options === "object" && "reviewed_charges" in options ? options.reviewed_charges : null;
-  return Array.isArray(list) ? list.flatMap((r: unknown) => (r && typeof r === "object" && "id" in r && typeof r.id === "string" && !("verdict" in r && r.verdict === "personal") ? [r.id] : [])) : [];
+  return Array.isArray(list) ? list.flatMap((r: unknown) => (r && typeof r === "object" && "id" in r && typeof r.id === "string" ? [{ id: r.id, business: !("verdict" in r && r.verdict === "personal") }] : [])) : [];
 }
 
 /**
@@ -240,7 +241,15 @@ export function reviewedChargeIds(options: unknown): string[] {
  * connector with the SpendSource capability (Connector.reviewedCharges), whatever its vendor.
  */
 export function reviewedIdsOf(connectors: { connector: Connector; options: unknown }[]): string[] {
-  return connectors.flatMap((k) => k.connector.reviewedCharges?.(k.options) ?? []);
+  return connectors.flatMap((k) => k.connector.reviewedCharges?.(k.options) ?? []).flatMap((r) => (r.business ? [r.id] : []));
+}
+
+/**
+ * Every transaction id the configured spend sources' reviewed_charges name, whatever the verdict: those charges are
+ * decided by the config, never by a review given in the dashboard (classify.ts mergeReviews).
+ */
+export function configuredReviewIdsOf(connectors: { connector: Connector; options: unknown }[]): string[] {
+  return connectors.flatMap((k) => k.connector.reviewedCharges?.(k.options) ?? []).map((r) => r.id);
 }
 
 /** The common derive: a normalized ledger read -> facts, held charges, card charges, cards and declines. No vendor call. */
@@ -249,7 +258,7 @@ export function deriveLedger(source: string, read: LedgerRead, ctx: DeriveContex
   const info = cardInfo(read.cards, read.users, ctx.options.card_owners);
   const holders = [...info.values()].filter((c) => c.holder).length;
   ctx.log({ event: `${source}_cardholders`, cards: info.size, known: holders, unknown: info.size - holders, configured: Object.keys(ctx.options.card_owners ?? {}).length });
-  const r = toLedgerFacts(read.charges, ctx.options, info);
+  const r = toLedgerFacts(read.charges, ctx.options, info, ctx.chargeReviews);
   out.facts = r.facts;
   out.held = r.held;
   out.cardCharges = r.charges;
@@ -257,7 +266,7 @@ export function deriveLedger(source: string, read: LedgerRead, ctx: DeriveContex
   out.paymentEvents = toDeclines(read.declines, ctx.options, info);
   // Charges with no USD amount or an unreadable amount are not stored: the read is not complete.
   out.unreadable = r.nonUsd + r.invalidAmounts;
-  ctx.log({ event: `${source}_classified`, from: ctx.window.from, to: ctx.window.to, transactions: read.charges.length, facts: out.facts.length, services: r.counts.services, excluded: r.counts.excluded, unclassified: r.counts.unclassified, personal: r.counts.personal, reviewed: r.counts.reviewed, held: r.held.length, card_charges: r.charges.length, declines: out.paymentEvents.length, skipped_non_usd: r.nonUsd, invalid_amounts: r.invalidAmounts, unreadable: out.unreadable });
+  ctx.log({ event: `${source}_classified`, from: ctx.window.from, to: ctx.window.to, transactions: read.charges.length, facts: out.facts.length, services: r.counts.services, excluded: r.counts.excluded, unclassified: r.counts.unclassified, personal: r.counts.personal, reviewed: r.counts.reviewed, stored_reviews: ctx.chargeReviews?.length ?? 0, held: r.held.length, card_charges: r.charges.length, declines: out.paymentEvents.length, skipped_non_usd: r.nonUsd, invalid_amounts: r.invalidAmounts, unreadable: out.unreadable });
   return out;
 }
 

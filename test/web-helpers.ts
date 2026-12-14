@@ -109,9 +109,10 @@ export type FakeIssuer = Awaited<ReturnType<typeof fakeIssuer>>;
 
 /**
  * One running app: the real web server with the real auth gate, pointed at the fake issuer. `dbUrl`
- * defaults to a database that is not there (the gate needs none); `yaml` replaces the base test config.
+ * defaults to a database that is not there (the gate needs none); `yaml` replaces the base test config. `reviewDbUrl`:
+ * the review login, with which admins may mark charges as company (none by default).
  */
-export async function app(issuer: FakeIssuer, o: { dbUrl?: string; yaml?: string; authorizedUsers?: string[]; authorizedAdmins?: string[] } = {}) {
+export async function app(issuer: FakeIssuer, o: { dbUrl?: string; yaml?: string; authorizedUsers?: string[]; authorizedAdmins?: string[]; reviewDbUrl?: string } = {}) {
   const logs: Record<string, unknown>[] = [];
   const log = (m: Record<string, unknown>) => logs.push(m);
   const db = connect(o.dbUrl ?? "postgres://127.0.0.1:1/none_test");
@@ -121,16 +122,20 @@ export async function app(issuer: FakeIssuer, o: { dbUrl?: string; yaml?: string
   await new Promise((r) => probe.close(r));
   const config = configWith(WEB(`http://localhost:${port}`, accessLists(o.authorizedUsers ?? [DEFAULT_ADMIN], o.authorizedAdmins ?? [DEFAULT_ADMIN])), o.yaml);
   const auth = createWebAuth({ web: config.web, secrets: webAuthSecrets(config, ENV), log, provider: issuer.endpoints() });
-  const server = startWeb({ config, db, port, log, auth });
+  const reviewDb = o.reviewDbUrl ? connect(o.reviewDbUrl) : null;
+  const server = startWeb({ config, db, port, log, auth, reviewDb });
   await new Promise((r) => server.once("listening", r));
   const url = `http://127.0.0.1:${port}`;
   return {
     url,
+    /** The configured public URL: what a browser on the page sends as Origin. */
+    publicUrl: `http://localhost:${port}`,
     logs,
     server,
     async close() {
       server.close();
       await db.end();
+      await reviewDb?.end();
     },
   };
 }
@@ -212,12 +217,13 @@ export interface PwPage {
   keyboard: { press(key: string): Promise<void> };
   mouse: { move(x: number, y: number): Promise<void> };
   goBack(): Promise<unknown>;
+  reload(): Promise<unknown>;
   url(): string;
   on(event: "console", fn: (m: { text(): string }) => void): void;
   screenshot(o: { path: string; fullPage?: boolean }): Promise<unknown>;
 }
 export interface PwBrowser {
-  newContext(o: { viewport: { width: number; height: number } }): Promise<{ addCookies(c: { name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean; sameSite: "Lax" }[]): Promise<void>; newPage(): Promise<PwPage> }>;
+  newContext(o: { viewport: { width: number; height: number }; colorScheme?: "light" | "dark" }): Promise<{ addCookies(c: { name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean; sameSite: "Lax" }[]): Promise<void>; newPage(): Promise<PwPage> }>;
   close(): Promise<void>;
 }
 export interface Pw {
@@ -236,10 +242,13 @@ export async function playwright(): Promise<{ pw: Pw | null; why: string }> {
   }
 }
 
-/** A headless browser and a page signed in as `session` (the Set-Cookie value), at `viewport`. */
-export async function signedInPage(pw: Pw, session: string, viewport = { width: 1440, height: 900 }): Promise<{ browser: PwBrowser; p: PwPage }> {
+/**
+ * A headless browser and a page signed in as `session` (the Set-Cookie value), at `viewport`, in `colorScheme` (default
+ * light), with the cookie for `host` (127.0.0.1, or localhost to browse at the public URL as a real visitor does).
+ */
+export async function signedInPage(pw: Pw, session: string, viewport = { width: 1440, height: 900 }, colorScheme: "light" | "dark" = "light", host = "127.0.0.1"): Promise<{ browser: PwBrowser; p: PwPage }> {
   const browser = await pw.chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM } : {}) });
-  const ctx = await browser.newContext({ viewport });
-  await ctx.addCookies([{ name: SESSION, value: session.split(";")[0].slice(SESSION.length + 1), domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  const ctx = await browser.newContext({ viewport, colorScheme });
+  await ctx.addCookies([{ name: SESSION, value: session.split(";")[0].slice(SESSION.length + 1), domain: host, path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
   return { browser, p: await ctx.newPage() };
 }

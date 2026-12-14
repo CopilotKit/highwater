@@ -36,7 +36,7 @@ Secrets are environment variables. The config names them (`token_env: BREX_TOKEN
 
 ## Database logins
 
-Use three logins, so each service can do only what it needs:
+Use one login per role, so each service can do only what it needs:
 
 - **Collector**: owner of the schema (runs migrations, writes facts and alerts).
 - **Web**: read-only.
@@ -60,6 +60,14 @@ Use three logins, so each service can do only what it needs:
   create policy push_only on raw_record as restrictive to highwater_push using (connector = 'claude-code') with check (connector = 'claude-code');
   create policy push_only on push_state as restrictive to highwater_push using (connector = 'claude-code') with check (connector = 'claude-code');
   create policy push_only on reported_usage as restrictive to highwater_push using (connector = 'claude-code') with check (connector = 'claude-code');
+  ```
+- **Reviews** (optional: the dashboard's "Mark as company" [X] on personal-looking charges): name an env var in `web.review_database_url_env` and set it on the web service. This login can only store reviews and reclassify the held charge reviewed. Without it there is no [X] and no review endpoint. Run after the collector has migrated:
+  ```sql
+  create role highwater_review login password '<generate>';
+  grant connect on database <db> to highwater_review;
+  grant usage on schema public to highwater_review;
+  grant select, insert, update on charge_review to highwater_review;
+  grant select, update (disposition, reason, detail) on held_charge to highwater_review;
   ```
 
 

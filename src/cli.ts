@@ -183,7 +183,13 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       const s = pushSecrets(k, env);
       return pushEndpoint({ connector: k, key: s.key, db: connect(s.databaseUrl, jsonLog), timeZone: config.org.time_zone, log: jsonLog });
     });
-    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes });
+    // Reviews ("Mark as company") write through their own login; without it (or without a login gate) there are none.
+    const reviewEnv = config.web.review_database_url_env;
+    const reviewUrl = reviewEnv ? env[reviewEnv]?.trim() : undefined;
+    if (reviewEnv && !reviewUrl) jsonLog({ event: "reviews_disabled", reason: `env var ${reviewEnv} is not set` });
+    else if (reviewUrl && !auth) jsonLog({ event: "reviews_disabled", reason: "no web.auth: reviews need a signed-in admin" });
+    const reviewDb = reviewUrl && auth ? connect(reviewUrl, jsonLog) : null;
+    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb });
     return new Promise<number>(() => undefined);
   }
   console.error(USAGE);

@@ -1,7 +1,7 @@
 import { PERSONAL_REASON } from "../connectors/spend-source/classify.ts";
 import { CASH_BASES } from "../connectors/types.ts";
 import { EXCLUDED_SUFFIX } from "../spend/exclusions.ts";
-import { countHeldCharges, lastRuns, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
+import { countReviewedCharges, lastRuns, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
 import { loadRecentAlerts } from "../spend/alert-store.ts";
 import type { AlertRow } from "../spend/alerts.ts";
 
@@ -80,14 +80,21 @@ export function readExcluded(db: Db, fromDay: string, toDay: string): Promise<Ex
   return loadExcluded(db, fromDay, toDay);
 }
 
-/** Personal-looking card charges (excluded as PERSONAL_REASON) posted in [fromDay, toDay]: the overview's last section. */
-export function readPersonal(db: Db, fromDay: string, toDay: string): Promise<PersonalCharge[]> {
-  return loadPersonalCharges(db, PERSONAL_REASON, fromDay, toDay);
+/**
+ * Personal-looking card charges (excluded as PERSONAL_REASON) posted in [fromDay, toDay]: the overview's last section.
+ * A charge marked as company in the dashboard (charge_review) is left out, unless the config's reviewed_charges name
+ * it (`configured`: their ids; the config wins).
+ */
+export function readPersonal(db: Db, fromDay: string, toDay: string, configured: string[] = []): Promise<PersonalCharge[]> {
+  return loadPersonalCharges(db, PERSONAL_REASON, fromDay, toDay, configured);
 }
 
-/** How many of the reviewed charges (config reviewed_charges ids) were posted in [fromDay, toDay]. */
-export function readReviewedCount(db: Db, ids: string[], fromDay: string, toDay: string): Promise<number> {
-  return countHeldCharges(db, ids, fromDay, toDay);
+/**
+ * How many charges posted in [fromDay, toDay] were reviewed as business: by the config (`businessIds`, of the ids
+ * its reviewed_charges name, `configured`) or marked as company in the dashboard.
+ */
+export function readReviewedCount(db: Db, businessIds: string[], configured: string[], fromDay: string, toDay: string): Promise<number> {
+  return countReviewedCharges(db, businessIds, configured, fromDay, toDay);
 }
 
 /**

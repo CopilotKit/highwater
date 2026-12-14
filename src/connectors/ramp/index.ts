@@ -1,6 +1,6 @@
 import { envName, object } from "../../config/schema.ts";
 import { ConnectorError } from "../../errors.ts";
-import { ApiError, listField } from "../../http.ts";
+import { ApiError, listField, unexpectedShape } from "../../http.ts";
 import { addDays } from "../../time.ts";
 import { bearer, oauthToken, vendorClient, type VendorClient } from "../client.ts";
 import { entityRecords, payloads } from "../raw.ts";
@@ -14,12 +14,12 @@ import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types
  *
  * EXPERIMENTAL: built from Ramp's OpenAPI schema (docs.ramp.com/openapi/developer-api.json) and tested against fixtures in
  * its shape only. No live Ramp account has run it yet (docs/connectors.md, "Experimental: needs testers"); `collect` logs
- * one `connector_experimental` line at start when it is enabled (describe.experimental).
+ * one `connector_experimental` line each time it reads Ramp (describe.experimental).
  *
  *   POST {base}/developer/v1/token             client credentials (HTTP Basic) -> access token
  *   GET  {base}/developer/v1/transactions      settled, pending and declined card transactions (state=ALL), paged by page.next
- *   GET  {base}/developer/v1/cards/physical    physical cards (last four, display name, holder)
- *   GET  {base}/developer/v1/cards/virtual     virtual cards (holder only)
+ *   GET  {base}/developer/v1/cards/physical    physical cards (last four, display name, holder): live, then terminated
+ *   GET  {base}/developer/v1/cards/virtual     virtual cards (holder only): live, then terminated
  *   GET  {base}/developer/v1/users             users, to name cardholders
  */
 const SOURCE = "ramp";
@@ -30,12 +30,15 @@ const HOSTS = new Set(["api.ramp.com", "demo-api.ramp.com"]);
 const SCOPES = ["transactions:read", "cards:read", "users:read"];
 /**
  * Days before the window that transactions are asked for. Ramp filters on the swipe (`user_transaction_time`), not the
- * settlement: a swipe up to this many days before the window that settles inside it is still read (the raw store drops
- * stored transactions of the covered days that a read lacks).
+ * settlement: a swipe up to this many days before the window that settles inside it is still read. A read is complete
+ * only for the swipe days it asked for, so only unsettled transactions (stored on their swipe day) are removed when a
+ * read lacks them; settled ones (stored on their settlement day) are never removed by a read (RAMP_KINDS).
  */
 const SWIPE_TO_SETTLE_DAYS = 30;
 /** Transaction states that are settled: the charge counts on its settlement day (the cash basis). */
 const SETTLED = new Set(["CLEARED", "COMPLETION"]);
+/** Every transaction state in Ramp's schema (`ALL` is a filter only). ramp_read counts any other as unknown. */
+const STATES = new Set([...SETTLED, "DECLINED", "PENDING", "PENDING_INITIATION", "ERROR"]);
 
 /** The common spend source options, card_owners keyed by last four or Ramp user id (a UUID), and the app's credentials. */
 export interface RampOptions extends SpendSourceOptions {
@@ -79,8 +82,13 @@ export interface RampCard {
   cardholder_id?: string | null;
   /** Virtual cards. */
   user_id?: string | null;
-  /** Physical cards: ACTIVE, CHIP_LOCKED, SUSPENDED, TERMINATED or UNACTIVATED. */
+  /** Physical cards: ACTIVE, CHIP_LOCKED, SUSPENDED, TERMINATED or UNACTIVATED. Virtual cards have none. */
   state?: string | null;
+  /**
+   * Set by this connector, not Ramp: the card came from a terminated-cards list (`include_terminated_only` or
+   * `is_terminated`). A virtual card has no state, so this is how it reads as terminated.
+   */
+  listed_terminated?: boolean;
 }
 
 /** User from GET /developer/v1/users. */
@@ -90,8 +98,12 @@ export interface RampUser {
   last_name?: string | null;
 }
 
-/** Raw record kinds (raw store): transactions by id on their settlement day (else the swipe's), cards and users by id. */
-export const RAMP_KINDS = { transaction: "ramp.transaction", card: "ramp.card", user: "ramp.user" } as const;
+/**
+ * Raw record kinds (raw store), each by id. Settled transactions on their settlement day: never removed by a read, since a
+ * read asks by swipe day and cannot prove a settlement day complete. Unsettled ones (pending, declined, other states) on
+ * their swipe day: removed when a read of that day lacks them. Cards and users with no day.
+ */
+export const RAMP_KINDS = { settled: "ramp.settled", unsettled: "ramp.unsettled", card: "ramp.card", user: "ramp.user" } as const;
 
 const isUsd = (m: SignedAmount | null | undefined) => (m?.currency ?? "").trim().toUpperCase() === "USD";
 const day = (s: string | null | undefined) => s?.slice(0, 10) || null;
@@ -130,7 +142,7 @@ export function ledgerCard(c: RampCard): LedgerCard {
     displayName: c.display_name || (c.last_four ? `card ending ${c.last_four}` : c.id),
     last4: c.last_four || null,
     userId: c.cardholder_id ?? c.user_id ?? null,
-    active: c.state !== "TERMINATED",
+    active: c.state !== "TERMINATED" && !c.listed_terminated,
     limitCents: null,
     availableCents: null,
     period: null,
@@ -160,30 +172,57 @@ export function declineReason(code: string | null | undefined): string | null {
 }
 
 /**
- * A declined Ramp transaction on the ledger. The amount tried is the declined amount when it is USD, else the entity
- * amount when that is; else unknown (the decline alerts as CRITICAL). A USD value that is not whole cents or is negative
- * is passed on as it is, for spend-source attemptedAmount to count as unreadable.
+ * The USD cents a declined transaction tried to move: the declined amount when it is USD, else the entity amount only
+ * when it is USD and above zero (nothing settles on a decline, so an entity amount of 0 says nothing about the attempt and
+ * must never make a real decline a $0.00 card check); else null (unknown: logged, and the decline alerts as CRITICAL).
+ * Signed: a declined refund or credit is negative. A USD value that is not whole cents is passed on as it is.
  */
+export function declinedCents(t: RampTransaction): unknown {
+  const declined = t.decline_details?.declined_amount;
+  if (declined?.value != null && isUsd(declined)) return declined.value;
+  const entity = t.entity_amount;
+  return entity && isUsd(entity) && typeof entity.value === "number" && entity.value > 0 ? entity.value : null;
+}
+
+/** A declined refund or credit (a negative declined amount): money back to the business was declined, not a payment by it. */
+export function isDeclinedRefund(t: RampTransaction): boolean {
+  const cents = declinedCents(t);
+  return t.state === "DECLINED" && typeof cents === "number" && cents < 0;
+}
+
+/** A declined Ramp transaction on the ledger: the amount tried (declinedCents), why, the card, and when it was swiped. */
 export function ledgerDecline(t: RampTransaction): LedgerDecline {
-  const tried = [t.decline_details?.declined_amount, t.entity_amount].find((m) => m?.value != null && isUsd(m));
   return {
     id: t.id,
     descriptor: t.merchant_descriptor || t.merchant_name || "(unknown merchant)",
     mcc: t.merchant_category_code || null,
-    attemptedUsdCents: tried?.value ?? null,
+    attemptedUsdCents: declinedCents(t),
     reason: declineReason(t.decline_details?.reason),
     cardId: t.card_id ?? null,
+    // fetchRamp stores no decline without a swipe time (ramp_decline_time_unknown), so 0 is never reached from the store.
     seenAt: t.user_transaction_time ?? 0,
   };
 }
 
+const isSettled = (t: RampTransaction) => Boolean(t.state && SETTLED.has(t.state));
+
+/**
+ * The raw store day of a transaction: a settled one's settlement day, any other's swipe day. null: it cannot be dated (a
+ * settled transaction with no settlement or accounting date, or another with no swipe time), so it is not stored and the
+ * read counts it as unreadable.
+ */
+export const storedDay = (t: RampTransaction): string | null => (isSettled(t) ? postedDay(t) : day(t.user_transaction_time));
+
 /**
  * Stored Ramp records -> the normalized ledger. Cardholders come from /users, and from the transactions themselves
  * (card_holder) for anyone /users does not list; a card a transaction names that no card list has is added unlisted
- * (inactive, so it is not shown with the cards) with the transaction's holder.
+ * (inactive, so it is not shown with the cards) with the transaction's holder. A transaction stored both unsettled and
+ * settled (the read that settled it removed nothing) counts once, settled. A declined refund is not a decline.
  */
 function normalizeRamp(records: RawRecord[]): LedgerRead {
-  const txs = payloads<RampTransaction>(records, RAMP_KINDS.transaction);
+  const byId = new Map<string, RampTransaction>();
+  for (const t of [...payloads<RampTransaction>(records, RAMP_KINDS.unsettled), ...payloads<RampTransaction>(records, RAMP_KINDS.settled)]) byId.set(t.id, t);
+  const txs = [...byId.values()];
   const cards = payloads<RampCard>(records, RAMP_KINDS.card).map(ledgerCard);
   const users = payloads<RampUser>(records, RAMP_KINDS.user).map(ledgerUser);
   const userIds = new Set(users.map((u) => u.id));
@@ -203,7 +242,7 @@ function normalizeRamp(records: RawRecord[]): LedgerRead {
     cards,
     users,
     charges: txs.filter((t) => t.state !== "DECLINED").map(ledgerCharge),
-    declines: txs.filter((t) => t.state === "DECLINED").map(ledgerDecline),
+    declines: txs.filter((t) => t.state === "DECLINED" && !isDeclinedRefund(t)).map(ledgerDecline),
   };
 }
 
@@ -243,39 +282,75 @@ async function session(ctx: CollectContext<RampOptions>, base: string) {
       return client.get(path);
     }
   };
-  /** Every page of a list: `page.next` is the next page's full URL, followed only on the same API host. */
+  /**
+   * Every page of a list: `page.next` is the next page's full URL, followed only on the same API host. Only `page.next:
+   * null` ends a list (nextPage): a read that did not reach its end fails, so it never removes what is stored.
+   */
   const list = <T>(path: string, query: Record<string, string>): Promise<T[]> =>
     client.pages<T, string>(path, async (cursor) => {
       if (cursor && !URL.canParse(cursor)) throw new ConnectorError(`ramp: a next page that is not a URL (${path}) was not followed`);
       if (cursor && new URL(cursor).origin !== base) throw new ConnectorError(`ramp: a next page outside ${base} (${path}) was not followed`);
       const body = await get(cursor ?? `${path}?${new URLSearchParams({ page_size: "100", ...query })}`);
       const items = listField<T>(body, "data", SOURCE, path);
-      const next = (body as { page?: { next?: unknown } | null }).page?.next;
-      return { items, next: typeof next === "string" && next ? next : null };
+      return { items, next: nextPage(body, path) };
     });
   return { list };
 }
 
-/** The vendor read: cards, users and every card transaction swiped since SWIPE_TO_SETTLE_DAYS before the window. No rule applies here. */
+/** A list page's next page: its URL, or null at the explicit end (`page.next: null`). No `page`, no `next`, or a `next` that is not a non-empty string is a changed API. */
+function nextPage(body: unknown, path: string): string | null {
+  const page = (body as { page?: unknown }).page;
+  if (!page || typeof page !== "object" || Array.isArray(page) || !("next" in page)) throw unexpectedShape(SOURCE, path);
+  if (page.next === null) return null;
+  if (typeof page.next === "string" && page.next) return page.next;
+  throw unexpectedShape(SOURCE, path);
+}
+
+/**
+ * The vendor read: cards (live and terminated), users, and every card transaction swiped from SWIPE_TO_SETTLE_DAYS before
+ * the window through its last day. No rule applies here. A transaction that cannot be dated (storedDay) is not stored:
+ * it is logged by id and counted as unreadable, so the read removes nothing. Declined refunds are stored and logged.
+ */
 async function fetchRamp(ctx: CollectContext<RampOptions>): Promise<FetchOutput> {
   const started = Date.now();
   const base = baseUrl(ctx);
   const s = await session(ctx, base);
+  // Ramp's card lists leave terminated cards out unless asked for them alone: a card terminated after a charge still names it.
   const physical = await s.list<RampCard>("/developer/v1/cards/physical", {});
+  const physicalTerminated = await s.list<RampCard>("/developer/v1/cards/physical", { include_terminated_only: "true" });
   const virtual = await s.list<RampCard>("/developer/v1/cards/virtual", {});
+  const virtualTerminated = await s.list<RampCard>("/developer/v1/cards/virtual", { is_terminated: "true" });
   const users = await s.list<RampUser>("/developer/v1/users", {});
   const declines = ctx.options.declines !== false;
   if (!declines) ctx.log({ event: "ramp_declines_skipped", reason: "declines: false" });
-  // Without state, Ramp lists every state but DECLINED; ALL adds the declines.
-  const txs = await s.list<RampTransaction>("/developer/v1/transactions", { from_date: `${addDays(ctx.window.from, -SWIPE_TO_SETTLE_DAYS)}T00:00:00Z`, ...(declines ? { state: "ALL" } : {}) });
-  const cards = [...physical, ...virtual];
+  // Without state, Ramp lists every state but DECLINED; ALL adds the declines. to_date is exclusive: swipes through window.to.
+  const swiped = { from_date: `${addDays(ctx.window.from, -SWIPE_TO_SETTLE_DAYS)}T00:00:00Z`, to_date: `${addDays(ctx.window.to, 1)}T00:00:00Z` };
+  const txs = await s.list<RampTransaction>("/developer/v1/transactions", { ...swiped, ...(declines ? { state: "ALL" } : {}) });
+  const cards = new Map<string, RampCard>();
+  for (const c of [...physical, ...virtual]) cards.set(c.id, c);
+  for (const c of [...physicalTerminated, ...virtualTerminated]) cards.set(c.id, { ...c, listed_terminated: true });
+  const undated = txs.filter((t) => !storedDay(t));
+  const logIds = (event: string, ids: string[]) => {
+    if (ids.length) ctx.log({ event, count: ids.length, ids });
+  };
+  logIds("ramp_settled_without_date", undated.filter(isSettled).map((t) => t.id));
+  logIds("ramp_decline_time_unknown", undated.filter((t) => t.state === "DECLINED").map((t) => t.id));
+  logIds("ramp_swipe_time_unknown", undated.filter((t) => !isSettled(t) && t.state !== "DECLINED").map((t) => t.id));
+  const declinedRefunds = txs.filter(isDeclinedRefund).map((t) => t.id);
+  logIds("ramp_declined_refunds", declinedRefunds);
+  const dated = txs.filter((t) => storedDay(t));
   const records = [
-    ...entityRecords(RAMP_KINDS.card, cards, (c) => c.id),
+    ...entityRecords(RAMP_KINDS.card, [...cards.values()], (c) => c.id),
     ...entityRecords(RAMP_KINDS.user, users, (u) => u.id),
-    ...entityRecords(RAMP_KINDS.transaction, txs, (t) => t.id, (t) => postedDay(t) ?? day(t.user_transaction_time)),
+    ...entityRecords(RAMP_KINDS.settled, dated.filter(isSettled), (t) => t.id, storedDay),
+    ...entityRecords(RAMP_KINDS.unsettled, dated.filter((t) => !isSettled(t)), (t) => t.id, storedDay),
   ];
-  ctx.log({ event: "ramp_read", from: ctx.window.from, to: ctx.window.to, base: new URL(base).host, cards: cards.length, users: users.length, transactions: txs.length, declined: txs.filter((t) => t.state === "DECLINED").length, ms: Date.now() - started });
-  return { records, complete: [RAMP_KINDS.transaction], unreadable: 0 };
+  const states: Record<string, number> = {};
+  for (const t of txs) states[t.state ?? "(none)"] = (states[t.state ?? "(none)"] ?? 0) + 1;
+  const unknownStates = txs.filter((t) => !t.state || !STATES.has(t.state)).length;
+  ctx.log({ event: "ramp_read", from: ctx.window.from, to: ctx.window.to, base: new URL(base).host, cards: cards.size, terminated_cards: physicalTerminated.length + virtualTerminated.length, users: users.length, transactions: txs.length, declined: txs.filter((t) => t.state === "DECLINED").length, declined_refunds: declinedRefunds.length, states, unknown_states: unknownStates, unreadable: undated.length, ms: Date.now() - started });
+  // Only unsettled transactions are complete for the days covered: their swipe days, all inside [from_date, to_date).
+  return { records, complete: [RAMP_KINDS.unsettled], unreadable: undated.length };
 }
 
 export const ramp: Connector<RampOptions> = spendSource<RampOptions>({

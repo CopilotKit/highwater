@@ -121,7 +121,7 @@ Never classify in an adapter, and never copy Brex code. Not built yet: `LedgerTr
 
 ### Ramp (`ramp`)
 
-The `ramp` spend source reads Ramp card transactions, cards and users with the Ramp Developer API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Ramp's published API schema ([developer-api.json](https://docs.ramp.com/openapi/developer-api.json)) and tested only against invented fixtures in that shape and a fake HTTP server. **No real Ramp account, sandbox or production, has been read through it.** When it is enabled, `collect` logs one `connector_experimental` line at start.
+The `ramp` spend source reads Ramp card transactions, cards and users with the Ramp Developer API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Ramp's published API schema ([developer-api.json](https://docs.ramp.com/openapi/developer-api.json)) and tested only against invented fixtures in that shape and a fake HTTP server. **No real Ramp account, sandbox or production, has been read through it.** Each time `collect` reads it, it logs one `connector_experimental` line.
 
 Config (credentials come from the environment only, as for every connector):
 
@@ -138,18 +138,18 @@ ramp-cards:
 
 How Ramp maps onto the ledger:
 
-- **Transactions.** `GET /developer/v1/transactions?state=ALL`, paged by `page.next` (followed only on the same host). Ramp filters on the swipe time, not the settlement, so a read asks from 30 days before its window.
+- **Transactions.** `GET /developer/v1/transactions?state=ALL`, paged by `page.next` (followed only on the same host; a page without `page.next` fails the read, only `next: null` ends it). Ramp filters on the swipe time, not the settlement, so a read asks from 30 days before its window through its last day (`from_date`, `to_date`). A settled transaction is never removed by a later read that cannot see its swipe; a pending or declined one is removed when a read of its swipe day lacks it. A transaction that cannot be dated (settled with no settlement or accounting date, or no swipe time) is not stored: it is logged by id and the read is not complete.
 - **Charges.** A `CLEARED` or `COMPLETION` transaction is a charge on its settlement day (the cash basis). A negative `entity_amount` is a refund or credit (`kind: refund`), so the 0.8.5 refund matching pairs it with its charge. Anything else is a purchase (usage). A `PENDING` transaction waits until it settles.
 - **Amounts.** `entity_amount` in USD cents. A transaction settled in another currency is skipped and counted (`skipped_non_usd` in `ramp_classified`), never stored as dollars.
-- **Declines.** A `DECLINED` transaction is a decline (a payment event, never spend), with `decline_details.declined_amount` as the amount tried and its reason in plain words.
-- **Cards and holders.** `GET /developer/v1/cards/physical` and `/cards/virtual` (the legacy `/cards` list is deprecated) and `GET /developer/v1/users`. A card a transaction names that no list has keeps its id as its name, with the holder the transaction names (`card_holder`); without one, the holder is unknown. Card limits live on Ramp funds and are not read.
+- **Declines.** A `DECLINED` transaction is a decline (a payment event, never spend), with `decline_details.declined_amount` as the amount tried and its reason in plain words. Without a USD declined amount, `entity_amount` is used only when it is above $0; else the amount is unknown (`ramp_decline_amount_unknown`) and the decline alerts as CRITICAL. A declined refund or credit (a negative declined amount) is not a declined payment (`ramp_declined_refunds`).
+- **Cards and holders.** `GET /developer/v1/cards/physical` and `/cards/virtual` (the legacy `/cards` list is deprecated), each read twice: the default list (live cards) and the terminated cards (`include_terminated_only=true`, `is_terminated=true`), so a card terminated after a charge keeps its name, card rules and `card_owners`. A virtual card has no state: one from the terminated list is inactive. `GET /developer/v1/users`. A card a transaction names that no list has keeps its id as its name, with the holder the transaction names (`card_holder`); without one, the holder is unknown. Card limits live on Ramp funds and are not read.
 
 What is not tested yet, and needs testers:
 
 - **Real Ramp accounts.** The token exchange, the scopes, the `from_date` format (`2026-11-01T00:00:00Z`), and that the default transaction list leaves out declines while `state=ALL` adds them.
 - **Settlement days and refunds.** Compare the days and amounts with Ramp's own export, and check that a refund pairs with its charge.
 - **Multi-entity and non-USD businesses.** A business that settles in another currency reads nothing in dollars.
-- **Virtual cards.** Ramp's virtual card list has no name or last four, so card rules and the dashboard name a virtual card by its id. `card_owners` by Ramp user id is untested.
+- **Virtual cards.** Ramp's virtual card list has no name or last four, so card rules and the dashboard name a virtual card by its id. `card_owners` by Ramp user id (a UUID) is tested only against fixtures.
 
 Sandbox setup:
 
@@ -158,4 +158,4 @@ Sandbox setup:
 3. Add test transactions: in the sandbox, press Cmd+J (demo actions) and choose "add transactions".
 4. Set `RAMP_CLIENT_ID`, `RAMP_CLIENT_SECRET` and `RAMP_BASE_URL=https://demo-api.ramp.com`, enable the block, and run `highwater collect --only ramp-cards`.
 
-How to report: open an issue on the highwater GitHub repository, titled "Ramp tester report". Say sandbox or production, the `ramp_read`, `ramp_classified`, `ramp_cardholders` and `ramp_token_refreshed` log lines, and what looked wrong. Never paste a client secret, a token, card numbers or real transactions.
+How to report: open an issue on the highwater GitHub repository, titled "Ramp tester report". Say sandbox or production, the `ramp_read` (with its `states`), `ramp_classified`, `ramp_cardholders` and `ramp_token_refreshed` log lines, any `ramp_settled_without_date`, `ramp_decline_time_unknown` or `ramp_swipe_time_unknown` lines,, and what looked wrong. Never paste a client secret, a token, card numbers or real transactions.

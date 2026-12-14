@@ -5,10 +5,12 @@
  * and checks that the dashboard's refund matching (0.8.5) pairs it with its charge.
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, beforeEach, describe, it } from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { experimentalNotices } from "../src/app.ts";
+import { main } from "../src/cli.ts";
 import { parseConfig, checkEnv } from "../src/config/index.ts";
 import { ramp, type RampOptions } from "../src/connectors/ramp/index.ts";
 import { PERSONAL_REASON, type ClassifyOptions } from "../src/connectors/spend-source/classify.ts";
@@ -43,7 +45,7 @@ interface FakeRamp {
  * A fake Ramp: the token endpoint and the four lists, on `host`. `token`: the token endpoint's answers in order (the last
  * repeats). `unauthorizedOnce`: list paths that answer 401 to their first call (an expired token mid-read).
  */
-function fakeRamp(o: { host?: string; token?: { status: number; body: unknown }[]; unauthorizedOnce?: string[]; transactions?: unknown[] } = {}): FakeRamp {
+function fakeRamp(o: { host?: string; token?: { status: number; body: unknown }[]; unauthorizedOnce?: string[]; transactions?: Json[]; transactionsBody?: unknown } = {}): FakeRamp {
   const host = o.host ?? "api.ramp.com";
   const tokens = o.token ?? [{ status: 200, body: { access_token: "placeholder-access-1", token_type: "Bearer", expires_in: 864000, scope: "transactions:read cards:read users:read" } }];
   const unauthorized = new Set(o.unauthorizedOnce ?? []);
@@ -59,7 +61,12 @@ function fakeRamp(o: { host?: string; token?: { status: number; body: unknown }[
     }
     if (unauthorized.delete(u.pathname)) return respond(401, { error_v2: { error_code: "DEVELOPER_7001", message: "expired" } });
     if (u.pathname === "/developer/v1/transactions") {
-      if (o.transactions) return respond(200, { data: o.transactions, page: { next: null } });
+      if (o.transactionsBody !== undefined) return respond(200, o.transactionsBody);
+      // As Ramp: from_date and to_date bound the swipe (user_transaction_time).
+      const from = u.searchParams.get("from_date");
+      const to = u.searchParams.get("to_date");
+      const swiped = (t: Json) => String(t.user_transaction_time ?? "");
+      if (o.transactions) return respond(200, { data: o.transactions.filter((t) => (!from || swiped(t) >= from) && (!to || swiped(t) < to)), page: { next: null } });
       // As Ramp: without state=ALL, declined transactions are not listed; page.next is the query asked with the next start.
       const page = fixture(u.searchParams.get("start") === "ramp-txn-0003" ? "ramp-transactions-2.json" : "ramp-transactions-1.json") as { data: { state: string }[]; page: { next: string | null } };
       if (u.searchParams.get("state") !== "ALL") page.data = page.data.filter((t) => t.state !== "DECLINED");
@@ -70,8 +77,9 @@ function fakeRamp(o: { host?: string; token?: { status: number; body: unknown }[
       }
       return respond(200, page);
     }
-    if (u.pathname === "/developer/v1/cards/physical") return respond(200, fixture("ramp-cards-physical.json"));
-    if (u.pathname === "/developer/v1/cards/virtual") return respond(200, fixture("ramp-cards-virtual.json"));
+    // As Ramp: a card list leaves terminated cards out unless it is asked for them alone.
+    if (u.pathname === "/developer/v1/cards/physical") return respond(200, fixture(u.searchParams.get("include_terminated_only") === "true" ? "ramp-cards-physical-terminated.json" : "ramp-cards-physical.json"));
+    if (u.pathname === "/developer/v1/cards/virtual") return respond(200, fixture(u.searchParams.get("is_terminated") === "true" ? "ramp-cards-virtual-terminated.json" : "ramp-cards-virtual.json"));
     if (u.pathname === "/developer/v1/users") return respond(200, fixture("ramp-users.json"));
     return respond(404, {});
   };
@@ -292,24 +300,119 @@ describe("Ramp transactions on the ledger", () => {
     assert.deepEqual(out.cards.map((c) => [c.externalId, c.name]).sort(), [["ramp-card-0001", "Eng tools"], ["ramp-card-0002", "card ending 5858"], ["ramp-vcard-0003", "ramp-vcard-0003"]]);
   });
 
-  it("raw records: transactions on their settlement day (else the day of the swipe), cards and users by id", async () => {
+  it("raw records: settled transactions on their settlement day, others on the day of the swipe, cards and users by id", async () => {
     const records = (await ramp.fetch!({ id: "ramp", options: OPTIONS, secrets: SECRETS, window: WINDOW, now: new Date(), fetchImpl: fakeRamp().fetch, log: () => {} })).records;
-    const day = (key: string) => records.find((r) => r.kind === "ramp.transaction" && r.key === key)?.day;
+    const day = (key: string) => records.find((r) => (r.kind === "ramp.settled" || r.kind === "ramp.unsettled") && r.key === key)?.day;
     assert.equal(day("ramp-txn-0001"), "2026-12-03");
     assert.equal(day("ramp-txn-0004"), "2026-12-06");
     assert.equal(day("ramp-txn-0006"), "2026-12-11");
-    assert.deepEqual([...new Set(records.map((r) => r.kind))].sort(), ["ramp.card", "ramp.transaction", "ramp.user"]);
+    assert.deepEqual([...new Set(records.map((r) => r.kind))].sort(), ["ramp.card", "ramp.settled", "ramp.unsettled", "ramp.user"]);
   });
 
   it("logs: one ramp_read with counts and ms; never a credential or a token", async () => {
     const { logs } = await collect(fakeRamp());
     const read = logs.find((l) => l.event === "ramp_read")!;
-    assert.deepEqual([read.from, read.to, read.transactions, read.cards, read.users], ["2026-12-01", "2026-12-12", 7, 4, 2]);
+    assert.deepEqual([read.from, read.to, read.transactions, read.cards, read.users], ["2026-12-01", "2026-12-12", 7, 5, 2]);
     assert.equal(typeof read.ms, "number");
     const all = JSON.stringify(logs);
     for (const s of [CLIENT_ID, CLIENT_SECRET, "placeholder-access-1"]) assert.ok(!all.includes(s), s);
   });
+});
 
+/** One Ramp transaction in the fixtures' shape: a settled $10.00 Vercel purchase on Ada's card, swiped 2026-12-05. */
+const txn = (id: string, over: Json = {}): Json => ({
+  id,
+  state: "CLEARED",
+  entity_amount: { currency: "USD", value: 1000 },
+  card_id: "ramp-card-0001",
+  card_holder: { user_id: "6f1c2a10-0000-4000-8000-0000000000a1", first_name: "Ada", last_name: "Example" },
+  merchant_name: "Vercel",
+  merchant_descriptor: "VERCEL INC.",
+  merchant_category_code: "5734",
+  user_transaction_time: "2026-12-05T10:00:00+00:00",
+  settlement_date: "2026-12-06T08:00:00+00:00",
+  accounting_date: "2026-12-06T08:00:00+00:00",
+  decline_details: null,
+  ...over,
+});
+
+describe("Ramp reads that cannot be trusted, and what they cannot date", () => {
+  it("a transactions page with no page object, no page.next, or a next that is not a URL string is a changed API, never the last page", async () => {
+    const bodies = [{ data: [txn("t-1")] }, { data: [txn("t-1")], page: null }, { data: [txn("t-1")], page: {} }, { data: [txn("t-1")], page: { next_cursor: "x" } }, { data: [txn("t-1")], page: { next: { href: "x" } } }, { data: [txn("t-1")], page: { next: "" } }];
+    for (const body of bodies) await assert.rejects(collect(fakeRamp({ transactionsBody: body })), ApiError, JSON.stringify(body));
+    const { out } = await collect(fakeRamp({ transactionsBody: { data: [txn("t-1")], page: { next: null } } }));
+    assert.equal(out.facts.length, 1, "page.next null is the explicit end");
+  });
+
+  it("the transactions read sends to_date, the day after the window, so a backfill range does not read to today", async () => {
+    const f = fakeRamp();
+    await collect(f);
+    const tx = new URL(f.calls.find((c) => new URL(c.url).pathname === "/developer/v1/transactions")!.url);
+    assert.equal(tx.searchParams.get("to_date"), "2026-12-13T00:00:00Z");
+  });
+
+  it("decline: a missing declined amount never falls back to a $0 entity amount; the amount is unknown, logged, and still a decline", async () => {
+    const t = txn("t-dec", { state: "DECLINED", settlement_date: null, accounting_date: null, entity_amount: { currency: "USD", value: 0 }, decline_details: { declined_amount: null, reason: "AUTHORIZER_CARD_LIMIT" } });
+    const { out, logs } = await collect(fakeRamp({ transactions: [t] }));
+    assert.deepEqual(out.paymentEvents.map((p) => [p.externalId, p.amount, p.attempted]), [["decline:t-dec", null, false]]);
+    assert.ok(logs.some((l) => l.event === "ramp_decline_amount_unknown" && l.id === "t-dec" && l.reason === "no_usd_amount"), JSON.stringify(logs));
+    assert.equal(logs.find((l) => l.event === "ramp_classified")!.declines_no_usd_amount, 1);
+  });
+
+  it("decline: a declined refund (negative declined amount) is not a failed payment and not an unreadable CRITICAL; it is counted and logged", async () => {
+    const t = txn("t-decref", { state: "DECLINED", settlement_date: null, accounting_date: null, entity_amount: { currency: "USD", value: -1450 }, decline_details: { declined_amount: { currency: "USD", value: -1450 }, reason: "OTHER" } });
+    const { out, logs } = await collect(fakeRamp({ transactions: [t] }));
+    assert.deepEqual(out.paymentEvents, []);
+    assert.ok(!logs.some((l) => l.event === "ramp_decline_amount_unknown"), "not an unknown amount");
+    assert.deepEqual(logs.find((l) => l.event === "ramp_declined_refunds")?.ids, ["t-decref"]);
+    assert.equal(logs.find((l) => l.event === "ramp_read")!.declined_refunds, 1);
+  });
+
+  it("decline: a decline with no swipe time is never dated 1970; it is counted and logged as unreadable", async () => {
+    const t = txn("t-notime", { state: "DECLINED", user_transaction_time: null, settlement_date: null, accounting_date: null, decline_details: { declined_amount: { currency: "USD", value: 5000 }, reason: "AUTHORIZER_CARD_LIMIT" } });
+    const { out, logs } = await collect(fakeRamp({ transactionsBody: { data: [t], page: { next: null } } }));
+    assert.ok(!out.paymentEvents.some((p) => p.seenAt.getTime() === 0), JSON.stringify(out.paymentEvents));
+    assert.equal(out.unreadable, 1, "the read is not complete");
+    assert.deepEqual(logs.find((l) => l.event === "ramp_decline_time_unknown")?.ids, ["t-notime"]);
+  });
+
+  it("cards: terminated physical and virtual cards are read too, so a card terminated after a charge keeps its card rule and card_owners", async () => {
+    const t = txn("t-old", { card_id: "ramp-card-0008", card_holder: { user_id: "6f1c2a10-0000-4000-8000-0000000000b2", first_name: "Bea", last_name: "Example" }, merchant_name: "Figma", merchant_descriptor: "FIGMA MONTHLY" });
+    const f = fakeRamp({ transactions: [t] });
+    const { out } = await collect(f, { merchants: [{ match: "^figma", card: "Old card", service: "figma", items: [] }], card_owners: { "1111": "Old Card Owner" } });
+    assert.deepEqual(out.facts.map((x) => [x.service, x.net]), [["figma", 10]], "the card rule by the terminated card's name matches");
+    assert.deepEqual((out.cardCharges ?? []).map((c) => [c.externalId, c.card, c.cardLast4, c.cardholder]), [["t-old", "Old card", "1111", "Old Card Owner"]]);
+    const cardCalls = f.calls.map((c) => new URL(c.url)).filter((u) => u.pathname.startsWith("/developer/v1/cards/"));
+    assert.ok(cardCalls.some((u) => u.pathname.endsWith("/physical") && u.searchParams.get("include_terminated_only") === "true"));
+    assert.ok(cardCalls.some((u) => u.pathname.endsWith("/virtual") && u.searchParams.get("is_terminated") === "true"));
+  });
+
+  it("cards: a virtual card from Ramp's terminated list is inactive; one from the default list is active", async () => {
+    const { out } = await collect(fakeRamp());
+    const ids = out.cards.map((c) => c.externalId);
+    assert.ok(ids.includes("ramp-vcard-0003"));
+    assert.ok(!ids.includes("ramp-vcard-0010"), "a virtual card has no state field: the list it came from says it is terminated");
+  });
+
+  it("a settled transaction with no settlement or accounting date is counted and logged as unreadable, never dropped silently", async () => {
+    const t = txn("t-nodate", { settlement_date: null, accounting_date: null });
+    const { out, logs } = await collect(fakeRamp({ transactions: [t, txn("t-ok")] }));
+    assert.equal(out.unreadable, 1, "the read is not complete");
+    assert.deepEqual(logs.find((l) => l.event === "ramp_settled_without_date")?.ids, ["t-nodate"]);
+    assert.equal(logs.find((l) => l.event === "ramp_read")!.unreadable, 1);
+  });
+
+  it("states: ramp_read counts transactions per state, and counts the states it does not know", async () => {
+    const { logs } = await collect(fakeRamp({ transactions: [txn("t-a"), txn("t-b", { state: "PENDING", settlement_date: null, accounting_date: null }), txn("t-c", { state: "REVERSED", settlement_date: null, accounting_date: null })] }));
+    const read = logs.find((l) => l.event === "ramp_read")!;
+    assert.deepEqual(read.states, { CLEARED: 1, PENDING: 1, REVERSED: 1 });
+    assert.equal(read.unknown_states, 1);
+  });
+
+  it("cardholders: card_owners by Ramp user id (a UUID) names the holder of that user's cards", async () => {
+    const { out } = await collect(fakeRamp(), { card_owners: { "6f1c2a10-0000-4000-8000-0000000000b2": "Configured Bea" } });
+    assert.equal(out.held.find((h) => h.externalId === "ramp-txn-0002")!.cardholder, "Configured Bea");
+  });
 });
 
 describe("Ramp config", () => {
@@ -329,12 +432,9 @@ describe("Ramp config", () => {
     assert.deepEqual(paths({ RAMP_CLIENT_ID: "x", RAMP_CLIENT_SECRET: "y" }).filter((m) => /RAMP/.test(m)), []);
   });
 
-  it("is experimental: collect logs one connector_experimental line at startup when it is enabled, none when it is not", () => {
-    const notices = experimentalNotices(parseConfig(yaml));
-    assert.deepEqual(notices.map((n) => [n.event, n.connector, n.type]), [["connector_experimental", "cards", "ramp"]]);
-    assert.match(String(notices[0].note), /needs testers/);
-    assert.match(String(notices[0].note), /docs\/connectors\.md/);
-    assert.deepEqual(experimentalNotices(parseConfig(yaml.replace("type: ramp,", "type: ramp, enabled: false,"))), []);
+  it("is experimental: its description says so and points testers at docs/connectors.md (collect logs it when Ramp is read)", () => {
+    assert.match(String(ramp.describe.experimental), /needs testers/);
+    assert.match(String(ramp.describe.experimental), /docs\/connectors\.md/);
     assert.equal(ramp.describe.name, "Ramp (experimental)");
   });
 
@@ -384,5 +484,86 @@ connectors:
     ]);
     const groups = personalByHolder(rows, { from: "2026-12-01", to: "2026-12-31" });
     assert.deepEqual(groups.map((g) => [g.holder, g.count, g.refunds, g.total, g.charges.map((c) => c.id)]), [["unknown (card ••ramp-vcard-0009)", 1, 0, 8.99, ["ramp-txn-0007"]]], "Bea's charge and its full refund cancel: her group leaves");
+  });
+});
+
+/**
+ * The raw store and the collect start, on a real local Postgres: a settled charge swiped long before the read window
+ * is never deleted by a read that cannot see it, and connector_experimental is logged only for a Ramp read that runs.
+ */
+describe("Ramp on Postgres: what a read may delete, and when it says it is experimental", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  let dir: string;
+  const config = (backfillFrom: string) =>
+    parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+storage: { database_url_env: TEST_RAMP_DB }
+collect: { backfill_from: ${backfillFrom} }
+connectors:
+  cards:
+    type: ramp
+    auth: { client_id_env: TEST_RAMP_ID, client_secret_env: TEST_RAMP_SECRET }
+    personal: { rules: [{ label: drugstore, mcc: ['5912'] }] }
+`);
+  const ENV = { TEST_RAMP_DB: URL_ ?? "", TEST_RAMP_ID: CLIENT_ID, TEST_RAMP_SECRET: CLIENT_SECRET };
+  const run = (o: { backfillFrom: string; now: string; transactions: Json[]; logs?: Json[]; force?: boolean; only?: string[] }) =>
+    collectOnce({ config: config(o.backfillFrom), db, env: ENV, now: new Date(o.now), fetchImpl: fakeRamp({ transactions: o.transactions }).fetch, log: (m) => o.logs?.push(m), outputs: new LogOutputs(() => {}), notion: null, force: o.force, only: o.only });
+
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+    dir = await mkdtemp(join(tmpdir(), "highwater-ramp-"));
+  });
+  beforeEach(async () => {
+    await db.query("drop schema if exists public cascade; create schema public");
+    await migrate(db, MIGRATIONS);
+  });
+  after(async () => {
+    await db?.end();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("a charge swiped 40+ days before the window that settled inside it stays stored when a later read cannot see its swipe", async () => {
+    // Swiped 2026-10-20 (a hotel hold), settled 2026-12-05: inside every later read window, outside its from_date.
+    const old = txn("t-hold", { merchant_name: "CVS Pharmacy", merchant_descriptor: "CVS/PHARMACY #01234", merchant_category_code: "5912", user_transaction_time: "2026-10-20T10:00:00+00:00", settlement_date: "2026-12-05T08:00:00+00:00", accounting_date: "2026-12-05T08:00:00+00:00" });
+    const first = await run({ backfillFrom: "2026-10-01", now: "2026-12-10T21:00:00Z", transactions: [old] });
+    assert.deepEqual(first.sources.map((s) => s.state), ["ok"]);
+    const held = async () => (await db.query<{ external_id: string }>("select external_id from held_charge where connector = 'cards'")).rows.map((r) => r.external_id);
+    const raw = async () => (await db.query<{ key: string }>("select key from raw_record where connector = 'cards' and key = 't-hold'")).rows.map((r) => r.key);
+    assert.deepEqual(await held(), ["t-hold"]);
+    const logs: Json[] = [];
+    const second = await run({ backfillFrom: "2026-10-01", now: "2026-12-12T21:00:00Z", transactions: [old], logs, force: true });
+    assert.deepEqual(second.sources.map((s) => s.state), ["ok"]);
+    const tx = logs.find((l) => l.event === "fetch_planned")!;
+    assert.equal((tx.ranges as { from: string }[])[0].from > "2026-11-19", true, `the later read's from_date is after the swipe: ${JSON.stringify(tx.ranges)}`);
+    assert.deepEqual(await raw(), ["t-hold"], "the raw record is kept");
+    assert.deepEqual(await held(), ["t-hold"], "its held charge is kept");
+  });
+
+  it("collect logs connector_experimental for a Ramp read that runs; not for a read that is not due", async () => {
+    const logs: Json[] = [];
+    await run({ backfillFrom: "2026-12-01", now: "2026-12-12T20:00:00Z", transactions: [txn("t-1")], logs });
+    assert.deepEqual(logs.filter((l) => l.event === "connector_experimental").map((l) => [l.connector, l.type]), [["cards", "ramp"]]);
+    assert.match(String(logs.find((l) => l.event === "connector_experimental")!.note), /needs testers.*docs\/connectors\.md/);
+    const later: Json[] = [];
+    await run({ backfillFrom: "2026-12-01", now: "2026-12-12T20:10:00Z", transactions: [txn("t-1")], logs: later });
+    assert.ok(later.some((l) => l.event === "source_skipped" && l.reason === "not due"), JSON.stringify(later.filter((l) => l.event === "source_skipped")));
+    assert.ok(!later.some((l) => l.event === "connector_experimental"), "not due: Ramp is not read, so no notice");
+  });
+
+  it("highwater collect --only <another connector> logs no connector_experimental for Ramp", async () => {
+    const path = join(dir, "highwater.yaml");
+    await writeFile(path, `version: 1\norg: { name: X }\nstorage: { database_url_env: TEST_RAMP_DB }\nconnectors:\n  cards: { type: ramp, auth: { client_id_env: TEST_RAMP_ID, client_secret_env: TEST_RAMP_SECRET } }\n`);
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => void lines.push(a.map(String).join(" "));
+    try {
+      await main(["collect", "--only", "something-else"], { HIGHWATER_CONFIG: path, ...ENV }, new Date("2026-12-12T20:00:00Z"));
+    } finally {
+      console.log = log;
+    }
+    assert.ok(lines.some((l) => l.includes('"event":"run_start"')), lines.slice(0, 3).join("\n"));
+    assert.ok(!lines.some((l) => l.includes("connector_experimental")), lines.filter((l) => l.includes("connector_experimental")).join("\n"));
   });
 });

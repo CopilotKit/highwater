@@ -351,8 +351,8 @@ const markCompanyButton = (c: PersonalRow["c"]): Html =>
 /**
  * The overview's last section (admin only): card charges a personal rule flagged over the days shown, by cardholder with each
  * holder's subtotal, biggest first. Never counted in any total (they are excluded as "personal-looking"). With reviews
- * on (m.reviews), each row ends in an [X] that marks the charge as company: it leaves the list for good. A charge the
- * config's reviewed_charges decide has none (the config wins).
+ * on (m.reviews), each charge row ends in an [X] that marks the charge as company: it leaves the list for good. A refund
+ * or credit has none (it is not a charge), nor does a charge the config's reviewed_charges decide (the config wins).
  */
 function personalSection(m: AdminOverview, range: string, k: ViewClock): Html {
   const rows: PersonalRow[] = m.personal.flatMap((g) => g.charges.map((c, i) => ({ g, c, i })));
@@ -364,7 +364,7 @@ function personalSection(m: AdminOverview, range: string, k: ViewClock): Html {
         ? ""
         : html`<tr class="pgrp"><td colspan="5" class="k"><b>${r.g.holder}</b> <small class="muted">${chargeWords(r.g.count, r.g.refunds)}</small></td><td class="n"><b data-personal-total="${r.g.total.toFixed(2)}">${money(r.g.total)}</b></td>${m.reviews ? html`<td class="pcxc"></td>` : ""}</tr>`;
     prev = r.g;
-    return html`${head}<tr><td>${fmtDay(r.c.day)}</td><td class="k">${r.c.merchant}</td><td>${cardLabel(r.c)}</td><td>${r.g.known ? r.g.holder : html`<span class="muted">${r.g.holder}</span>`}</td><td><small>${r.c.amount < 0 ? html`<span class="tag">refund</span> ` : ""}${r.c.detail ?? "personal-looking"}</small></td><td class="n">${money(r.c.amount)}</td>${m.reviews ? html`<td class="pcxc">${m.decided.has(r.c.id) ? "" : markCompanyButton(r.c)}</td>` : ""}</tr>`;
+    return html`${head}<tr><td>${fmtDay(r.c.day)}</td><td class="k">${r.c.merchant}</td><td>${cardLabel(r.c)}</td><td>${r.g.known ? r.g.holder : html`<span class="muted">${r.g.holder}</span>`}</td><td><small>${r.c.amount < 0 ? html`<span class="tag">refund</span> ` : ""}${r.c.detail ?? "personal-looking"}</small></td><td class="n">${money(r.c.amount)}</td>${m.reviews ? html`<td class="pcxc">${m.decided.has(r.c.id) || r.c.amount < 0 ? "" : markCompanyButton(r.c)}</td>` : ""}</tr>`;
   });
   const total = m.personal.reduce((t, g) => t + g.total, 0);
   const count = m.personal.reduce((t, g) => t + g.count, 0);

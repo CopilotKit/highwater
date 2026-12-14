@@ -47,7 +47,7 @@ export const monthFirst = monthStart;
 const prevMonth = (first: string) => addMonths(first, -1);
 export const monthLast = monthEnd;
 export const monthName = (first: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long" }).format(new Date(`${first}T00:00:00Z`));
-const minDay = (a: string, b: string) => (a < b ? a : b);
+export const minDay = (a: string, b: string) => (a < b ? a : b);
 const maxDay = (a: string, b: string) => (a > b ? a : b);
 
 type At = Map<string, number>;
@@ -627,7 +627,10 @@ export interface AdminOverview {
 /** The admin-only reads for a period, as read: excluded per month of the period (newest first, as Period.months), the rest over the period. */
 export interface AdminReads {
   excluded: ExcludedSpend[];
+  /** The personal-looking charges and those reviewed as business, REFUND_WINDOW_DAYS around the period (to match refunds; personalByHolder lists the period only). */
   personal: PersonalCharge[];
+  /** The days whose personal-looking charges are listed (default the period's). */
+  shown?: { from: string; to: string };
   reviewedCount: number;
   /** AdminOverview.reviews. */
   reviews?: boolean;
@@ -640,7 +643,7 @@ export function adminOverview(period: Period, r: AdminReads): AdminOverview {
   const all = mergeExcluded(r.excluded);
   return {
     excluded: all.reasons.length ? { ...all, months: period.span > 1 ? r.excluded.map((x) => x.total) : [] } : null,
-    personal: personalByHolder(r.personal),
+    personal: personalByHolder(r.personal, r.shown ?? period),
     reviewedCount: r.reviewedCount,
     reviews: r.reviews ?? false,
     decided: new Set(r.decided ?? []),
@@ -649,7 +652,8 @@ export function adminOverview(period: Period, r: AdminReads): AdminOverview {
 
 /**
  * One cardholder's personal-looking charges. `holder` is "unknown (card ••5858)" when the card has no known holder.
- * `charges` holds every row, refunds and credits (negative amounts) too; `count` counts the charges only, `refunds` the rest.
+ * `charges` holds the rows listed, refunds and credits (negative amounts) too; a charge and its full refund are removed
+ * (withoutFullRefunds). `count` counts the charges only, `refunds` the rest.
  */
 export interface PersonalGroup {
   holder: string;
@@ -661,11 +665,12 @@ export interface PersonalGroup {
 }
 
 /** A full refund cancels its charge when it posts on or up to this many days after it. */
-const REFUND_WINDOW_DAYS = 30;
+export const REFUND_WINDOW_DAYS = 30;
 
 /**
  * The rows less each charge that a full refund cancels, and that refund: same card and merchant, the same amount, the
- * refund posted on or up to REFUND_WINDOW_DAYS days after the charge. Each refund cancels at most one charge, the latest.
+ * refund posted on or up to REFUND_WINDOW_DAYS days after the charge. Refunds are taken oldest first, and each cancels at
+ * most one charge, the earliest it can: so every pair that can be matched is.
  */
 function withoutFullRefunds(rows: PersonalCharge[]): PersonalCharge[] {
   const cents = (n: number) => Math.round(n * 100);
@@ -675,7 +680,7 @@ function withoutFullRefunds(rows: PersonalCharge[]): PersonalCharge[] {
   for (const r of refunds) {
     const charge = rows
       .filter((c) => c.amount > 0 && !gone.has(c) && same(c, r) && cents(c.amount) === -cents(r.amount) && c.day <= r.day && addDays(c.day, REFUND_WINDOW_DAYS) >= r.day)
-      .sort((a, b) => b.day.localeCompare(a.day))[0];
+      .sort((a, b) => a.day.localeCompare(b.day))[0];
     if (charge) gone.add(charge).add(r);
   }
   return rows.filter((r) => !gone.has(r));
@@ -684,10 +689,14 @@ function withoutFullRefunds(rows: PersonalCharge[]): PersonalCharge[] {
 /**
  * Charges grouped by cardholder (unknown holders by card), biggest total first, each group oldest charge first. A charge
  * and its full refund are left out (withoutFullRefunds); a partial refund stays a row and nets its group's total.
+ * Refunds are matched against every row read, then only the rows to list are kept: those not reviewed as business
+ * (PersonalCharge.reviewed: a refund of a reviewed charge goes with it) and, with `within`, posted in those days (the
+ * read reaches REFUND_WINDOW_DAYS around them, so a pair across the edge goes in both periods).
  */
-export function personalByHolder(rows: PersonalCharge[]): PersonalGroup[] {
+export function personalByHolder(rows: PersonalCharge[], within?: { from: string; to: string }): PersonalGroup[] {
   const by = new Map<string, PersonalGroup>();
   for (const r of withoutFullRefunds(rows)) {
+    if (r.reviewed || (within && (r.day < within.from || r.day > within.to))) continue;
     const holder = r.cardholder ?? `unknown (card ••${r.cardLast4 ?? r.card ?? "?"})`;
     const g = by.get(holder) ?? { holder, known: r.cardholder != null, total: 0, count: 0, refunds: 0, charges: [] };
     g.total += r.amount;

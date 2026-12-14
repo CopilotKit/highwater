@@ -12,7 +12,7 @@ import { billedFor, claudeCodeSection } from "./claude-code.ts";
 import { CLIENT_JS, CLIENT_SRC } from "./client.ts";
 import { dayRange } from "./html.ts";
 import { pageV2, type NavV2 } from "./html.ts";
-import { adminOverview, alertsV2, biggestService, context, contributorsV2, monthLast, monthParam, overviewV2, parseMonth, parseView, serviceV2, v2WindowStart, type AdminReads, type AlertTab, type Ctx, type SpendChart } from "./model.ts";
+import { adminOverview, alertsV2, biggestService, context, contributorsV2, minDay, monthLast, monthParam, overviewV2, parseMonth, parseView, personalByHolder, REFUND_WINDOW_DAYS, serviceV2, v2WindowStart, type AdminReads, type AlertTab, type Ctx, type SpendChart } from "./model.ts";
 import { alertsV2View, claudeCodeView, contributorsV2View, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
 
 export interface V2Options {
@@ -77,21 +77,25 @@ const load = async (url: URL, now: Date): Promise<{ c: Ctx; rows: number }> => {
 };
 /**
  * The admin-only reads for the period (model.ts AdminOverview): the Excluded row, per month of the period (vendor days;
- * the current month through today's UTC bucket), and the personal-looking charges over the whole period. Called for an
- * admin only: for anyone else none of it is read. Logged as `web_personal` and `web_excluded` (counts and totals only).
+ * the current month through today's UTC bucket), and the personal-looking charges over the whole period (read with
+ * REFUND_WINDOW_DAYS before it and after it, up to today, and the charges reviewed as business, only to match refunds).
+ * Called for an admin only: for anyone else none of it is read. Logged as `web_personal` (the charges and refunds
+ * listed, never a refund counted as a charge) and `web_excluded` (counts and totals only).
  */
 const readAdminParts = async (c: Ctx, now: Date): Promise<{ reads: AdminReads; rows: number }> => {
   const { period } = c;
   const to = c.cal.partial ? isoDay(now) : c.cal.end;
   const [excluded, personal, reviewedCount] = await Promise.all([
     Promise.all(period.months.map((m) => readExcluded(db, m, m === c.cal.m0 ? to : monthLast(m)))),
-    readPersonal(db, period.from, to, configuredIds),
+    readPersonal(db, addDays(period.from, -REFUND_WINDOW_DAYS), minDay(addDays(to, REFUND_WINDOW_DAYS), isoDay(now)), configuredIds, reviewedIds),
     readReviewedCount(db, reviewedIds, configuredIds, period.from, to),
   ]);
   const excludedRows = excluded.reduce((n, x) => n + x.reasons.reduce((t, r) => t + r.items.length, 0), 0);
-  log({ event: "web_personal", from: period.from, to, span: period.span, charges: personal.length, reviewed: reviewedCount, holders: new Set(personal.map((p) => p.cardholder ?? `card ${p.cardLast4 ?? p.card}`)).size });
+  const shown = { from: period.from, to };
+  const listed = personalByHolder(personal, shown);
+  log({ event: "web_personal", from: period.from, to, span: period.span, charges: listed.reduce((n, g) => n + g.count, 0), refunds: listed.reduce((n, g) => n + g.refunds, 0), reviewed: reviewedCount, holders: listed.length });
   log({ event: "web_excluded", from: period.from, to, months: period.months.length, total: Math.round(excluded.reduce((t, x) => t + x.total, 0) * 100) / 100 });
-  return { reads: { excluded, personal, reviewedCount, reviews: o.reviews, decided: configuredIds }, rows: excludedRows + personal.length };
+  return { reads: { excluded, personal, shown, reviewedCount, reviews: o.reviews, decided: configuredIds }, rows: excludedRows + personal.length };
 };
   /**
    * The Claude Team service page's Claude Code section (the enabled claude-code connector's `billed`): Claude Code's reported usage over the period,

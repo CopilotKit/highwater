@@ -357,6 +357,69 @@ describe("refunds and credits are not charges", () => {
     assert.equal(groups[0].count, 4);
     assert.equal(groups[0].refunds, 4);
   });
+
+  it("R5: each refund cancels the earliest charge it can, so every pair that can be matched is", () => {
+    const groups = personalByHolder([
+      row("e1", "2026-04-01", "EXAMPLE DRUGSTORE #01", 10, "4242", "Sam Example"),
+      row("e2", "2026-04-20", "EXAMPLE DRUGSTORE #01", 10, "4242", "Sam Example"),
+      row("e3", "2026-04-21", "EXAMPLE DRUGSTORE #01", -10, "4242", "Sam Example"),
+      row("e4", "2026-05-05", "EXAMPLE DRUGSTORE #01", -10, "4242", "Sam Example"), // 34 days after e1, 15 after e2
+    ]);
+    assert.deepEqual(groups, [], "e3 cancels e1 and e4 cancels e2: nothing is left");
+  });
+
+  it("R6: one refund for two identical charges cancels exactly one of them, the earlier", () => {
+    const [g, ...rest] = personalByHolder([
+      row("i1", "2026-04-01", "EXAMPLE DRUGSTORE #01", 10, "4242", "Sam Example"),
+      row("i2", "2026-04-10", "EXAMPLE DRUGSTORE #01", 10, "4242", "Sam Example"),
+      row("i3", "2026-04-15", "EXAMPLE DRUGSTORE #01", -10, "4242", "Sam Example"),
+    ]);
+    assert.equal(rest.length, 0);
+    assert.deepEqual(g.charges.map((c) => c.id), ["i2"]);
+    assert.equal(g.count, 1);
+    assert.equal(g.refunds, 0);
+    assert.equal(g.total, 10);
+  });
+
+  it("R7: a refund of a charge reviewed as business is not listed; the reviewed charge is not listed either", () => {
+    const groups = personalByHolder([
+      { ...row("v1", "2026-04-02", "EXAMPLE SALON", 80, "1111", "Kai Example"), reviewed: true },
+      row("v2", "2026-04-05", "EXAMPLE SALON", -80, "1111", "Kai Example"),
+      { ...row("v3", "2026-04-06", "EXAMPLE FLORIST", 60, "1111", "Kai Example"), reviewed: true },
+      row("v4", "2026-04-07", "EXAMPLE BARBER", 30, "1111", "Kai Example"),
+    ]);
+    assert.deepEqual(groups.map((g) => g.charges.map((c) => c.id)), [["v4"]]);
+    assert.equal(groups[0].total, 30);
+  });
+
+  it("R8: a pair across the edge of the days shown cancels in both periods; only the days shown are listed", () => {
+    const rows = [
+      row("x1", "2026-11-28", "EXAMPLE PHARMACY", 25, "4242", "Sam Example"),
+      row("x2", "2026-12-03", "EXAMPLE PHARMACY", -25, "4242", "Sam Example"),
+      row("x3", "2026-11-20", "EXAMPLE BARBER", 30, "4242", "Sam Example"),
+      row("x4", "2026-12-05", "EXAMPLE BARBER", 40, "4242", "Sam Example"),
+    ];
+    const ids = (within: { from: string; to: string }) => personalByHolder(rows, within).flatMap((g) => g.charges.map((c) => c.id));
+    assert.deepEqual(ids({ from: "2026-12-01", to: "2026-12-31" }), ["x4"], "December: the refund of a November charge is not listed");
+    assert.deepEqual(ids({ from: "2026-11-01", to: "2026-11-30" }), ["x3"], "November: the charge refunded in December is not listed");
+  });
+
+  it("R9: a refund on the same day as its charge cancels it", () => {
+    const groups = personalByHolder([
+      row("s1", "2026-04-14", "EXAMPLE CLOTHIER", 80, "4242", "Sam Example"),
+      row("s2", "2026-04-14", "EXAMPLE CLOTHIER", -80, "4242", "Sam Example"),
+    ]);
+    assert.deepEqual(groups, []);
+  });
+
+  it("R10: a group with only refunds (a negative total) sorts last", () => {
+    const groups = personalByHolder([
+      row("o1", "2026-04-20", "EXAMPLE GROCER", -40, "7777", "Ann Example"),
+      row("o2", "2026-04-20", "EXAMPLE BARBER", 5, "5858", "Zed Example"),
+      row("o3", "2026-04-21", "EXAMPLE BARBER", 50, "1111", "Bo Example"),
+    ]);
+    assert.deepEqual(groups.map((g) => g.holder), ["Bo Example", "Zed Example", "Ann Example"]);
+  });
 });
 
 describe("the overview's personal-looking charges: refunds and credits", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
@@ -408,5 +471,98 @@ describe("the overview's personal-looking charges: refunds and credits", { skip:
     assert.ok(s.includes('data-personal-total="548.00"') && s.includes('data-personal-total="-40.00"'), "the totals still net the refunds");
     assert.equal((s.match(/<span class="tag">refund<\/span>/g) ?? []).length, 2, "each refund row says so");
     assert.match(s, / 2 charges, 2 refunds, \$508\.<\/p>/, "the summary counts charges and refunds apart");
+  });
+});
+
+/** The reviewed config for RV2: one charge (y1) the config reviews as business. */
+const RV2_YAML = DASH_YAML.replace(`cards: { type: brex, merchants: [{ match: "example hosting", service: hosting }] }`, `cards: { type: brex, merchants: [{ match: "example hosting", service: hosting }], reviewed_charges: [{ id: y1, verdict: business, category: gifts and rewards, note: a reward }] }`);
+
+describe("the overview's personal-looking charges: refunds of reviewed charges, across months, and with reviews on", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let issuer: FakeIssuer;
+  let a: Awaited<ReturnType<typeof app>>;
+  let admin: Db;
+  let cookie = "";
+  const now = new Date();
+  const m0 = `${localToday(now, TZ).slice(0, 7)}-01`;
+  const before0 = addDays(m0, -3);
+  const held = (id: string, date: string, merchant: string, amount: number, last4: string, holder: string, reason: string = PERSONAL_REASON): HeldChargeInput => ({
+    externalId: id,
+    date,
+    merchant,
+    mcc: null,
+    card: last4,
+    amount,
+    currency: "USD",
+    disposition: "excluded",
+    reason,
+    detail: reason === PERSONAL_REASON ? "drugstore (MCC 5912)" : "reviewed: a reward",
+    cardLast4: last4,
+    cardholder: holder,
+  });
+
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    admin = connect(URL_!);
+    await admin.query("drop schema if exists public cascade; create schema public");
+    await migrate(admin, MIGRATIONS);
+    await seedDashboard(admin, parseConfig(RV2_YAML), isoDay(now), now);
+    await upsertHeldCharges(admin, "cards", [
+      // A charge the month before, fully refunded this month: listed in neither.
+      held("x1", before0, "EXAMPLE PHARMACY", 25, "4242", "Sam Example"),
+      held("x2", m0, "EXAMPLE PHARMACY", -25, "4242", "Sam Example"),
+      // Marked as company (a stored review), then fully refunded: the refund is not listed either.
+      held("b1", m0, "EXAMPLE SALON", 80, "1111", "Kai Example", "reviewed business"),
+      held("b2", m0, "EXAMPLE SALON", -80, "1111", "Kai Example"),
+      // Reviewed as business by the config, then fully refunded.
+      held("y1", m0, "EXAMPLE FLORIST", 60, "1111", "Kai Example", "gifts and rewards"),
+      held("y2", m0, "EXAMPLE FLORIST", -60, "1111", "Kai Example"),
+      // A partial refund: a refund row, which has no Mark-as-company control.
+      held("l1", m0, "EXAMPLE CLOTHIER", 661, "5858", "Lee Example"),
+      held("l2", m0, "EXAMPLE CLOTHIER", -163, "5858", "Lee Example"),
+      // A refund marked as company before refunds lost the control: not counted as a reviewed charge.
+      held("z1", m0, "EXAMPLE KIOSK", -10, "5858", "Lee Example", "reviewed business"),
+    ]);
+    for (const id of ["b1", "z1"]) await admin.query("insert into charge_review (id, verdict, category, note, reviewed_by) values ($1, 'business', null, 'marked company', 'alex@example.com')", [id]);
+    issuer = await fakeIssuer();
+    a = await app(issuer, { dbUrl: URL_!, reviewDbUrl: URL_!, yaml: RV2_YAML });
+    const { res } = await login(a);
+    cookie = cookieHeader({ [SESSION]: cookiesOf(res)[SESSION] });
+  });
+  after(async () => {
+    await a?.close();
+    issuer?.server.close();
+    await admin?.end();
+  });
+
+  const section = async (path: string) => {
+    const res = await get(`${a.url}${path}`, cookie);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    const i = body.indexOf('id="pc"');
+    assert.ok(i > 0, "the section is on the page");
+    return body.slice(i);
+  };
+
+  it("RV2: a refund of a charge reviewed as business is not listed, by a stored review or by the config", async () => {
+    const s = await section("/");
+    assert.ok(!s.includes("Kai Example") && !s.includes("EXAMPLE SALON") && !s.includes("EXAMPLE FLORIST"), "no orphan refund rows for reviewed charges");
+  });
+
+  it("RV3: a charge and its full refund in different months are listed in neither month", async () => {
+    const cur = await section("/");
+    assert.ok(!cur.includes("EXAMPLE PHARMACY") && !cur.includes("Sam Example"), "this month: no refund of last month's charge");
+    const prev = await section(`/?month=${before0.slice(0, 7)}`);
+    assert.ok(!prev.includes("EXAMPLE PHARMACY") && !prev.includes("Sam Example"), "last month: no charge refunded this month");
+  });
+
+  it("RV4: refund rows have no Mark-as-company control, and the reviewed line and the log count charges only", async () => {
+    const s = await section("/");
+    assert.match(s, /<b>Lee Example<\/b> <small class="muted">1 charge, 1 refund<\/small>/);
+    assert.ok(s.includes('data-review="l1"'), "a charge row has the control");
+    assert.ok(!s.includes('data-review="l2"'), "a refund row has none");
+    assert.match(s, /data-reviewed="2">2 charges in [A-Z][a-z]{2} 1–\d+ reviewed as business/, "b1 and y1; the reviewed refund z1 is not a charge");
+    const logged = a.logs.filter((l) => l.event === "web_personal").at(-1);
+    assert.equal(logged?.charges, 1, "the log counts the charges listed (l1), not the refunds or the rows read");
+    assert.equal(logged?.refunds, 1);
   });
 });

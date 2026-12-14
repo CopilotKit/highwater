@@ -1,0 +1,6 @@
+{
+  "data": [
+    { "id": "ramp-vcard-0003", "fund_id": "ramp-fund-0003", "user_id": "6f1c2a10-0000-4000-8000-0000000000a1", "is_card_suspended": false, "created_at": "2026-03-01T12:00:00+00:00" }
+  ],
+  "page": { "next": null }
+}

@@ -13,8 +13,10 @@ import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types
  * through it yet (docs/connectors.md, "Experimental: needs testers").
  *
  * What the reference documents, and what it leaves open (each open point is listed in docs/connectors.md):
- * - Card purchases are the kinds creditCardTransaction and debitCardTransaction; card refunds and credits are taken to be
- *   creditCardCredit and debitCardCredit (the reference names the kinds but does not describe them).
+ * - Card purchases are the kinds creditCardTransaction and debitCardTransaction. A card refund is a creditCardCredit or
+ *   debitCardCredit that shows it is a merchant refund: a merchant MCC, or a MerchantRefundToOriginalCharge link to the
+ *   charge. Any other card credit (a card balance payment, cashback) is not spend, and `mercury_read` counts it
+ *   (`credits_not_refund`). The reference names the kinds but does not describe them.
  * - The sign of Transaction.amount is not documented. The kind decides usage or refund; the amount is used unsigned, and
  *   `mercury_read` counts card rows whose sign is not the guess (debits negative) as `sign_unexpected`.
  * - MCC: merchant.categoryCode. Cardholder: the card's userId, named by GET /users.
@@ -49,6 +51,8 @@ export interface MercuryTransaction {
   /** The card behind a card payment or refund; null otherwise (card fees too). */
   cardId?: string | null;
   merchant?: { categoryCode?: string | null; category?: string | null; currency?: string | null; amount?: number | null } | null;
+  /** Links to other transactions; a merchant refund links to its charge (relationKind MerchantRefundToOriginalCharge). */
+  relatedTransactions?: { id?: string | null; relationKind?: string | null }[] | null;
   details?: { creditCardInfo?: { id?: string | null } | null; debitCardInfo?: { id?: string | null } | null } | null;
 }
 
@@ -74,16 +78,30 @@ export interface MercuryUser {
 /** Raw record kinds: transactions by id on their posted (else created) day, cards and users by id. */
 export const MERCURY_KINDS = { transaction: "mercury.transaction", card: "mercury.card", user: "mercury.user" } as const;
 
-/** Card purchases, and card refunds and credits (taken to be, from the kind names). Every other kind is not card spend. */
+/** Card purchases, and card credits (a refund only with refund evidence, isMerchantRefund). Every other kind is not card spend. */
 const CARD_USAGE = new Set(["creditCardTransaction", "debitCardTransaction"]);
-const CARD_REFUND = new Set(["creditCardCredit", "debitCardCredit"]);
+const CARD_CREDIT = new Set(["creditCardCredit", "debitCardCredit"]);
+/** The documented relation from a merchant refund to the charge it refunds. */
+const REFUND_LINK = "MerchantRefundToOriginalCharge";
 /** Statuses that never become a charge: not posted yet, or never settled. */
 const NOT_SETTLED = new Set(["pending", "cancelled", "failed", "reversed", "blocked"]);
 /** Card statuses that are gone for good (not listed with the cards). */
 const CLOSED = new Set(["cancelled", "expired", "singleUseConsumed"]);
 
-/** Dollars (a number, as Mercury sends money) to whole cents, unsigned; the value as given when it is not a number (counted as unreadable). */
-const unsignedCents = (v: unknown): unknown => (typeof v === "number" && Number.isFinite(v) ? Math.round(Math.abs(v) * 100) : v);
+/**
+ * Dollars (a number, as Mercury sends money) to whole cents, unsigned. Float error (1.1 * 100 = 110.00000000000001) is
+ * absorbed; anything else is null, counted as unreadable by the ledger (invalid_amounts): a missing amount, a value
+ * that is not a number, or a fraction of a cent (never rounded away).
+ */
+const unsignedCents = (v: unknown): number | null => {
+  if (typeof v !== "number" || !Number.isFinite(v)) return null;
+  const cents = Math.abs(v) * 100;
+  const whole = Math.round(cents);
+  return Math.abs(cents - whole) < 1e-6 ? whole : null;
+};
+
+/** A card credit that shows it is a merchant refund: a merchant MCC, or a link to the charge it refunds. */
+const isMerchantRefund = (t: MercuryTransaction) => !!t.merchant?.categoryCode || !!t.relatedTransactions?.some((r) => r?.relationKind === REFUND_LINK);
 
 /** A Mercury card on the ledger: rules match its nickname, else its last four, else its id. */
 export function ledgerCard(c: MercuryCard): LedgerCard {
@@ -105,19 +123,20 @@ export function ledgerCard(c: MercuryCard): LedgerCard {
 export const ledgerUser = (u: MercuryUser): LedgerUser => ({ id: u.userId, name: [u.firstName, u.lastName].filter(Boolean).join(" ") });
 
 /**
- * A Mercury transaction on the ledger. A posted card purchase is usage and a posted card credit is a refund; pending,
- * failed, cancelled, reversed and blocked transactions are skipped, as is every kind that is not a card purchase or
- * credit (ACH, wires, transfers, fees). The amount is the unsigned USD cents (the ledger signs a refund). The posted day
- * is the UTC day of postedAt.
+ * A Mercury transaction on the ledger. A posted card purchase is usage, and a posted card credit with refund evidence
+ * (isMerchantRefund) is a refund; pending, failed, cancelled, reversed and blocked transactions are skipped, as is a
+ * card credit without that evidence and every kind that is not a card purchase or credit (ACH, wires, transfers, fees).
+ * The amount is the unsigned USD cents (the ledger signs a refund; a missing or unreadable one is counted there). The
+ * posted day is the UTC day of postedAt.
  */
 export function ledgerCharge(t: MercuryTransaction): LedgerCharge {
   const posted = !!t.postedAt && !NOT_SETTLED.has(t.status ?? "");
-  const kind = !posted ? null : CARD_USAGE.has(t.kind ?? "") ? "usage" : CARD_REFUND.has(t.kind ?? "") ? "refund" : null;
+  const kind = !posted ? null : CARD_USAGE.has(t.kind ?? "") ? "usage" : CARD_CREDIT.has(t.kind ?? "") && isMerchantRefund(t) ? "refund" : null;
   return {
     id: t.id,
     kind,
     date: t.postedAt?.slice(0, 10) ?? null,
-    usd: t.amount == null ? null : { cents: unsignedCents(t.amount) },
+    usd: { cents: unsignedCents(t.amount) },
     descriptor: t.bankDescription || t.counterpartyName || "(unknown merchant)",
     merchantName: t.counterpartyName ?? "",
     mcc: t.merchant?.categoryCode ?? null,
@@ -126,7 +145,7 @@ export function ledgerCharge(t: MercuryTransaction): LedgerCharge {
 }
 
 /** A card row whose sign is not the guess (purchases negative, credits positive): what testers are asked to report. */
-const signUnexpected = (t: MercuryTransaction) => typeof t.amount === "number" && ((CARD_USAGE.has(t.kind ?? "") && t.amount > 0) || (CARD_REFUND.has(t.kind ?? "") && t.amount < 0));
+const signUnexpected = (t: MercuryTransaction) => typeof t.amount === "number" && ((CARD_USAGE.has(t.kind ?? "") && t.amount > 0) || (CARD_CREDIT.has(t.kind ?? "") && t.amount < 0));
 
 /** Stored Mercury records -> the normalized ledger. Mercury lists no declines. */
 export function normalizeMercury(records: RawRecord[]): LedgerRead {
@@ -152,23 +171,27 @@ function pages<T>(client: VendorClient, path: string, field: string, query: Reco
 }
 
 /**
- * Every Mercury user, to name cardholders. A 403 (a token that cannot read users) is logged (`mercury_users_unreadable`)
- * and read as none: holders then come from card_owners only. Any other error fails the read.
+ * Every Mercury user, to name cardholders. Users are a side read, as on Brex: an API error other than a 401 (a 403 for
+ * a token that cannot read users, a 404 or a 5xx) is logged (`mercury_users_unreadable`) and read as none; holders then
+ * come from card_owners only. A 401 (a bad token) and any other error fail the read.
  */
 async function readUsers(ctx: CollectContext<MercuryOptions>, client: VendorClient): Promise<MercuryUser[]> {
   const started = Date.now();
   try {
     return await pages<MercuryUser>(client, "/users", "users", {});
   } catch (e) {
-    if (!(e instanceof ApiError) || e.status !== 403) throw e;
-    ctx.log({ event: "mercury_users_unreadable", status: e.status, reason: "token cannot read users; cardholders come from card_owners only", ms: Date.now() - started });
+    if (!(e instanceof ApiError) || e.status === 401) throw e;
+    const reason = e.status === 403 ? "token cannot read users; cardholders come from card_owners only" : `${e.message}; cardholders come from card_owners only`;
+    ctx.log({ event: "mercury_users_unreadable", status: e.status, reason, ms: Date.now() - started });
     return [];
   }
 }
 
 /**
- * The vendor read: cards, users, and every transaction posted on or after the window start. No rule applies here. An
- * auth or API error fails the read (ApiError: source, path and status only); nothing is stored.
+ * The vendor read: cards, users, and every transaction posted in the window (postedStart, and postedEnd at the last
+ * instant of the window's last UTC day, so a backfill range never reads on to today). No rule applies here. An auth or
+ * API error fails the read (ApiError: source, path and status only); nothing is stored. The filter is on postedAt, so a
+ * pending (unposted) row is not expected in the read: it is read once it posts. So the read counts no pending rows.
  */
 async function fetchMercury(ctx: CollectContext<MercuryOptions>): Promise<FetchOutput> {
   const started = Date.now();
@@ -177,15 +200,18 @@ async function fetchMercury(ctx: CollectContext<MercuryOptions>): Promise<FetchO
   const client = vendorClient({ source: SOURCE, base: HOSTS[ctx.options.auth.environment], headers: { ...bearer(token), Accept: "application/json" }, fetchImpl: ctx.fetchImpl, log: ctx.log, maxPages: MAX_PAGES });
   const cards = await pages<MercuryCard>(client, "/cards", "cards", {});
   const users = await readUsers(ctx, client);
-  const txs = await pages<MercuryTransaction>(client, "/transactions", "transactions", { postedStart: ctx.window.from });
+  const txs = await pages<MercuryTransaction>(client, "/transactions", "transactions", { postedStart: ctx.window.from, postedEnd: `${ctx.window.to}T23:59:59.999Z` });
   const dayOf = (t: MercuryTransaction) => (t.postedAt ?? t.createdAt)?.slice(0, 10) ?? null;
   const records = [
     ...entityRecords(MERCURY_KINDS.card, cards, (c) => c.id),
     ...entityRecords(MERCURY_KINDS.user, users, (u) => u.userId),
     ...entityRecords(MERCURY_KINDS.transaction, txs, (t) => t.id, dayOf),
   ];
-  const card = txs.filter((t) => CARD_USAGE.has(t.kind ?? "") || CARD_REFUND.has(t.kind ?? ""));
-  ctx.log({ event: "mercury_read", from: ctx.window.from, to: ctx.window.to, environment: ctx.options.auth.environment, cards: cards.length, users: users.length, transactions: txs.length, card_transactions: card.length, pending: txs.filter((t) => !t.postedAt || t.status === "pending").length, sign_unexpected: card.filter(signUnexpected).length, ms: Date.now() - started });
+  const card = txs.filter((t) => CARD_USAGE.has(t.kind ?? "") || CARD_CREDIT.has(t.kind ?? ""));
+  // Card credits read as not spend (no merchant MCC, no refund link): card balance payments, cashback, or a refund
+  // without the evidence. Testers are asked to report this count.
+  const notRefund = card.filter((t) => CARD_CREDIT.has(t.kind ?? "") && !isMerchantRefund(t)).length;
+  ctx.log({ event: "mercury_read", from: ctx.window.from, to: ctx.window.to, environment: ctx.options.auth.environment, cards: cards.length, users: users.length, transactions: txs.length, card_transactions: card.length, credits_not_refund: notRefund, sign_unexpected: card.filter(signUnexpected).length, ms: Date.now() - started });
   return { records, complete: [MERCURY_KINDS.transaction], unreadable: 0 };
 }
 

@@ -3,17 +3,23 @@
  * The fixtures copy the documented response shape with invented ids, names and amounts. No live Mercury account was used.
  */
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { experimentalNotices } from "../src/app.ts";
+import { dirname, join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import { mercury, MERCURY_KINDS, normalizeMercury, type MercuryOptions } from "../src/connectors/mercury/index.ts";
 import type { RawRecord } from "../src/connectors/types.ts";
+import { connect, migrate, type Db } from "../src/db.ts";
 import { personalByHolder } from "../src/dashboard/v2/model.ts";
 import { ApiError } from "../src/http.ts";
+import { LogOutputs } from "../src/outputs/sinks.ts";
+import { collectOnce } from "../src/spend/run.ts";
 import type { FetchLike } from "../src/types.ts";
 import { DASH_YAML } from "./dashboard-seed.ts";
-import { fixture } from "./helpers.ts";
+import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
 
+const DB_URL = process.env.TEST_DATABASE_URL;
+const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 const TOKEN = "secret-token:mercury-example-token-do-not-log";
 const SECRETS = { token_env: TOKEN };
 const WINDOW = { from: "2026-12-01", to: "2026-12-12", backfill: false };
@@ -34,8 +40,8 @@ interface Call {
   headers: Record<string, string>;
 }
 
-/** A fake Mercury: cards, users, and transactions in two pages (page.nextPage, then none). */
-function fakeMercury(o: { fail?: { status: number; body: unknown }; usersStatus?: number } = {}): { fetchImpl: FetchLike; calls: Call[] } {
+/** A fake Mercury: cards, users, and transactions in two pages (page.nextPage, then none); `extra` rows end the last page. */
+function fakeMercury(o: { fail?: { status: number; body: unknown }; usersStatus?: number; extra?: Record<string, unknown>[] } = {}): { fetchImpl: FetchLike; calls: Call[] } {
   const calls: Call[] = [];
   const fetchImpl: FetchLike = async (url, init) => {
     const u = new URL(url);
@@ -43,15 +49,19 @@ function fakeMercury(o: { fail?: { status: number; body: unknown }; usersStatus?
     if (o.fail) return respond(o.fail.status, o.fail.body);
     if (u.pathname === "/api/v1/cards") return respond(200, fixture("mercury-cards.json"));
     if (u.pathname === "/api/v1/users") return o.usersStatus ? respond(o.usersStatus, { errors: { message: "Forbidden" } }) : respond(200, fixture("mercury-users.json"));
-    if (u.pathname === "/api/v1/transactions") return respond(200, fixture(u.searchParams.get("start_after") === "txn-example-0003" ? "mercury-transactions-page2.json" : "mercury-transactions-page1.json"));
+    if (u.pathname === "/api/v1/transactions") {
+      if (u.searchParams.get("start_after") !== "txn-example-0003") return respond(200, fixture("mercury-transactions-page1.json"));
+      const last = fixture("mercury-transactions-page2.json") as { transactions: unknown[]; page: unknown };
+      return respond(200, { ...last, transactions: [...last.transactions, ...(o.extra ?? [])] });
+    }
     return respond(404, {});
   };
   return { fetchImpl, calls };
 }
 
-async function read(over: { secrets?: Record<string, string>; options?: MercuryOptions; usersStatus?: number } = {}) {
+async function read(over: { secrets?: Record<string, string>; options?: MercuryOptions; usersStatus?: number; extra?: Record<string, unknown>[] } = {}) {
   const logs: Record<string, unknown>[] = [];
-  const fake = fakeMercury({ usersStatus: over.usersStatus });
+  const fake = fakeMercury({ usersStatus: over.usersStatus, extra: over.extra });
   const out = await mercury.fetch!({ id: "mercury-cards", options: over.options ?? options(), secrets: over.secrets ?? SECRETS, window: WINDOW, now: new Date("2026-12-12T17:00:00Z"), fetchImpl: fake.fetchImpl, log: (m) => logs.push(m) });
   return { out, logs, calls: fake.calls };
 }
@@ -65,14 +75,15 @@ const derive = (records: RawRecord[], o: MercuryOptions = options()) => {
 const charge = (records: RawRecord[], id: string) => normalizeMercury(records).charges.find((c) => c.id === id);
 
 describe("mercury (experimental)", () => {
-  it("pages GET /transactions by page.nextPage (start_after) from the window start, with the bearer token", async () => {
+  it("pages GET /transactions by page.nextPage (start_after) from the window start to the window end, with the bearer token", async () => {
     const { out, calls } = await read();
     const txCalls = calls.filter((c) => c.url.pathname === "/api/v1/transactions");
+    // postedEnd: the last instant of the window's last (UTC) day, so a backfill range never reads on to today.
     assert.deepEqual(
-      txCalls.map((c) => [c.url.origin, c.url.searchParams.get("postedStart"), c.url.searchParams.get("limit"), c.url.searchParams.get("start_after")]),
+      txCalls.map((c) => [c.url.origin, c.url.searchParams.get("postedStart"), c.url.searchParams.get("postedEnd"), c.url.searchParams.get("limit"), c.url.searchParams.get("start_after")]),
       [
-        ["https://api.mercury.com", "2026-12-01", "1000", null],
-        ["https://api.mercury.com", "2026-12-01", "1000", "txn-example-0003"],
+        ["https://api.mercury.com", "2026-12-01", "2026-12-12T23:59:59.999Z", "1000", null],
+        ["https://api.mercury.com", "2026-12-01", "2026-12-12T23:59:59.999Z", "1000", "txn-example-0003"],
       ],
     );
     assert.ok(calls.every((c) => c.headers.Authorization === `Bearer ${TOKEN}`));
@@ -128,6 +139,13 @@ describe("mercury (experimental)", () => {
     assert.deepEqual(d.held.filter((h) => h.externalId === "txn-example-0002").map((h) => h.cardholder), [null]);
   });
 
+  it("any other API error on users (404) is logged and the read goes on; a 401 on users fails the read", async () => {
+    const { out, logs } = await read({ usersStatus: 404 });
+    assert.ok(logs.some((l) => l.event === "mercury_users_unreadable" && l.status === 404));
+    assert.equal(out.records.filter((r) => r.kind === MERCURY_KINDS.transaction).length, 8, "cards and transactions are still read");
+    await assert.rejects(read({ usersStatus: 401 }), (e: unknown) => e instanceof ApiError && e.status === 401);
+  });
+
   it("an auth error (401) fails the read loudly; not retried; no token in the error or the logs", async () => {
     const logs: Record<string, unknown>[] = [];
     const fake = fakeMercury({ fail: { status: 401, body: { errors: { message: "Unauthorized" } } } });
@@ -145,7 +163,41 @@ describe("mercury (experimental)", () => {
     await assert.rejects(read({ secrets: { token_env: " " } }), /mercury: env var MERCURY_API_TOKEN is empty/);
     const { logs } = await read();
     assert.ok(!JSON.stringify(logs).includes(TOKEN));
-    assert.ok(logs.some((l) => l.event === "mercury_read" && l.transactions === 8 && l.pending === 1 && l.cards === 3 && l.users === 2 && l.sign_unexpected === 0));
+    assert.ok(logs.some((l) => l.event === "mercury_read" && l.transactions === 8 && l.cards === 3 && l.users === 2 && l.sign_unexpected === 0 && l.credits_not_refund === 0));
+    // postedStart/postedEnd filter on postedAt, so a pending (unposted) row is never in the read: no pending count.
+    assert.ok(logs.filter((l) => l.event === "mercury_read").every((l) => !("pending" in l)));
+  });
+
+  it("a card credit with no merchant MCC and no refund link to a charge (a card payment, cashback) is not a refund, and is counted", async () => {
+    const credit = (id: string, over: Record<string, unknown>) => ({ id, amount: 500.0, createdAt: "2026-12-10T10:00:00Z", postedAt: "2026-12-10T12:00:00Z", status: "sent", kind: "creditCardCredit", counterpartyName: "Mercury IO", bankDescription: "PAYMENT THANK YOU", cardId: "card-example-1001", merchant: null, relatedTransactions: [], ...over });
+    const extra = [
+      credit("txn-example-0101", {}),
+      credit("txn-example-0102", { kind: "debitCardCredit", amount: -3.0, counterpartyName: "Cashback", bankDescription: "CASHBACK" }),
+      credit("txn-example-0103", { relatedTransactions: [{ id: "txn-example-0001", accountId: "acct-example-credit", relationKind: "MerchantRefundToOriginalCharge", amount: -120.0 }] }),
+      credit("txn-example-0104", { merchant: { categoryCode: "5734", category: "Software", currency: "USD", amount: 500 } }),
+    ];
+    const { out, logs } = await read({ extra });
+    assert.equal(charge(out.records, "txn-example-0101")?.kind, null, "a credit with no merchant and no refund link is not a refund");
+    assert.equal(charge(out.records, "txn-example-0102")?.kind, null);
+    assert.equal(charge(out.records, "txn-example-0103")?.kind, "refund", "a MerchantRefundToOriginalCharge link is a refund");
+    assert.equal(charge(out.records, "txn-example-0104")?.kind, "refund", "a credit with a merchant MCC is a refund");
+    const r = logs.find((l) => l.event === "mercury_read");
+    assert.equal(r?.credits_not_refund, 2);
+    assert.equal(r?.sign_unexpected, 1, "the negative credit");
+    const { out: d } = derive(out.records);
+    assert.ok(!d.facts.some((f) => f.date === "2026-12-10"), "no refund fact lowers spend");
+    assert.ok(!d.held.some((h) => ["txn-example-0101", "txn-example-0102"].includes(h.externalId)));
+  });
+
+  it("a missing amount and a fraction of a cent are unreadable (invalid_amounts), never non-USD or rounded", async () => {
+    const usage = (id: string, amount: unknown) => ({ id, amount, createdAt: "2026-12-11T10:00:00Z", postedAt: "2026-12-11T12:00:00Z", status: "sent", kind: "debitCardTransaction", counterpartyName: "Vercel", bankDescription: "VERCEL INC.", cardId: "card-example-1001", merchant: { categoryCode: "5734" }, relatedTransactions: [] });
+    const { out } = await read({ extra: [usage("txn-example-0201", null), usage("txn-example-0202", -10.005), usage("txn-example-0203", -1.1)] });
+    assert.deepEqual(charge(out.records, "txn-example-0203")?.usd, { cents: 110 }, "float error is absorbed: 1.1 dollars is 110 cents");
+    const { out: d, logs } = derive(out.records);
+    const c = logs.find((l) => l.event === "mercury_classified");
+    assert.equal(c?.skipped_non_usd, 0);
+    assert.equal(c?.invalid_amounts, 2);
+    assert.ok(d.unreadable > 0, "the read is incomplete, so stored days are not zeroed");
   });
 
   it("auth.environment: sandbox reads the Mercury sandbox host", async () => {
@@ -168,15 +220,54 @@ describe("mercury (experimental)", () => {
     assert.deepEqual(groups.map((g) => [g.holder, g.count, g.refunds, g.total]), [["Robin Example", 1, 0, 14.5]]);
   });
 
-  it("is registered, configurable, and logs one experimental notice at startup when enabled", () => {
+  it("is registered and configurable, enabled or not", () => {
     const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  mercury-cards:\n    type: mercury\n    card_owners: { \"1001\": Sam Owner, user-example-robin: Robin Example }\n    auth: { token_env: MERCURY_API_TOKEN }\n");
-    const config = parseConfig(yaml);
-    const notices = experimentalNotices(config).filter((n) => n.type === "mercury");
-    assert.equal(notices.length, 1);
-    assert.equal(notices[0].event, "connector_experimental");
-    assert.equal(notices[0].connector, "mercury-cards");
-    assert.match(String(notices[0].note), /needs testers/);
-    const off = parseConfig(yaml.replace("    type: mercury\n", "    type: mercury\n    enabled: false\n"));
-    assert.deepEqual(experimentalNotices(off).filter((n) => n.type === "mercury"), []);
+    const k = parseConfig(yaml).connectors.find((c) => c.id === "mercury-cards");
+    assert.ok(k?.enabled && k.connector.describe.experimental?.includes("needs testers"));
+    const off = parseConfig(yaml.replace("    type: mercury\n", "    type: mercury\n    enabled: false\n")).connectors.find((c) => c.id === "mercury-cards");
+    assert.equal(off?.enabled, false);
+  });
+});
+
+/** The experimental notice on a real collect: logged only when the source is read, not under --only or when not due. */
+describe("mercury experimental notice on Postgres", { skip: !DB_URL ? "TEST_DATABASE_URL not set" : false }, () => {
+  const CONFIG = parseConfig(`
+version: 1
+org: { name: Example Co, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-12-09 }
+connectors:
+  depot: { type: depot, auth: { token_env: TEST_DEPOT }, price_per_minute: { default: 1 } }
+  mercury-cards: { type: mercury, merchants: [{ match: vercel, service: depot }], auth: { token_env: TEST_MERCURY } }
+services:
+  depot: { name: Depot, category: ci, primary_connector: depot }
+`);
+  const env = { TEST_DEPOT: "placeholder", TEST_MERCURY: TOKEN };
+  const mercuryFake = fakeMercury().fetchImpl;
+  const fetchImpl: FetchLike = async (url, init) => (url.includes("depot.dev") ? respond(200, {}) : mercuryFake(url, init));
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(DB_URL!);
+    db = connect(DB_URL!);
+    await db.query("drop schema if exists public cascade; create schema public");
+    await migrate(db, MIGRATIONS);
+  });
+  after(async () => db?.end());
+
+  const collect = async (now: Date, only?: string[]) => {
+    const logs: Record<string, unknown>[] = [];
+    const s = await collectOnce({ config: CONFIG, db, env, now, fetchImpl, log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only });
+    return { s, notices: logs.filter((l) => l.event === "connector_experimental") };
+  };
+
+  it("collect --only another source logs no notice; a read logs one; a not-due skip logs none", async () => {
+    const other = await collect(new Date("2026-12-12T17:00:00Z"), ["depot"]);
+    assert.deepEqual(other.notices, [], "mercury-cards is not read under --only depot");
+    const first = await collect(new Date("2026-12-12T17:05:00Z"));
+    assert.equal(first.s.sources.find((x) => x.connector === "mercury-cards")?.state, "ok");
+    assert.deepEqual(first.notices.map((n) => [n.connector, n.type]), [["mercury-cards", "mercury"]]);
+    assert.match(String(first.notices[0].note), /needs testers/);
+    const notDue = await collect(new Date("2026-12-12T17:20:00Z"));
+    assert.equal(notDue.s.sources.find((x) => x.connector === "mercury-cards")?.state, "skipped");
+    assert.deepEqual(notDue.notices, [], "not due: not read, no notice");
   });
 });

@@ -47,6 +47,7 @@ The screenshots come from the website and use invented figures.
 | `brex` | Brex card charges, cards, limits and declines (a card ledger) |
 | `plaid` | **Experimental, needs testers.** Card charges and cards from linked accounts through the Plaid Transactions API (a card ledger; no MCC, cardholders or declines). See [docs/connectors.md](docs/connectors.md#experimental-needs-testers) |
 | `ramp` | **Experimental, needs testers.** Ramp card charges, refunds, cards, cardholders and declines (a card ledger). See [docs/connectors.md](docs/connectors.md#experimental-needs-testers) |
+| `mercury` | **Experimental, needs testers.** Mercury debit and credit card charges, cards and cardholders through the Mercury API (a card ledger; no declines). See [docs/connectors.md](docs/connectors.md#mercury-mercury) |
 | `billing-mail` | Billing notices in a Gmail mailbox (invoices, failed payments, past due) |
 
 Seat plans that no vendor API reports, such as a Claude Team plan (the Anthropic Admin API covers API spend only), come from the card ledger: map the merchant to its own subscription service, so seats and extra usage never hide inside the API bill.
@@ -65,7 +66,7 @@ Every source is one `Connector` (`src/connectors/types.ts`), registered in `src/
 
 The core owns the rest: read windows, backfill, look-back and month-close restatement, retries and paging (`vendorClient`), the raw store and `rederive`, credentials from the environment, run bookkeeping and logs.
 
-A card or payment ledger is a `SpendSource` (`src/connectors/spend-source/`). The adapter implements only `fetch` and a pure `normalize` that maps raw records onto normalized charges, cards, cardholders and declines. Merchant rules, exclusions, reviewed charges, personal-looking charges, card limits and declines come from the abstraction. `brex` is the worked example. `plaid` is a second, experimental one; Ramp or Mercury would fit the same shape.
+A card or payment ledger is a `SpendSource` (`src/connectors/spend-source/`). The adapter implements only `fetch` and a pure `normalize` that maps raw records onto normalized charges, cards, cardholders and declines. Merchant rules, exclusions, reviewed charges, personal-looking charges, card limits and declines come from the abstraction. `brex` is the worked example. `plaid`, `ramp` and `mercury` are experimental ones (need testers).
 
 A push source (the vendor sends to highwater, like `claude-code`) implements `receive` instead of `fetch`.
 

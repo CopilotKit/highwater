@@ -1,0 +1,7 @@
+{
+  "users": [
+    { "userId": "user-example-sam", "firstName": "Sam", "lastName": "Example", "email": "sam@example.com", "organizationRole": "administrator" },
+    { "userId": "user-example-robin", "firstName": "Robin", "lastName": "Example", "email": "robin@example.com", "organizationRole": "employee" }
+  ],
+  "page": {}
+}

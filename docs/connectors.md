@@ -199,3 +199,52 @@ Sandbox setup:
 4. Set `RAMP_CLIENT_ID`, `RAMP_CLIENT_SECRET` and `RAMP_BASE_URL=https://demo-api.ramp.com`, enable the block, and run `highwater collect --only ramp-cards`.
 
 How to report: open an issue on the highwater GitHub repository, titled "Ramp tester report". Say sandbox or production, the `ramp_read` (with its `states`), `ramp_classified`, `ramp_cardholders` and `ramp_token_refreshed` log lines, any `ramp_settled_without_date`, `ramp_decline_time_unknown` or `ramp_swipe_time_unknown` lines,, and what looked wrong. Never paste a client secret, a token, card numbers or real transactions.
+
+### Mercury (`mercury`)
+
+The `mercury` spend source reads Mercury debit and credit card transactions with the Mercury API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Mercury's API reference (docs.mercury.com) and tested only against invented fixtures in the documented shape and a fake HTTP server. **No real Mercury account, sandbox or production, has been read through it.** Each time `collect` reads it, `collect` logs a `connector_experimental` line (not when `--only` names other sources, nor when it is not due).
+
+Config (the token comes from the environment only, as for every connector):
+
+```yaml
+mercury-cards:
+  type: mercury
+  merchants: [{ match: "^vercel", service: vercel }]
+  card_owners: { "4321": Alex Example }       # by last four or Mercury user id
+  auth: { token_env: MERCURY_API_TOKEN, environment: production }   # or sandbox
+```
+
+- `MERCURY_API_TOKEN`: a **Read Only** API token from the Mercury dashboard (Settings, API tokens), with its `secret-token:` prefix. A Read Only token needs no IP allow list. It is sent as `Authorization: Bearer`, never logged. Errors carry only the path and the HTTP status. Mercury deletes a token that is not used for 45 days; an hourly read keeps it alive.
+- `environment`: `production` (`https://api.mercury.com`, the default) or `sandbox` (`https://api-sandbox.mercury.com`, with a token made in the Mercury sandbox).
+
+What it reads, each read: `GET /api/v1/cards`, `GET /api/v1/users` and `GET /api/v1/transactions?postedStart=<window start>&postedEnd=<window end>T23:59:59.999Z`, all paged with `limit=1000` and `start_after=<page.nextPage>`. A 401, 403 or any other error on cards or transactions fails the read, and nothing is stored. Users are a side read, as on Brex: a 401 on users fails the read, and any other API error there (403, 404, 5xx) is logged (`mercury_users_unreadable`, with the status), and holders then come from `card_owners`. The window end (`postedEnd`, the last instant of the window's last UTC day) keeps a backfill range from reading on to today and reaching the page cap.
+
+How Mercury maps onto the ledger:
+
+| Ledger field | Mercury field | Confirmed in the API reference? |
+|---|---|---|
+| usage | `kind` `creditCardTransaction` or `debitCardTransaction` | The kind names are documented; what each means is not described. |
+| refund | `kind` `creditCardCredit` or `debitCardCredit`, **and** evidence of a merchant refund: a merchant category code (`merchant.categoryCode`), or a `relatedTransactions` link with `relationKind` `MerchantRefundToOriginalCharge` | The kinds and the relation are documented; what each kind holds is not. A card credit without that evidence (a payment to the IO card, cashback, a statement credit) is **not spend**: it is skipped and counted in `mercury_read` as `credits_not_refund`. |
+| skipped | every other `kind`: ACH (`externalTransfer`, `outgoingPayment`), wires, `internalTransfer`, `checkDeposit`, card fees and rebates (`cardInternationalTransactionFee` ...), `interestPayment`, `other` | The kinds are documented. Card fees are skipped as Brex skips fees. |
+| amount | `amount` (dollars, a multiple of 0.01), unsigned, in cents | The field is documented. **Its sign is not.** The kind decides usage or refund, so the sign does not matter here. `mercury_read` counts card rows whose sign is not the guess (purchases negative, credits positive) as `sign_unexpected`. A missing amount, or one with a fraction of a cent, is never rounded or read as $0: `mercury_classified` counts it in `invalid_amounts`, and the read is incomplete (stored days are not zeroed). |
+| USD | `amount` is in the account's currency | **Assumed** USD (Mercury accounts are USD). The reference says `merchant.amount` is in the merchant's currency for foreign charges, which implies `amount` is not. |
+| posted / pending | `postedAt` set and `status` not `pending`, `cancelled`, `failed`, `reversed` or `blocked` | The fields and the status values are documented. That a settled card charge has status `sent` is **not** stated; this reads any posted row not in that list. |
+| posted day | the UTC day of `postedAt` | `postedAt` is a UTC time. A charge posted late in the evening, US time, lands on the next day. |
+| descriptor | `bankDescription`, else `counterpartyName` | Both documented; which one holds the statement text is **not**. |
+| merchant name | `counterpartyName` | Documented. |
+| MCC | `merchant.categoryCode` | Documented ("4-digit merchant category code (MCC) for card transactions"). |
+| card | `cardId` (else `details.creditCardInfo.id` / `details.debitCardInfo.id`) | Documented: present on card payments and refunds, null on card fees. |
+| card name, last four, limit | `GET /cards`: `nickname`, `lastFour`, `spendLimit.amountCents` and `interval` | Documented. A card under budgets has no card limit (null). Cancelled, expired and used single-use cards are not listed. |
+| cardholder | the card's `userId`, named by `GET /users` (`firstName lastName`) | Documented. `card_owners` wins, by last four or user id. |
+| declines | none | Mercury lists no declined attempts. `status: blocked` may be one; it is skipped, not read as a decline. |
+
+What is not tested yet, and needs testers:
+
+- **Real Mercury accounts.** Nothing has run against the Mercury sandbox or production. Paging, auth and the field map are checked against the documented shape only.
+- **Refund kinds.** Whether `creditCardCredit` and `debitCardCredit` also carry payments to the IO card or cashback. Only a credit with a merchant category code or a `MerchantRefundToOriginalCharge` link is read as a refund, so such a credit does not lower spend; a real refund without either is missed (spend reads too high). Look at `credits_not_refund` in `mercury_read`.
+- **Sign.** Whether a purchase is negative. Look at `sign_unexpected` in `mercury_read`; it is 0 when the guess holds.
+- **Status of a settled card charge** (`sent` or another value). `postedStart` and `postedEnd` filter on `postedAt` (documented), so a pending row (no `postedAt`) is not expected in the read: it is read when it posts. `mercury_read` therefore has no pending count. Testers: check that a pending charge appears once it posts.
+- **Descriptor.** Whether `bankDescription` or `counterpartyName` reads better in merchant rules.
+- **IO credit card coverage.** The reference says `GET /transactions` covers checking, savings and credit card accounts. Not seen on a real IO account.
+
+How to report: open an issue on the highwater GitHub repository, titled "Mercury tester report". Give the `mercury_read` and `mercury_classified` log lines (`credits_not_refund`, `sign_unexpected`, `invalid_amounts`), and what looked wrong. Never paste a token, real ids or real transactions.

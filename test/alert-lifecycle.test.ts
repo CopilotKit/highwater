@@ -8,6 +8,7 @@ import { connect, finishRun, migrate, startRun, syncRegistry, upsertCards, upser
 import type { NotionApi } from "../src/notion-http.ts";
 import { LogOutputs, SlackOutputs } from "../src/outputs/sinks.ts";
 import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "../src/spend/alert-store.ts";
+import { TREND_SKIPS_MONTHLY, type AlertRow } from "../src/spend/alerts.ts";
 import { collectOnce } from "../src/spend/run.ts";
 import { addDays } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
@@ -295,5 +296,131 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal(b.level, 1);
     await markSent(db, b.id!, 3, "2026-12-13", new Date("2026-12-13T20:00:00Z"));
     assert.equal((await loadAlerts(db))[0].sentLevel, 3);
+  });
+});
+
+/** A metered service, a card billed service and an invoice billed service. */
+const BILLED_YAML = `
+version: 1
+org: { name: Example Co, time_zone: America/Los_Angeles }
+connectors:
+  ci: { type: github, orgs: [example-org], auth: { token_env: TEST_GH_TOKEN }, products: { actions: ci-runner } }
+  brex: { type: brex, auth: { token_env: TEST_BREX } }
+services:
+  ci-runner: { name: CI runner, category: ci, primary_connector: ci }
+  railway: { name: Railway, category: hosting, primary_connector: brex, cost_type: card }
+  vendorx: { name: Vendor X, category: collaboration, primary_connector: brex, cost_type: invoice }
+alerts: { default_route: alerts }
+outputs:
+  slack: { channels: { alerts: { webhook_env: TEST_SLACK } } }
+  digest: { time: "23:59" }
+`;
+const BILLED = parseConfig(BILLED_YAML);
+
+/** The 12:09 AM PST run of Dec 14 (a dry run: nothing is posted). */
+const NOW_14 = new Date("2026-12-14T08:09:00Z");
+
+/**
+ * One dry run: its summary, its log and the messages it would post. A run that is not good (CollectSummary.good), or that
+ * logged an error or a failure, fails the test, so a run that broke is never read as one that closed nothing.
+ */
+async function dryRun(db: Db, config = BILLED) {
+  const logs: Record<string, unknown>[] = [];
+  const outputs = new LogOutputs(() => {});
+  const summary = await collectOnce({ config, db, env: { ...env, TEST_BREX: "placeholder" }, now: NOW_14, fetchImpl: noFetch, log: (m) => logs.push(m), outputs, notion: null, only: ["none"] });
+  const broke = logs.filter((l) => "error" in l || /error|fail/i.test(String(l.event)));
+  assert.deepEqual(broke, [], "the run logged no error");
+  assert.equal(summary.good, true, `the run was good: ${JSON.stringify(logs)}`);
+  return { summary, logs, messages: outputs.messages.map((m) => m.text) };
+}
+
+/** An open alert as stored, never posted (markSent records a post: then its close posts a CLOSED notice). */
+function openAlert(check: string, scopeKey: string, o: { day?: string; evidence?: Record<string, unknown> } = {}): AlertRow {
+  const day = o.day ?? "2026-12-14";
+  return {
+    id: null,
+    alertKey: `${check}|${scopeKey}|${day}`,
+    check,
+    scopeKey,
+    scopeLabel: scopeKey,
+    level: 3,
+    peakLevel: 3,
+    sentLevel: 0,
+    state: "open",
+    openedOn: day,
+    lastFlaggedOn: day,
+    closedOn: null,
+    closeReason: null,
+    actionOn: null,
+    actionBy: null,
+    evidence: o.evidence ?? {},
+    owner: null,
+    notionPageId: null,
+    lastSentDay: null,
+  };
+}
+
+/** A fresh database for these runs: the billed services, a good earlier run (so a run is good), and metered spend. */
+async function freshBilledDb(db: Db): Promise<void> {
+  await db.query("drop schema if exists public cascade; create schema public");
+  await migrate(db, MIGRATIONS);
+  await syncRegistry(db, BILLED);
+  await finishRun(db, await startRun(db, "ci", new Date("2026-12-14T07:00:00Z")), true, 1, 0, "2026-12-14", null);
+  // Metered spend so the run has a window; Railway and Vendor X have no facts in it unless a test adds them.
+  await upsertFacts(db, "ci", "metered", daily("web", "2026-10-01", "2026-12-14", () => 80), 2, "2026-12-14");
+}
+
+/**
+ * Spike and week over week skip card and invoice billed services; an open alert they no longer produce closes with that
+ * reason, never "corrected by vendor", whether or not the service has data in the evaluated window.
+ */
+describe("trend-skipped alerts close with their reason, on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+  });
+  beforeEach(async () => freshBilledDb(db));
+  after(async () => db?.end());
+
+  const closedAs = async (a: AlertRow) => {
+    await saveAlert(db, a);
+    await dryRun(db);
+    const r = (await loadAlerts(db)).find((x) => x.alertKey === a.alertKey);
+    return [r?.state, r?.closeReason];
+  };
+  const charge = (service: string, date: string, amount: number): FactInput => ({ service, date, kind: "usage", basis: "charge", path: [{ kind: "card", id: "c1", name: `${service} card` }], list: amount, discount: 0, net: amount, currency: "USD", quantity: null, unit: null });
+
+  it("a card billed service's open spike with no data in the window closes as trend-skipped", async () => {
+    assert.deepEqual(await closedAs(openAlert("spike", "service:railway")), ["closed", TREND_SKIPS_MONTHLY]);
+  });
+
+  it("an invoice billed service's open spike with no data in the window closes as trend-skipped", async () => {
+    assert.deepEqual(await closedAs(openAlert("spike", "service:vendorx")), ["closed", TREND_SKIPS_MONTHLY]);
+  });
+
+  it("a card billed service's open week-over-week alert, with its charge in the window, closes as trend-skipped", async () => {
+    await upsertFacts(db, "brex", "card", [charge("railway", "2026-11-14", 1850), charge("railway", "2026-12-14", 1950)], 2, "2026-12-14");
+    assert.deepEqual(await closedAs(openAlert("week_over_week", "service:railway")), ["closed", TREND_SKIPS_MONTHLY]);
+  });
+
+  it("a card billed service's contributor's open spike, with its charge in the window, closes as trend-skipped", async () => {
+    await upsertFacts(db, "brex", "card", [charge("railway", "2026-11-14", 1850), charge("railway", "2026-12-14", 1950)], 2, "2026-12-14");
+    const { rows } = await db.query<{ id: number }>("select id from contributor where service_id = 'railway' and kind = 'card'");
+    assert.equal(rows.length, 1, "the charge's card contributor is stored");
+    assert.deepEqual(await closedAs(openAlert("spike", `contributor:railway:card:${rows[0].id}`)), ["closed", TREND_SKIPS_MONTHLY]);
+  });
+
+  it("a metered service's vanished spike is still 'corrected by vendor'", async () => {
+    assert.deepEqual(await closedAs(openAlert("spike", "service:ci-runner")), ["closed", "corrected by vendor"]);
+  });
+
+  it("a posted trend-skipped alert produces its CLOSED notice with the reason", async () => {
+    await markSent(db, await saveAlert(db, openAlert("spike", "service:railway")), 3, "2026-12-14", new Date("2026-12-14T08:05:00Z"));
+    const { logs, messages } = await dryRun(db);
+    const t = logs.find((l) => l.event === "alert_transition" && l.key === "spike|service:railway|2026-12-14");
+    assert.equal(t?.notice, "closed", JSON.stringify(t));
+    assert.equal(t?.reason, `closed: ${TREND_SKIPS_MONTHLY}`);
+    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(TREND_SKIPS_MONTHLY)), messages.join("\n"));
   });
 });

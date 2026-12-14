@@ -33,7 +33,7 @@ import { Level, LEVEL_NAMES, type FetchLike } from "../types.ts";
 import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
 import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { Scope } from "./checks.ts";
-import { cardConditions, evaluateTrends, paymentConditions, staleConditions, type Condition } from "./evaluate.ts";
+import { cardConditions, evaluateTrends, paymentConditions, staleConditions, trendSkipped, type Condition } from "./evaluate.ts";
 import { alertRoute, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rederive } from "./derive.ts";
@@ -284,7 +284,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   if (goLive) log({ event: "go_live_decision", live: o.outputs.live, quiet: quiet.size });
   const newSource = await newSourceScopes(o, sources, goLive);
   const quietNewSource = new Set((await markerNames(db, NEW_SOURCE_PREFIX)).map((m) => m.slice(NEW_SOURCE_PREFIX.length, -1)));
-  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource });
+  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource, trendSkipped: (k) => trendSkipped(set, k, log) });
 
   const ctx: MessageContext = { config, set, todayVendor: today, now };
   let notices = 0;

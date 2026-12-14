@@ -244,6 +244,8 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
     assert.ok(!o.body.includes("$9,999"), "the card charge for the CI runner is not counted");
     assert.match(o.body, /href="\/service\?id=ci-runner"/);
     assert.match(o.body, /CI runner is 4\.1x its usual day/); // the alert banner
+    // CI runner's status counts its contributor's acknowledged alert too: its key (contributorKey) names CI runner exactly.
+    assert.match(o.body, /open since [^<]*\(\+1\)/);
     // Top level is services only: how they are paid (cards, payment problems) lives on the payment health page.
     for (const k of ["Ops card", "Dev card", "payment failing", "above 90% of limit", "Card at", "Payment failed"]) assert.ok(!o.body.includes(k), `no ${k} on the overview`);
     assert.match(o.body, /href="\/service\?id=hosting"/);

@@ -6,7 +6,7 @@ import { median, replaySpike, type DailySeries, type DayEval, type Episode } fro
 import { budgetFor, cardUsedShare, isSettled, paymentLevel, type DeclineRule } from "../../spend/evaluate.ts";
 import { checkName, routeFor } from "../../spend/messages.ts";
 import { isExcludedSource } from "../../spend/exclusions.ts";
-import { buildSeries, contributorOwner, denseDays, monthProjection, monthToDate, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
+import { buildSeries, contributorOwner, denseDays, keyService, monthProjection, monthToDate, trendChecked, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
 import { unseenAlertText, unseenCardLabel, unseenTitle } from "../../spend/unseen.ts";
 import { localDays, localToday } from "../../local-day.ts";
 import { addDays, addMonths, daysInMonth, fmtDay, monthEnd, monthStart } from "../../time.ts";
@@ -412,7 +412,8 @@ const periodOf = (c: Ctx, id: string) => sumAt(atOf(c.set.all.get(`service:${id}
 const isLive = (a: AlertRow) => a.state === "open" || a.state === "acknowledged";
 const isSpend = (a: AlertRow) => !POINT_CHECKS.has(a.check);
 const worstFirst = (a: AlertRow, b: AlertRow) => b.level - a.level || a.openedOn.localeCompare(b.openedOn) || a.scopeLabel.localeCompare(b.scopeLabel);
-const ofService = (a: AlertRow, id: string) => a.scopeKey === `service:${id}` || a.scopeKey.startsWith(`contributor:${id}:`);
+/** Whether an alert is on a service or one of its contributors: the service its scope key names exactly (series.ts keyService). */
+const ofService = (c: Ctx, a: AlertRow, id: string) => keyService(c.read.services, a.scopeKey) === id;
 const personName = (config: SpendConfig, id: string | null) => (id ? (config.people[id]?.name ?? id) : null);
 
 export interface PaymentProblem {
@@ -469,19 +470,22 @@ export interface Status {
 
 function serviceStatus(c: Ctx, svc: ServiceRow): Status {
   const out: Status[] = [];
-  const live = c.alerts.filter((a) => isLive(a) && ofService(a, svc.id)).sort(worstFirst);
+  const live = c.alerts.filter((a) => isLive(a) && ofService(c, a, svc.id)).sort(worstFirst);
   if (live[0]) out.push({ level: live[0].level, text: `${checkName(live[0].check)} open since ${fmtDay(live[0].openedOn)}${live.length > 1 ? ` (+${live.length - 1})` : ""}` });
   return out.sort((a, b) => b.level - a.level)[0] ?? { level: Level.OK, text: "OK" };
 }
 
-/** Days the spike check flags on a series (replayed with people's actions), and the newest episode. */
+/**
+ * Days the spike check flags on a series (replayed with people's actions), and the newest episode. None on a card or
+ * invoice billed scope: the spike check does not run there (series.ts trendChecked, the rule evaluateTrends uses).
+ */
 export interface Spikes {
   flagged: Map<string, DayEval>;
   current: Episode | null;
 }
 
 function spikesOf(c: Ctx, x: ScopedSeries | undefined, floor: number): Spikes {
-  if (!x) return { flagged: new Map(), current: null };
+  if (!x || !trendChecked(c.read.services, x.scope)) return { flagged: new Map(), current: null };
   const eps = replaySpike(x.scope, x.series, c.config.checks, floor, actionsFrom(c.alerts).get(`spike|${x.scope.key}`) ?? [], c.today);
   const flagged = new Map<string, DayEval>();
   for (const e of eps) for (const d of e.days) flagged.set(d.day, d);
@@ -1069,7 +1073,7 @@ export function serviceV2(c: Ctx, id: string): ServiceV2 | null {
     if (n.firstSeen && (!e.firstSeen || n.firstSeen < e.firstSeen)) e.firstSeen = n.firstSeen;
     byName.set(n.name, e);
   }
-  const slackAlert = c.alerts.filter((a) => ofService(a, id) && isSpend(a)).sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || b.lastFlaggedOn.localeCompare(a.lastFlaggedOn))[0] ?? null;
+  const slackAlert = c.alerts.filter((a) => ofService(c, a, id) && isSpend(a)).sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || b.lastFlaggedOn.localeCompare(a.lastFlaggedOn))[0] ?? null;
 
   return {
     cal,

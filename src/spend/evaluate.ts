@@ -1,9 +1,9 @@
 import type { BudgetConfig, SpendConfig } from "../config/index.ts";
 import type { CardRow, PaymentEventRow, RunInfo } from "../db.ts";
 import { DAY_MS, fmtDay } from "../time.ts";
-import { Level, type LevelValue } from "../types.ts";
+import { Level, type LevelValue, type LogFn } from "../types.ts";
 import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
-import { connectorMatches, globMatch, scopeBilling, topContributors, type ScopedSeries, type SeriesSet } from "./series.ts";
+import { connectorMatches, globMatch, keyService, scopeBilling, topContributors, trendChecked, type ScopedSeries, type SeriesSet } from "./series.ts";
 import { unseenCardLabel } from "./unseen.ts";
 
 /**
@@ -56,9 +56,12 @@ export function evaluateTrends(i: TrendInput): Episode[] {
     const isContributor = s.level === "contributor";
     const budget = budgetFor(config, x);
     if (want.has(s.level) && (!isContributor || trendContributors.has(s.key))) {
-      const floor = isContributor ? c.spike.floor_contributor : c.spike.floor_service;
-      out.push(...replaySpike(s, x.series, c, floor, acts("spike", s), today));
-      out.push(...replayWeekOverWeek(s, x.series, c, today));
+      // Spike and week over week: metered scopes only (series.ts trendChecked). Month pace knows card and invoice bills.
+      if (trendChecked(set.services, s)) {
+        const floor = isContributor ? c.spike.floor_contributor : c.spike.floor_service;
+        out.push(...replaySpike(s, x.series, c, floor, acts("spike", s), today));
+        out.push(...replayWeekOverWeek(s, x.series, c, today));
+      }
       out.push(...replayMonthPace(s, x.series, c, budget?.monthly ?? null, today, scopeBilling(set.services, s)));
     }
     // Budgets apply wherever one is set, whatever the trend scopes.
@@ -66,6 +69,19 @@ export function evaluateTrends(i: TrendInput): Episode[] {
     if (isContributor) out.push(...replayNewSpender(s, x.series, c, set.first, x.firstSeen, today));
   }
   return out;
+}
+
+/**
+ * Whether spike and week over week no longer check an open alert's scope, for its close reason: a service or contributor
+ * scope of a card or invoice billed service. By the scope key (series.ts keyService), so with or without data in the
+ * window, and by the same rule as evaluateTrends (trendChecked). An unregistered service is metered there, so not skipped;
+ * a service or contributor key that names no registered service is logged (scope_key_unresolved), as its alert then
+ * closes with the generic reason.
+ */
+export function trendSkipped(set: SeriesSet, scopeKey: string, log?: LogFn): boolean {
+  const service = keyService(set.services, scopeKey);
+  if (service == null && /^(service|contributor):/.test(scopeKey)) log?.({ event: "scope_key_unresolved", key: scopeKey });
+  return service != null && !trendChecked(set.services, { service });
 }
 
 /** A condition true right now (not replayed): a failed payment, a card near its limit, a stale source. */

@@ -1,0 +1,7 @@
+{
+  "data": [
+    { "id": "ramp-card-0001", "display_name": "Eng tools", "last_four": "4242", "cardholder_id": "6f1c2a10-0000-4000-8000-0000000000a1", "cardholder_name": "Ada Example", "state": "ACTIVE", "is_suspended": false, "is_physical": true, "expiration": "0129", "fund_id": "ramp-fund-0001", "has_program_overridden": false, "fulfillment": null, "created_at": "2026-01-05T12:00:00+00:00" },
+    { "id": "ramp-card-0002", "display_name": "", "last_four": "5858", "cardholder_id": "6f1c2a10-0000-4000-8000-0000000000b2", "cardholder_name": "Bea Example", "state": "ACTIVE", "is_suspended": false, "is_physical": true, "expiration": "0229", "fund_id": "ramp-fund-0002", "has_program_overridden": false, "fulfillment": null, "created_at": "2026-02-05T12:00:00+00:00" }
+  ],
+  "page": { "next": null }
+}

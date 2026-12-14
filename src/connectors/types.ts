@@ -60,8 +60,8 @@ export interface ConnectorDescription {
    */
   deriveVersion?: number;
   /**
-   * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Each enabled one is
-   * logged once at the start of a collect (app.ts experimentalNotices).
+   * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Collect logs it
+   * (`connector_experimental`) each time it reads the connector (spend/run.ts collectSources).
    */
   experimental?: string;
 }

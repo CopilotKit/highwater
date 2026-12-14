@@ -7,3 +7,6 @@ U0CIOWNER
 0123456789abcdef0123456789abcdef
 # Part of the commit SHA that pins docker/metadata-action in .github/workflows/docker.yml, not an account number.
 802804100637
+# Fake Ramp user ids in test/fixtures/ramp-*.json (Ramp ids are UUIDs).
+6f1c2a10-0000-4000-8000-0000000000a1
+6f1c2a10-0000-4000-8000-0000000000b2

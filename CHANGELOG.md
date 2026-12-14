@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Refunds and credits are not charges.** In the dashboard's personal-looking charges, a negative amount is a refund or credit: its row is tagged "refund" and it is counted apart ("2 charges, 1 refund"), in each cardholder's header and in the summary. A charge and its full refund (same card and merchant, the same amount, the refund posted on or up to 30 days after the charge) leave the list, and a cardholder with nothing else left leaves it too. A partial refund, or a refund with no matching charge, stays as a refund row, and the totals still net it.
+
 ## 0.8.4 (2026-12-14)
 
 - **Less alert noise.** Spike and week-over-week no longer check the service and contributor scopes of card or invoice billed services: a monthly prepayment (a card charge once a month) is not a spike. Month pace and budgets still check them. The dashboard's service and contributors pages agree: they no longer flag spike days on those services. An open spike or week-over-week alert on such a scope closes with "spike and week over week no longer check card or invoice billed services"; one whose service or contributor key names no registered service closes with "its service is no longer registered", not "corrected by vendor".

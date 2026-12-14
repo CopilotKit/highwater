@@ -1,6 +1,6 @@
 {
   "name": "@copilotkit/highwater",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "private": true,
   "description": "Hourly spend collection, anomaly checks and alerts for every vendor an engineering org pays.",
   "type": "module",

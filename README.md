@@ -54,7 +54,7 @@ The screenshots come from the website and use invented figures.
 
 Seat plans that no vendor API reports, such as a Claude Team plan (the Anthropic Admin API covers API spend only), come from the card ledger: map the merchant to its own subscription service, so seats and extra usage never hide inside the API bill.
 
-Every connector is read-only. Each one documents its credentials and their minimum scope in [docs/reference.md](docs/reference.md).
+Every connector is read-only. The credentials each one needs and their minimum scope are in [docs/reference.md](docs/reference.md#credentials-and-minimum-scopes).
 
 ## Adding a source: Connector and SpendSource
 
@@ -112,11 +112,13 @@ git clone https://github.com/CopilotKit/highwater && cd highwater
 npm ci
 cp config/highwater.example.yaml config/highwater.yaml   # then edit it
 export DATABASE_URL=postgres://...                      # and each connector's token env vars
-npx highwater config check     # validates; reports every problem at once, with its path
-npx highwater migrate
-npx highwater collect          # one run: read due sources, check, alert, digest
-npx highwater web              # the dashboard
+npm run highwater -- config check   # validates; reports every problem at once, with its path
+npm run highwater -- migrate
+npm run highwater -- collect        # one run: read due sources, check, alert, digest
+npm run highwater -- web            # the dashboard
 ```
+
+From a clone, run the CLI with `npm run highwater -- <command>` (or `node src/cli.ts <command>`; after `npm run build`, `node dist/highwater.mjs <command>`). Do not use `npx highwater`: the package is not published, so `npx` can fetch an unrelated package with the same name from the npm registry.
 
 Run `collect` once an hour (cron, a Kubernetes CronJob, a scheduled container). It applies pending migrations first.
 
@@ -150,7 +152,7 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `outputs` | Slack channels (webhook env vars), Notion, digest time, heartbeat |
 | `web` | Public URL and sign-in: provider, allowed domains, `authorized_users`, `authorized_admins` |
 
-`npx highwater config print` shows the resolved config. The full reference, every command and every log event: [docs/reference.md](docs/reference.md).
+`npm run highwater -- config print` shows the resolved config. The full reference, every command and every log event: [docs/reference.md](docs/reference.md).
 
 ## Deploy
 

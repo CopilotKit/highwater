@@ -17,7 +17,7 @@ highwater reads what an engineering org spends at its vendors (clouds, AI APIs, 
 
 From a clone, run the CLI as `node src/cli.ts <command>` or `npm run highwater -- <command>` (`package.json` `scripts.highwater`). After `npm run build`, `node dist/highwater.mjs <command>` also works (`scripts/build.mjs`).
 
-Do not tell the person to run `npx highwater` from a clone. The package is private and `npx` does not find its own `bin` there, so `npx` can fetch an unrelated package named `highwater` from the npm registry. `README.md` "Quick start" and `docs/reference.md` "Use" show `npx highwater`; treat that as `node src/cli.ts`.
+Do not tell the person to run `npx highwater` from a clone. The package is private and `npx` does not find its own `bin` there, so `npx` can fetch an unrelated package named `highwater` from the npm registry. `README.md` "Quick start" and `docs/reference.md` "Use" use `npm run highwater -- <command>`.
 
 `node src/cli.ts help` prints every command and flag (`src/cli.ts`, `USAGE`).
 
@@ -34,7 +34,7 @@ Do not tell the person to run `npx highwater` from a clone. The package is priva
 ### Connectors
 
 - 22 connector types, one folder each under `src/connectors/<type>/`, registered in `src/connectors/registry.ts`. The list and what each reads: `README.md` "Sources", `docs/reference.md` "Connectors".
-- Each connector's credentials and their minimum scope are in its `describe.credentials` (for example `src/connectors/brex/index.ts`). `docs/deploy.md` "Credentials and minimum scopes" covers a subset in prose.
+- Each connector's credentials and their minimum scope are in its `describe.credentials` (for example `src/connectors/brex/index.ts`). `docs/reference.md` "Credentials and minimum scopes" lists every connector; `docs/deploy.md` "Credentials and minimum scopes" covers the common ones.
 - **Stable:** every connector except the three below.
 - **Experimental, need testers:** `plaid`, `ramp`, `mercury`. Each sets `describe.experimental` (`src/connectors/{plaid,ramp,mercury}/index.ts`), and `collect` logs `connector_experimental` each time it reads one. None has been read against a real account, sandbox or production. Read `docs/connectors.md` "Experimental: needs testers" before you recommend one, and tell the person it is untested.
 - How to write a connector: `docs/connectors.md`.
@@ -90,7 +90,7 @@ highwater is one image with two roles (`README.md` "Deploy", `docs/deploy.md`):
 
 - **Schedule.** Run `collect` once an hour. Each run reads only the sources that are due: every hour for `github`, `depot`, `openai`, `anthropic`, `openrouter`, `brex`, `ramp`, `mercury`, `billing-mail`; every 6 hours for `aws-cost-explorer`, `gcp-billing`, `azure-cost`, `datadog`, `vercel`, `neon`, `railway`, `cloudflare`, `expo`, `posthog`, `langsmith`, `plaid` (`describe.everyHours` in each connector). `every_hours` on a connector block overrides it. The Railway example uses cron `5 * * * *` (`docs/deploy.md`).
 - **Exit code.** `collect` exits 1 when any due source failed or a post failed (`collect_done` `good: false`).
-- **Health.** `/livez`: process up and database reachable. `/healthz`: 503 when any enabled source has no good read within its allowed lag (`src/web.ts`). The web pre-deploy step `node dist/schema-check.mjs` waits until every migration in the image is applied.
+- **Health.** `/livez`: process up and database reachable. `/healthz`: 503 when any enabled source has no good read within its allowed lag, when no source is enabled, or when the database cannot be read (`src/web.ts`). The web pre-deploy step `node dist/schema-check.mjs` waits until every migration in the image is applied.
 - **Logs.** One JSON object per line. Search for `"event":"<name>"`. The event table is in `docs/deploy.md` "Logs". Sign-in events are in `docs/reference.md` "Web login".
 
 ## 4. Audit: where to look
@@ -157,7 +157,7 @@ Run these from the repository root. None of them needs a credential.
 ## 5. Safety notes for agents
 
 - Never print, log, paste or commit a credential, token, webhook URL or `.env` file. Do not read secret values to check them: `config check` reports only whether each named env var is set.
-- Recommend the narrowest read-only scope each vendor offers (`describe.credentials`, `docs/deploy.md`, `SECURITY.md`).
+- Recommend the narrowest read-only scope each vendor offers (`describe.credentials`, `docs/reference.md`, `docs/deploy.md`, `SECURITY.md`).
 - `config/highwater.yaml` is not git-ignored. It holds no secrets, but it can hold real emails, Slack ids and account names. Do not commit it to a public fork; the leak check exists to catch this.
 - Keep alerts in dry run until the person has looked at the logged messages.
 - Do not suggest `collect --refetch-from` without `--only`: re-reading history costs vendor calls.

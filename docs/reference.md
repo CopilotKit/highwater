@@ -33,19 +33,50 @@ Any alert also closes when the vendor corrects the data so that it no longer fla
 
 Twenty-two connectors, all read-only, each in `src/connectors/<type>/`: `aws-cost-explorer`, `gcp-billing` (BigQuery billing export), `azure-cost`, `github` (billing usage API), `depot`, `datadog`, `vercel`, `neon`, `railway`, `cloudflare`, `expo`, `posthog`, `langsmith`, `openai`, `anthropic` and `openrouter` (cost per API key, with the model inside each key), `brex`, `ramp`, `plaid` and `mercury` (card ledgers on `spend-source/`; `ramp`, `plaid` and `mercury` are experimental, need testers), `billing-mail` (Gmail, read-only) and `claude-code` (a push source: Claude Code sends OTLP/HTTP metrics to `POST /otlp/v1/metrics` on the web service). The `collect` command reads every enabled connector except push sources into Postgres. The `runway` command (the AI key runway monitor) also reads `openai` and `openrouter` keys and balances (its `anthropic` runway read is still a stub). How to write one: [connectors.md](connectors.md).
 
+## Credentials and minimum scopes
+
+Each connector lists its credentials in `describe.credentials` (`src/connectors/<type>/index.ts`). The config names the env var for each one; the value stays in your secret store. Every connector only reads. Where the vendor has no read-only credential, the table says so: guard and rotate those keys.
+
+| Connector | Credentials (config option) | Minimum scope |
+|---|---|---|
+| `aws-cost-explorer` | `access_key_id_env`, `secret_access_key_env`, `session_token_env` (all optional: with none, the AWS SDK default chain, such as a role) | `ce:GetCostAndUsage` only, in the payer account |
+| `gcp-billing` | `service_account_json_env` | BigQuery Data Viewer on the export dataset, BigQuery Job User on the query project |
+| `azure-cost` | `tenant_id_env` (not a secret), `client_id_env`, `client_secret_env` | Cost Management Reader on each subscription |
+| `github` | `app_id_env` and `private_key_env` (a GitHub App), or `token_env` (fallback: a fine-grained token of a bot account) | Organization > Administration (read) |
+| `depot` | `token_env` | Organization API token. Depot has no read-only scope |
+| `datadog` | `api_key_env`, `app_key_env` | Any API key (Datadog has no read-only API key); an application key with `usage_read` and `billing_read` only |
+| `vercel` | `token_env` | Team token for the one team, All Projects. Vercel has no read-only token |
+| `neon` | `api_key_env` | Organization API key. Neon has no read-only key |
+| `railway` | `token_env` | Workspace token for the one workspace. Railway has no read-only token |
+| `cloudflare` | `token_env` | Account-owned token: Account > Billing Read, Account > Account Analytics Read, Zone (all zones) > Analytics Read |
+| `expo` | `token_env` | Access token of a robot user with the Viewer role in the one organization |
+| `posthog` | `api_key_env` | Personal API key scoped to the one organization, `billing:read` only |
+| `langsmith` | `api_key_env` | Service key or PAT of an org member with read access to every workspace. LangSmith has no read-only key role |
+| `openai` | `admin_key_env` | Read-only admin key (`api.usage.read`, organization read) |
+| `anthropic` | `admin_key_env` | Admin API key: usage and cost analytics and the API key list. The key is not read-only; the connector only reads |
+| `openrouter` | `management_key_env` | Management key, read only: API keys, credits, activity and analytics |
+| `brex` | `token_env` | User token with `cards.readonly`, `transactions.card.readonly`, `expenses.card.readonly` (declines), `users.readonly` (cardholder names) |
+| `ramp` (experimental) | `client_id_env`, `client_secret_env`, `base_url_env` (optional, not a secret) | Developer app (client credentials) with `transactions:read`, `cards:read`, `users:read` |
+| `plaid` (experimental) | `client_id_env`, `secret_env`, `environment_env` (not a secret), `access_tokens_env` | The Transactions product; one access token per linked Item |
+| `mercury` (experimental) | `token_env` | Read Only API token (with its `secret-token:` prefix) |
+| `billing-mail` | `client_id_env`, `client_secret_env`, `refresh_token_env` | `gmail.readonly` on the billing mailbox |
+| `claude-code` (push) | `key_env`, `database_url_env` (both optional, read by the web service only) | An ingest key that can only push OTLP metrics; a database login that can only insert this connector's rows |
+
+To list them from the code: `grep -rn -A3 'credentials:' src/connectors/*/index.ts`.
+
 ## Use
 
 ```sh
 npm ci
 cp config/highwater.example.yaml config/highwater.yaml   # edit it
-npx highwater config check        # validates; every problem at once, with its path
-npx highwater config print        # resolved config, env var names only
-npx highwater migrate
-npx highwater collect             # one run: read due sources, check, alert, digest
-npx highwater runway              # one run of the AI key runway monitor (keys, balances, budgets)
-npx highwater alert 42 acknowledged --by alex   # record a person's decision: acknowledged, re-baselined or closed
-npx highwater backtest --scope service:github-actions
-npx highwater web                 # GET /livez and /healthz; every other route behind the login
+npm run highwater -- config check                 # validates; every problem at once, with its path
+npm run highwater -- config print                 # resolved config, env var names only
+npm run highwater -- migrate
+npm run highwater -- collect                      # one run: read due sources, check, alert, digest
+npm run highwater -- runway                       # one run of the AI key runway monitor (keys, balances, budgets)
+npm run highwater -- alert 42 acknowledged --by alex   # record a person's decision: acknowledged, re-baselined or closed
+npm run highwater -- backtest --scope service:github-actions
+npm run highwater -- web                          # GET /livez and /healthz; every other route behind the login
 ```
 
 ### Web login

@@ -608,8 +608,9 @@ export interface OverviewV2 {
 
 /**
  * What only an admin sees on the overview (web.auth.authorized_admins; the viewer flag comes from the server-side session, never
- * the request). One home: the next admin-only part (e.g. per-person Claude Team usage rows) is a new field here, read
- * in v2/index.ts readAdminParts and drawn in views.ts adminSections.
+ * the request). One home: the next admin-only overview part is a new field here, read in v2/index.ts readAdminParts and
+ * drawn in views.ts adminSections. (The per-person Claude Code rows are not here: they live on the Claude Team service
+ * page, claude-code.ts ClaudeCodeSection.people, drawn in views.ts claudeCodeView.)
  */
 export interface AdminOverview {
   /** Everything an exclusion rule kept out over the period (one row, never counted), and per month of a span (spanMonths, newest first); null when none. */
@@ -1398,6 +1399,8 @@ export interface AlertsV2 {
   route: string | null;
   criticalTo: string[];
   warnAt: number;
+  /** The viewer is an admin: only then are the cards and holders above shown, and the page tags their columns [admin]. */
+  admin: boolean;
 }
 
 /** The alerts page. `admin`: the viewer is an admin (the server-side session): only then does it carry cards and holders. */
@@ -1481,6 +1484,7 @@ export function alertsV2(c: Ctx, tab: AlertTab, admin = false): AlertsV2 {
     route: config.alerts.default_route ?? null,
     criticalTo: config.alerts.mentions.critical.map((p) => personName(config, p) ?? p),
     warnAt,
+    admin,
   };
 }
 

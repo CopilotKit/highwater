@@ -266,7 +266,7 @@ describe("the overview's sections over the span", { skip: !URL_ ? "TEST_DATABASE
       const p = periodFor(calendar(localNow), span);
       const b = (await s.page(span === 1 ? "/" : "/?span=3")).body;
       const pc = card(b, 'id="pc"');
-      assert.match(pc, new RegExp(`<h2>Personal-looking charges, ${esc(dayRange(p.from, p.to))}</h2>`), `span ${span}: the header names the days`);
+      assert.match(pc, new RegExp(`<h2>Personal-looking charges, ${esc(dayRange(p.from, p.to))} <span class="tag adm"[^>]*>\\[admin\\]</span></h2>`), `span ${span}: the header names the days`);
       const want = PERSONAL.filter(inPeriod(p));
       for (const h of PERSONAL) assert.equal(pc.includes(h.merchant.replaceAll("&", "&amp;")), want.includes(h), `span ${span}: ${h.merchant} ${want.includes(h) ? "listed" : "not listed"}`);
       const totals = [...pc.matchAll(/data-personal-total="([\d.]+)"/g)].map((x) => Number(x[1]));

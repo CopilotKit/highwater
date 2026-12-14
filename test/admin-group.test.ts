@@ -168,6 +168,38 @@ describe("access over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false
     assert.ok(a.logs.some((l) => l.event === "web_page" && l.path === "/" && l.admin === true));
   });
 
+  // The [admin] tag (v2/html.ts adminTag): on the label of each admin-only part, and nowhere else.
+  const TAG = '<span class="tag adm" title="Only admins see this">[admin]</span>';
+  const tags = (body: string) => body.split("[admin]").length - 1;
+
+  it("AT1: an admin's overview tags each admin-only part's label with [admin]: the Excluded row and the personal-looking charges", async () => {
+    for (const swap of [false, true]) {
+      const o = await page(ADMIN, "/?span=3", swap);
+      assert.equal(o.status, 200);
+      assert.ok(o.body.includes(`<summary>Excluded ${TAG}</summary>`), `the Excluded row's label${swap ? " (swap)" : ""}`);
+      assert.match(o.body, /<h2>Personal-looking charges, [^<]* <span class="tag adm" title="Only admins see this">\[admin\]<\/span><\/h2>/, `the personal-looking charges' heading${swap ? " (swap)" : ""}`);
+      assert.equal(tags(o.body), 2, "one tag per admin-only part");
+    }
+    const p = await page(ADMIN, "/personal?span=3");
+    assert.equal(tags(p.body), 1, "the /personal page: its one section is tagged once");
+    assert.ok(p.body.includes(TAG));
+  });
+
+  it("AT2: the parts every viewer sees carry no tag, for an admin too", async () => {
+    const o = await page(ADMIN, "/?span=3");
+    for (const h of o.body.match(/<h2>.*?<\/h2>/g) ?? []) if (!h.startsWith("<h2>Personal-looking charges")) assert.ok(!h.includes("[admin]"), `shared heading untagged: ${h}`);
+    for (const path of ["/service?id=hosting", "/contributors?service=hosting", "/alerts"]) assert.equal(tags((await page(ADMIN, path)).body), 0, `${path}: nothing admin-only, no tag`);
+  });
+
+  it("AT3: a non-admin sees neither the admin-only parts nor the tag, on any page", async () => {
+    for (const path of [...OVERVIEWS, "/service?id=hosting", "/contributors?service=hosting", "/alerts"]) {
+      const o = await page(MEMBER, path);
+      assert.equal(o.status, 200, path);
+      assert.equal(tags(o.body), 0, `${path}: no tag`);
+      assert.ok(!o.body.includes("tag adm") && !o.body.includes(".tag.adm"), `${path}: no tag markup or style`);
+    }
+  });
+
   it("A6: the other pages carry nothing admin-only for a non-admin either", async () => {
     for (const path of ["/service?id=hosting", "/contributors?service=hosting", "/alerts"]) {
       const o = await page(MEMBER, path);

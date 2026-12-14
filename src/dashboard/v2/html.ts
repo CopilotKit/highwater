@@ -399,6 +399,13 @@ export function columnChart(cols: Column[], o: ColumnOptions): Html {
 export const legend = (items: { name: Part; color: string; tri?: boolean }[]): Html =>
   html`<div class="legend">${items.map((i) => html`<span><i style="background:${i.color}${i.tri ? ";clip-path:polygon(50% 0,100% 100%,0 100%);border-radius:0" : ""}"></i>${i.name}</span>`)}</div>`;
 
+/**
+ * The [admin] tag on the label of an admin-only part (the Excluded row, the personal-looking charges, the per-person
+ * Claude Code rows), so an admin can tell it apart from what everyone sees. It is text, not color alone. Only an admin's
+ * page draws the parts, so only an admin sees it; its style is in ADMIN_CSS. A part everyone sees has none.
+ */
+export const adminTag: Html = html` <span class="tag adm" title="Only admins see this">[admin]</span>`;
+
 // ---- frame ----
 
 /** "Pacific time" for the footer, from the zone's long name ("Pacific Standard Time" -> "Pacific time"). */
@@ -551,8 +558,9 @@ td.n .gapn { white-space:normal; display:inline-block; max-width:11em; }
 a.more { display:inline-block; margin-top:8px; font-size:12.5px; font-weight:600; }
 `;
 
-/** The admin-only parts' styles (the personal-looking charges' holder rows, the Excluded row): in the frame for an admin only. */
+/** The admin-only parts' styles (the personal-looking charges' holder rows, the Excluded row, the [admin] tag): in the frame for an admin only. */
 const ADMIN_CSS = `.pgrp td { background:var(--group); padding-top:8px; } .excl summary { cursor:pointer; font-weight:600; } .excl table { margin:6px 0 4px; font-size:13px; } .exrow td { vertical-align:top; padding-top:10px; }
+.tag.adm { font-size:10.5px; font-weight:500; padding:0 5px; margin-left:2px; color:var(--ink2); background:transparent; border:1px solid var(--axis); vertical-align:1px; letter-spacing:.02em; }
 /* The [X] that marks a personal-looking charge as company (client.ts markCompany), and its inline error. Its column
    stays at the right edge while a narrow screen scrolls the table, so it is always in reach. */
 .pcxc { position:sticky; right:0; width:1%; background:var(--surface); } td.pcxc { padding:4px 4px 4px 8px; text-align:right; white-space:nowrap; } .pgrp td.pcxc { background:var(--group); }

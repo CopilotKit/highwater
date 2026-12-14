@@ -435,6 +435,17 @@ describe("Claude Team page on Postgres, behind the real login", { skip: !URL_ ? 
     assert.deepEqual(logs.map((l) => [l.admin, l.people]), [[true, 2], [false, null]]);
   });
 
+  it("G4: the section is shared, so its heading has no [admin] tag; the per-person column an admin alone gets is tagged", async () => {
+    await seed(100);
+    const { res } = await login(a);
+    const admin = await page(cookieHeader({ [SESSION]: cookiesOf(res)[SESSION] }));
+    assert.match(admin.body, /<h2>Claude Code by person → model, [^<]*<\/h2>/, "the shared heading: no tag");
+    assert.ok(admin.body.includes('<th>Person / model <span class="tag adm" title="Only admins see this">[admin]</span></th>'), "the per-person column's label is tagged");
+    assert.equal(admin.body.split("[admin]").length - 1, 1, "tagged once");
+    const member = await page(await signIn(a, issuer, MEMBER));
+    assert.ok(member.body.includes("<th>Model</th>") && !member.body.includes("[admin]"), "a member: per-model rows, no tag");
+  });
+
   it("G2: when Claude Code reported more than was billed, unattributed is $0 with a note, and it is logged", async () => {
     await seed(25);
     const { res } = await login(a);

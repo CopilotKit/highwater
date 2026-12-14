@@ -5,7 +5,7 @@ import { addDays, daysInMonth, fmtDay } from "../../time.ts";
 import { Level, type LevelValue } from "../../types.ts";
 import { html, type Html, type Part } from "../html.ts";
 import { weekStart } from "../model.ts";
-import { change, COLORS, columnChart, compactUsd, dayRange, delta, fmtWhen, inlineBar, legend, LEVEL_WORDS, markOf, meter, money, monthTick, notYet, pct, seg, SERIES_COLORS, spark, st, stackedChart, type Column } from "./html.ts";
+import { adminTag, change, COLORS, columnChart, compactUsd, dayRange, delta, fmtWhen, inlineBar, legend, LEVEL_WORDS, markOf, meter, money, monthTick, notYet, pct, seg, SERIES_COLORS, spark, st, stackedChart, type Column } from "./html.ts";
 import type { ClaudeCodeSection, ModelUsage } from "./claude-code.ts";
 import { byValue, changeOf, costSorts, list, type ListSpec, type SortOption } from "../table.ts";
 import { BASES, CAP, cap, defaultGrain, GRAINS, jointGap, kindMany, kindOne, monthFirst, monthName, monthParam, spanMonths, windowName, type AlertsV2, type Basis, type Bucket, type Grain, type MonthCell, type SpendChart, type View, SPANS, type BudgetLine, type Calendar, type ChildLine, type ContributorsV2, type LineItem, type Mover, type OverviewV2, type AdminOverview, type Period, type PersonalGroup, type RootLine, type ServiceLineV2, type ServicePeriod, type ServiceV2, type SourceSplit } from "./model.ts";
@@ -369,7 +369,7 @@ function personalSection(m: AdminOverview, range: string, k: ViewClock): Html {
   const total = m.personal.reduce((t, g) => t + g.total, 0);
   const count = m.personal.reduce((t, g) => t + g.count, 0);
   const refunds = m.personal.reduce((t, g) => t + g.refunds, 0);
-  return html`<div class="card" id="pc"><h2>Personal-looking charges, ${range}</h2>
+  return html`<div class="card" id="pc"><h2>Personal-looking charges, ${range}${adminTag}</h2>
 <p class="sub">Card charges that look personal (drugstores, groceries, barbers, dry cleaning, tobacco, liquor and the like), ${range}, and who holds the card. They are not counted in any total; an allow-list in the config clears business uses${m.reviews ? ", and × marks one charge as company" : ""}.${rows.length ? ` ${chargeWords(count, refunds)}, ${money(total)}.` : ""}</p>
 ${rows.length ? html`${pl.controls}<div class="scroll"><table><tr><th>Date</th><th>Merchant</th><th>Card</th><th>Cardholder</th><th>Why flagged</th><th class="n">Amount</th>${m.reviews ? html`<th class="pcxc"><span class="sr">Mark as company</span></th>` : ""}</tr>${body}</table></div>${pl.toggle}` : html`<p class="empty">No personal-looking charges in ${range}.</p>`}
 ${m.reviewedCount ? html`<p class="sub" data-reviewed="${m.reviewedCount}">${m.reviewedCount} charge${m.reviewedCount === 1 ? "" : "s"} in ${range} reviewed as business (marked as company, or the config's reviewed_charges), not listed here.</p>` : ""}
@@ -544,7 +544,7 @@ function serviceChartCard(c: SpendChart, name: string, cal: Calendar): Html {
 function excludedRow(x: AdminOverview["excluded"], showBudget: boolean): Html | "" {
   if (!x) return "";
   const hover = x.reasons.map((r) => `${r.reason} ${money(r.total)}: ${r.items.map((i) => `${i.name} ${money(i.total)}`).join(", ")}`).join(" · ");
-  const detail = html`<details class="excl"><summary>Excluded</summary><table class="nw">${x.reasons.map(
+  const detail = html`<details class="excl"><summary>Excluded${adminTag}</summary><table class="nw">${x.reasons.map(
     (r) => html`<tr><td class="k">${r.reason}</td><td class="n">${money(r.total)}</td></tr>${r.items.map((i) => html`<tr class="child"><td class="muted">${i.name}</td><td class="n muted">${money(i.total)}</td></tr>`)}`,
   )}</table></details>`;
   return html`<tr class="exrow" title="${hover}"><td class="k">${detail}<small>not counted in any total · ${x.reasons.length} reason${x.reasons.length === 1 ? "" : "s"}</small></td><td><span class="tag">excluded</span></td><td class="n muted" data-excluded="${x.total.toFixed(2)}">${money(x.total)}</td><td class="n muted">—</td>${x.months.map((t) => html`<td class="n muted">${money(t)}</td>`)}${showBudget ? html`<td></td>` : ""}<td></td></tr>`;
@@ -758,7 +758,7 @@ export function claudeCodeView(s: ClaudeCodeSection, range: string, admin: boole
   const share = (n: number) => (s.reported > 0 ? n / s.reported : 0);
   const modelRow = (u: ModelUsage, sub: boolean) =>
     html`<tr${sub ? html` class="child"` : ""} data-model="${u.model}"><td class="${sub ? "muted" : "k"}">${u.model}</td><td class="n">${money(u.cost)}</td><td>${inlineBar(share(u.cost), sub ? COLORS.light : undefined)}</td><td><small>${tokenWords(u)}</small></td></tr>`;
-  const head = html`<tr><th>${s.people ? "Person / model" : "Model"}</th><th class="n">Reported cost</th><th></th><th>Tokens</th></tr>`;
+  const head = html`<tr><th>${s.people ? html`Person / model${adminTag}` : "Model"}</th><th class="n">Reported cost</th><th></th><th>Tokens</th></tr>`;
   const rows = s.people
     ? s.people.map((p) => html`<tr class="pgrp" data-person="${p.email}"><td class="k"><b>${p.email || "(no email sent)"}</b></td><td class="n"><b>${money(p.cost)}</b></td><td>${inlineBar(share(p.cost))}</td><td><small>${count(p.tokenTotal)} tokens</small></td></tr>${p.models.map((u) => modelRow(u, true))}`)
     : s.models.map((u) => modelRow(u, false));

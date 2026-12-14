@@ -82,6 +82,8 @@ export interface OAuthTokenOptions {
   path?: string;
   /** The form: the grant and its credentials (client credentials, a refresh token, a signed assertion). Never logged. */
   form: Record<string, string>;
+  /** Sent with the token request (HTTP Basic client authentication). Never logged. */
+  headers?: Record<string, string>;
   fetchImpl: FetchLike;
   log?: LogFn;
 }
@@ -93,7 +95,7 @@ export interface OAuthTokenOptions {
 export async function oauthToken(o: OAuthTokenOptions): Promise<string> {
   const t0 = Date.now();
   const client = vendorClient({ source: o.source, base: "", fetchImpl: o.fetchImpl, log: o.log });
-  const body = (await client.post(o.url, new URLSearchParams(o.form).toString(), { headers: { "Content-Type": "application/x-www-form-urlencoded" }, path: o.path ?? new URL(o.url).pathname })) as { access_token?: unknown } | null;
+  const body = (await client.post(o.url, new URLSearchParams(o.form).toString(), { headers: { ...o.headers, "Content-Type": "application/x-www-form-urlencoded" }, path: o.path ?? new URL(o.url).pathname })) as { access_token?: unknown } | null;
   const token = body?.access_token;
   if (typeof token !== "string" || !token) throw new ConnectorError(`${o.source}: no access token returned`);
   o.log?.({ event: "oauth_token_read", source: o.source, grant: o.form.grant_type ?? null, ms: Date.now() - t0 });

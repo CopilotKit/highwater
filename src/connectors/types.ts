@@ -59,6 +59,12 @@ export interface ConnectorDescription {
    * collector then rebuilds this connector's whole raw coverage once (spend/run.ts), without calling the vendor.
    */
   deriveVersion?: number;
+  /**
+   * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Collect logs it
+   * (`connector_experimental`) once each time it reads the connector, after the credentials check (spend/run.ts
+   * collectSources).
+   */
+  experimental?: string;
 }
 
 /**
@@ -300,6 +306,12 @@ export interface CollectContext<O> {
   now: Date;
   fetchImpl: FetchLike;
   log: LogFn;
+  /**
+   * What a connector shares between the ranges of one read (one connector in one collect), such as one vendor sync for
+   * every range. The collect clears it when that read ends, so nothing is kept between collects. Absent outside a
+   * collect: then each fetch reads on its own.
+   */
+  readCache?: Map<string, unknown>;
 }
 
 /** What a runway monitor gets: the provider key (never log it), the owners and console limits, and the snapshot state. */

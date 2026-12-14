@@ -51,9 +51,37 @@ connectors:
         - { note: offsite groceries, card: "offsite" }
     # Cardholders by last four or Brex user id; else the Brex user (users.readonly); else "unknown (card ••1234)".
     card_owners: { "1234": Alex Example }
+  # EXPERIMENTAL, needs testers (docs/connectors.md): card charges from linked accounts through Plaid. No MCC, so use
+  # `match` rules; no cardholder, so name holders in card_owners by account mask or Plaid account id.
+  plaid-cards:
+    type: plaid
+    enabled: false
+    merchants:
+      - { match: "^vercel", service: vercel }
+    card_owners: { "1001": Alex Example }
+    auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }
+  # EXPERIMENTAL, needs testers (docs/connectors.md): Ramp card charges, cards and declines. The same options as Brex.
+  ramp-cards:
+    type: ramp
+    enabled: false
+    auth: { client_id_env: RAMP_CLIENT_ID, client_secret_env: RAMP_CLIENT_SECRET, base_url_env: RAMP_BASE_URL }
+    merchants:
+      - { match: "^vercel", service: vercel }
+    # Cardholders by last four or Ramp user id (a UUID); else the Ramp user; else "unknown (card ••1234)".
+    card_owners: { "5678": Sam Example }
   billing-mail:
     type: billing-mail
     enabled: false
+  # EXPERIMENTAL, needs testers (docs/connectors.md): Mercury debit and credit card charges. A Read Only API token;
+  # environment: sandbox reads the Mercury sandbox with a sandbox token.
+  mercury-cards:
+    type: mercury
+    enabled: false
+    merchants:
+      - { match: "^vercel", service: vercel }
+    # Cardholders by last four or Mercury user id; else the Mercury user; else "unknown (card ••1234)".
+    card_owners: { "4321": Alex Example }
+    auth: { token_env: MERCURY_API_TOKEN, environment: production }
 
 services:
   vercel: { name: Vercel, category: hosting, cost_type: card, primary_connector: cards }

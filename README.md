@@ -2,7 +2,7 @@
 
 **Catch a runaway bill the day it starts.**
 
-highwater reads what your team spends at every engineering vendor each hour, rolls it up to the services you pay for (down to the API key, account, repo and SKU), and tells you in Slack when something starts to climb. Not when the invoice lands.
+highwater reads what your team spends at every engineering vendor (each hour, or every 6 hours for slower sources), rolls it up to the services you pay for (down to the API key, account, repo and SKU), and tells you in Slack when something starts to climb. Not when the invoice lands.
 
 Website: [highwater.copilotkit.dev](https://highwater.copilotkit.dev)
 
@@ -10,7 +10,7 @@ Website: [highwater.copilotkit.dev](https://highwater.copilotkit.dev)
 
 ## What it does
 
-- **Hourly collection.** Each source is read into Postgres at the lowest level the vendor reports, with list price, discount and net kept apart.
+- **Hourly collection.** `collect` runs each hour and reads each source when it is due: every hour for GitHub, Depot, OpenAI, Anthropic, OpenRouter, the card ledgers (Brex, Ramp, Mercury) and billing mail; every 6 hours for AWS, GCP, Azure, Datadog, Vercel, Neon, Railway, Cloudflare, Expo, PostHog, LangSmith and Plaid (`every_hours` on a connector changes it). Each source is read into Postgres at the lowest level the vendor reports, with list price, discount and net kept apart.
 - **A raw store.** Every vendor response is stored as it was read. All rules (service mapping, card rules, exclusions, pricing) run over the stored responses, so a rule change is `highwater rederive`, not a re-read from the vendor.
 - **Accrued and cash.** Accrued is what was used, on the day it was used. Cash is what was paid, on the day the charge or invoice posted. The dashboard shows both on one scale; they differ mostly by billing lag and prepaid credits.
 - **Checks and alerts.** Spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, and paying an account you cannot see (below). Slack posts when an alert opens, when its level rises, daily while critical, and when it closes. A morning digest. An optional Notion tracker and a heartbeat URL.
@@ -45,6 +45,9 @@ The screenshots come from the website and use invented figures.
 | `openrouter` | OpenRouter credit spend, by API key and model |
 | `claude-code` | Claude Code usage pushed over OpenTelemetry (OTLP/HTTP metrics) to `POST /otlp/v1/metrics`, by person and model; reported usage, never added to totals |
 | `brex` | Brex card charges, cards, limits and declines (a card ledger) |
+| `plaid` | **Experimental, needs testers.** Card charges and cards from linked accounts through the Plaid Transactions API (a card ledger; no MCC, cardholders or declines). See [docs/connectors.md](docs/connectors.md#experimental-needs-testers) |
+| `ramp` | **Experimental, needs testers.** Ramp card charges, refunds, cards, cardholders and declines (a card ledger). See [docs/connectors.md](docs/connectors.md#experimental-needs-testers) |
+| `mercury` | **Experimental, needs testers.** Mercury debit and credit card charges, cards and cardholders through the Mercury API (a card ledger; no declines). See [docs/connectors.md](docs/connectors.md#mercury-mercury) |
 | `billing-mail` | Billing notices in a Gmail mailbox (invoices, failed payments, past due) |
 
 Seat plans that no vendor API reports, such as a Claude Team plan (the Anthropic Admin API covers API spend only), come from the card ledger: map the merchant to its own subscription service, so seats and extra usage never hide inside the API bill.
@@ -63,7 +66,7 @@ Every source is one `Connector` (`src/connectors/types.ts`), registered in `src/
 
 The core owns the rest: read windows, backfill, look-back and month-close restatement, retries and paging (`vendorClient`), the raw store and `rederive`, credentials from the environment, run bookkeeping and logs.
 
-A card or payment ledger is a `SpendSource` (`src/connectors/spend-source/`). The adapter implements only `fetch` and a pure `normalize` that maps raw records onto normalized charges, cards, cardholders and declines. Merchant rules, exclusions, reviewed charges, personal-looking charges, card limits and declines come from the abstraction. `brex` is the worked example; Ramp, Mercury or Plaid would fit the same shape.
+A card or payment ledger is a `SpendSource` (`src/connectors/spend-source/`). The adapter implements only `fetch` and a pure `normalize` that maps raw records onto normalized charges, cards, cardholders and declines. Merchant rules, exclusions, reviewed charges, personal-looking charges, card limits and declines come from the abstraction. `brex` is the worked example. `plaid`, `ramp` and `mercury` are experimental ones (need testers).
 
 A push source (the vendor sends to highwater, like `claude-code`) implements `receive` instead of `fetch`.
 

@@ -1,6 +1,7 @@
 import { PRODUCT } from "../../name.ts";
 import { fmtDay, fmtLocal, localParts } from "../../time.ts";
 import { Level, type LevelValue } from "../../types.ts";
+import { FAVICON, LOGO, OG_IMAGE } from "../brand.ts";
 import { html, Html, type Part } from "../html.ts";
 import type { FrameInput } from "../serve.ts";
 import { CLIENT_SRC } from "./client.ts";
@@ -432,8 +433,8 @@ const NAV: { id: NavV2; href: string; label: string }[] = [
  * month, grain or basis changes (client.ts). The live region that announces the change sits outside it, so it persists.
  */
 export function pageV2(f: FrameInput<NavV2>): string {
-  return `<!doctype html>${html`<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${f.title} · ${PRODUCT}</title><style>${new Html(f.admin ? CSS + ADMIN_CSS : CSS)}</style><script src="${CLIENT_SRC}" defer></script></head>
-<body><div class="top"><div class="in"><a class="brand" href="/">${PRODUCT}</a><nav class="nav">${NAV.map((n) => html`<a href="${n.href}"${n.id === f.nav ? html` class="on" aria-current="page"` : ""}>${n.label}</a>`)}</nav><span class="who">${f.email} · <a href="/auth/logout">Sign out</a></span></div></div>
+  return `<!doctype html>${html`<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${f.title} · ${PRODUCT}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}"><meta property="og:title" content="${PRODUCT}"><meta property="og:image" content="${OG_IMAGE}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="${OG_IMAGE}"><style>${new Html(f.admin ? CSS + ADMIN_CSS : CSS)}</style><script src="${CLIENT_SRC}" defer></script></head>
+<body><div class="top"><div class="in"><a class="brand" href="/">${LOGO}</a><nav class="nav">${NAV.map((n) => html`<a href="${n.href}"${n.id === f.nav ? html` class="on" aria-current="page"` : ""}>${n.label}</a>`)}</nav><span class="who">${f.email} · <a href="/auth/logout">Sign out</a></span></div></div>
 <div class="wrap"><div id="hw-live" class="sr" role="status" aria-live="polite"></div><main id="main">${f.body}</main>
 <div class="foot">Amounts are net US dollars. Dates and times are in ${localZoneName(f.now, f.timeZone)}. Hover or focus any bar for its total and breakdown; every chart has a table view. Page rendered ${fmtLocal(f.now, f.timeZone)}.</div>
 </div></body></html>`.value}`;
@@ -461,7 +462,7 @@ const CSS = `
   --tip-shadow:rgba(0,0,0,.14); --menu-shadow:rgba(0,0,0,.10); --stuck-shadow:rgba(0,0,0,.35);
   --chip:#eef0f2; --chip-ink:#444; --chip-a:#e3effd; --chip-a-ink:#0f4a96; --chip-b:#f1ecfb; --chip-b-ink:#4b2fb0; --chip-c:#f3f1ec; --chip-c-ink:#5e5440; --chip-c-line:#cdbf9f;
   --meter:#cce3fd; --meter-warn:#fdecc0; --meter-crit:#f7d2d2; --on-color:#fff; --on-light:#0b0b0b;
-  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --other:#b5b5b5; --good:#0aac23; --warn:#fbb315; --serious:#f18a59; --crit:#dc3c3d; --up-bad:#b3261e; --up-good:#006c10; }
+  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --other:#b5b5b5; --good:#0aac23; --warn:#fbb315; --serious:#f18a59; --crit:#dc3c3d; --up-bad:#b3261e; --up-good:#006c10; --brand:#a37800; }
 @media (prefers-color-scheme: dark) {
   :root {
   --plane:#121316; --surface:#1b1d21; --surface2:#202328; --group:#25282e; --ink:#e8e9eb; --ink2:#a4a8ae; --ink3:#5f636a; --off:#4f535a;
@@ -469,7 +470,7 @@ const CSS = `
   --hover:#262a30; --nav-on:#2b2f36; --seg-on:#e8e9eb; --seg-on-ink:#121316; --bar-on:rgba(255,255,255,.07);
   --tip-shadow:rgba(0,0,0,.55); --menu-shadow:rgba(0,0,0,.5); --stuck-shadow:rgba(0,0,0,.8);
   --chip:#2b2f36; --chip-ink:#c6cad0; --chip-a:#16314f; --chip-a-ink:#a3cbff; --chip-b:#2a2247; --chip-b-ink:#c8b8ff; --chip-c:#2e2a21; --chip-c-ink:#dccda8; --chip-c-line:#6b5f43;
-  --meter:#1d3654; --meter-warn:#4a3c13; --meter-crit:#4d2020; --up-bad:#ff8a80; --up-good:#62d57c; }
+  --meter:#1d3654; --meter-warn:#4a3c13; --meter-crit:#4d2020; --up-bad:#ff8a80; --up-good:#62d57c; --brand:#ffd23f; }
 ${darkShades}
 }
 * { box-sizing: border-box; }
@@ -477,7 +478,8 @@ body { margin:0; background:var(--plane); color:var(--ink); font:14px/1.45 syste
 a { color:var(--link); text-decoration:none; } a:hover { text-decoration:underline; }
 .top { background:var(--surface); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:5; }
 .top .in { max-width:1440px; margin:0 auto; padding:10px 24px; display:flex; align-items:center; gap:20px; flex-wrap:wrap; }
-.brand { font-weight:650; letter-spacing:-.01em; color:var(--ink); }
+.brand { display:flex; align-items:center; color:var(--ink); }
+.logo { display:block; height:22px; width:106px; } .lm { stroke:var(--brand); } .lw { fill:var(--ink); }
 .nav { display:flex; gap:4px; flex-wrap:wrap; }
 .nav a { color:var(--ink2); padding:6px 10px; border-radius:6px; }
 .nav a.on { color:var(--ink); background:var(--nav-on); font-weight:600; }

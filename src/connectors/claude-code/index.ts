@@ -94,7 +94,7 @@ export const claudeCode: Connector<ClaudeCodeOptions> = {
     credentials: [
       // Read by the web service only (it receives the pushes); the collector never needs them.
       { option: "key_env", what: "ingest key Claude Code presents (Authorization: Bearer)", scope: "push OTLP metrics only", readOnly: false, required: false },
-      { option: "database_url_env", what: "database login for the pushes", scope: "insert this connector's raw records, reported usage and push state only", readOnly: false, required: false },
+      { option: "database_url_env", what: "database login for the pushes", scope: "read and write this connector's raw records, reported usage and push state only (docs/deploy.md: grants and row-level security)", readOnly: false, required: false },
     ],
     onePerType: true,
     everyHours: 1,

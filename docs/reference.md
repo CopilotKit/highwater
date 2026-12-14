@@ -27,7 +27,7 @@ When an alert closes depends on the check:
 - New spender: when it is no longer new, `within_days` (30) after it was first seen.
 - Payment problem, card near limit, stale source, paying an account we can't see: when the condition clears.
 
-Any alert also closes when the vendor corrects the data so that it no longer flags, or when a person sets it to Closed or Re-baselined (in Notion or with `highwater alert`).
+Any alert also closes when the vendor corrects the data so that it no longer flags, or when a person sets it to Closed or Re-baselined (in Notion or with `npm run highwater -- alert`).
 
 ## Connectors
 
@@ -35,9 +35,9 @@ Twenty-two connectors, all read-only, each in `src/connectors/<type>/`: `aws-cos
 
 ## Credentials and minimum scopes
 
-Each connector lists its credentials in `describe.credentials` (`src/connectors/<type>/index.ts`). The config names the env var for each one; the value stays in your secret store. Every connector only reads. Where the vendor has no read-only credential, the table says so: guard and rotate those keys.
+Each connector lists its credentials in `describe.credentials` (`src/connectors/<type>/index.ts`). Each option below goes under the connector's `auth:` block (for example `connectors.<id>.auth.token_env`) and names the env var that holds the value; the value stays in your secret store. No connector ever writes to a vendor: the collecting connectors only read. The one exception to read-only access is `claude-code`, a push source: its database login writes that connector's own rows. Where the vendor has no read-only credential, the table says so: guard and rotate those keys.
 
-| Connector | Credentials (config option) | Minimum scope |
+| Connector | Credentials (option under `auth:`) | Minimum scope |
 |---|---|---|
 | `aws-cost-explorer` | `access_key_id_env`, `secret_access_key_env`, `session_token_env` (all optional: with none, the AWS SDK default chain, such as a role) | `ce:GetCostAndUsage` only, in the payer account |
 | `gcp-billing` | `service_account_json_env` | BigQuery Data Viewer on the export dataset, BigQuery Job User on the query project |
@@ -60,9 +60,13 @@ Each connector lists its credentials in `describe.credentials` (`src/connectors/
 | `plaid` (experimental) | `client_id_env`, `secret_env`, `environment_env` (not a secret), `access_tokens_env` | The Transactions product; one access token per linked Item |
 | `mercury` (experimental) | `token_env` | Read Only API token (with its `secret-token:` prefix) |
 | `billing-mail` | `client_id_env`, `client_secret_env`, `refresh_token_env` | `gmail.readonly` on the billing mailbox |
-| `claude-code` (push) | `key_env`, `database_url_env` (both optional, read by the web service only) | An ingest key that can only push OTLP metrics; a database login that can only insert this connector's rows |
+| `claude-code` (push) | `key_env`, `database_url_env` (both optional, read by the web service only) | An ingest key that can only push OTLP metrics; a database login that can only read and write this connector's push rows (`raw_record`, `push_state`, `reported_usage`; grants and row-level security in [deploy.md](deploy.md#database-logins)) |
 
-To list them from the code: `grep -rn -A3 'credentials:' src/connectors/*/index.ts`.
+To list them from the code, with each credential's `readOnly` and scope:
+
+```sh
+node --input-type=module -e 'import { connectorTypes, connectorFor } from "./src/connectors/registry.ts"; for (const t of connectorTypes()) for (const c of connectorFor(t).describe.credentials) console.log([t, "auth." + c.option, c.readOnly ? "read-only" : "NOT read-only", c.scope].join("\t"))'
+```
 
 ## Use
 
@@ -81,7 +85,7 @@ npm run highwater -- web                          # GET /livez and /healthz; eve
 
 ### Web login
 
-`highwater web` fails closed. With no `web.auth` block it listens on 127.0.0.1 only and answers `/livez` and `/healthz`; every other path is 404. With `web.auth`, `/livez` and `/healthz` stay open for health checks and every other route goes through one login gate (`src/auth/`):
+`npm run highwater -- web` fails closed. With no `web.auth` block it listens on 127.0.0.1 only and answers `/livez`, `/healthz` and the push endpoint of an enabled push source (`claude-code`: `POST /otlp/v1/metrics`); every other path is 404. With `web.auth`, `/livez` and `/healthz` stay open for health checks, push endpoints stay outside the login (each checks its own ingest key, `Authorization: Bearer`, in `src/receive.ts`), and every other route goes through one login gate (`src/auth/`):
 
 - OpenID Connect authorization code flow with PKCE (S256), `state` and `nonce` (`/auth/login`, `/auth/callback`, `/auth/logout`). Provider today: `google`.
 - The ID token is verified with the provider's published keys (cached): signature, `iss`, `aud`, `exp`, `nonce`. Then `email_verified` must be `true` and the hosted-domain claim (`hd`) must be in `allowed_domains`. The email suffix alone is never trusted, so a personal account with an address at an allowed domain is refused.

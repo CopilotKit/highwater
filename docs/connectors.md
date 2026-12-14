@@ -196,7 +196,7 @@ Sandbox setup:
 1. Ask Ramp for sandbox access (docs.ramp.com, "Sandbox access"). The sandbox app is https://demo.ramp.com and its API https://demo-api.ramp.com. Sandbox and production need separate apps.
 2. In the sandbox developer settings, create an app with the client credentials grant and the three read scopes above.
 3. Add test transactions: in the sandbox, press Cmd+J (demo actions) and choose "add transactions".
-4. Set `RAMP_CLIENT_ID`, `RAMP_CLIENT_SECRET` and `RAMP_BASE_URL=https://demo-api.ramp.com`, enable the block, and run `highwater collect --only ramp-cards`.
+4. Set `RAMP_CLIENT_ID`, `RAMP_CLIENT_SECRET` and `RAMP_BASE_URL=https://demo-api.ramp.com`, enable the block, and run `npm run highwater -- collect --only ramp-cards`.
 
 How to report: open an issue on the highwater GitHub repository, titled "Ramp tester report". Say sandbox or production, the `ramp_read` (with its `states`), `ramp_classified`, `ramp_cardholders` and `ramp_token_refreshed` log lines, any `ramp_settled_without_date`, `ramp_decline_time_unknown` or `ramp_swipe_time_unknown` lines, and what looked wrong. Never paste a client secret, a token, card numbers or real transactions.
 

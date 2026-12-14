@@ -4,16 +4,22 @@
  * tokens, Mercury API tokens, token formats, real email domains.
  * An org can add its own literal deny-list from outside this folder (it must never live in here):
  *
- *   node scripts/leak-check.ts [--deny <file>] [--allow-path <regex>]...
+ *   node scripts/leak-check.ts [--deny <file>] [--allow-path <regex>]... [--root <dir>]
  *
  * Deny file: one case-insensitive literal per line; "#" comments. Allowed exceptions per finding:
  * scripts/leak-allow.txt (exact strings that are known fakes).
+ *
+ * It scans every file under the root (default: this repository) except node_modules, dist, .git, package-lock.json and
+ * images, git-ignored files included: a local .env and a real config/highwater.yaml are scanned too. Each finding
+ * prints its file, line, shape and the first 4 characters of the match, never the whole value.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const HERE = join(dirname(fileURLToPath(import.meta.url)), "..");
+// The tree to scan: this repository, or --root <dir>.
+const ROOT = arg("--root").at(-1) ?? HERE;
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git"]);
 const SKIP_FILES = new Set(["package-lock.json"]);
 // Binary images: compressed bytes match the id shapes by chance, and they hold no text to leak.
@@ -59,7 +65,7 @@ function arg(name: string): string[] {
 }
 
 const allow = new Set(
-  readFileSync(join(ROOT, "scripts", "leak-allow.txt"), "utf8")
+  readFileSync(join(HERE, "scripts", "leak-allow.txt"), "utf8")
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#")),
@@ -72,13 +78,17 @@ const deny = arg("--deny").flatMap((f) =>
 );
 const allowPaths = arg("--allow-path").map((r) => new RegExp(r));
 
+// A finding shows its first 4 characters only: the tree can hold a real secret (.env, a real config), and the output
+// goes to terminals, CI logs and agent transcripts. Open the file at the line to see the whole match.
+const masked = (s: string): string => `${s.slice(0, 4)}…`;
+
 const findings: string[] = [];
 for (const f of files(ROOT)) {
   const rel = relative(ROOT, f);
   const text = readFileSync(f, "utf8");
   text.split("\n").forEach((line, i) => {
     for (const s of SHAPES) {
-      for (const m of line.matchAll(s.re)) if (!allow.has(m[0])) findings.push(`${rel}:${i + 1}: ${s.name}: ${m[0]}`);
+      for (const m of line.matchAll(s.re)) if (!allow.has(m[0])) findings.push(`${rel}:${i + 1}: ${s.name}: ${masked(m[0])}`);
     }
     if (allowPaths.some((r) => r.test(rel))) return;
     const lower = line.toLowerCase();

@@ -5,6 +5,11 @@ Each release has a section here. The release workflow uses the section as the Gi
 ## Unreleased
 
 - **AGENTS.md for coding agents.** A new `AGENTS.md` tells Claude Code, Codex, Cursor and other agents how to set highwater up, how to run it, and where to look when auditing it (connector reads and scopes, the schema, outbound destinations, secrets, admin-only data). `CLAUDE.md` points to it, and the README says "Using an AI agent? Point it at AGENTS.md."
+- **Leak check masks what it finds.** `npm run leak-check` scans git-ignored files too (a local `.env`, a real `config/highwater.yaml`), so it could print a real secret to a terminal, a CI log or an agent's transcript. Each finding now shows only its file, line, shape and the first 4 characters of the match (`sk-F…`). `--root <dir>` scans another tree.
+- **Run the CLI with `npm run highwater --`.** The README, `docs/reference.md` and `docs/connectors.md` now run the CLI from a clone as `npm run highwater -- <command>` (or `node src/cli.ts <command>`), and the README warns against `npx highwater`: the package is not published, so `npx` can fetch an unrelated package of the same name from the npm registry.
+- **Every connector's credentials and minimum scopes.** `docs/reference.md` "Credentials and minimum scopes" lists all 22 connectors, the `auth:` option for each credential and its minimum scope, with a command that prints them from the code. The `claude-code` database login is described as it is granted: it reads and writes that connector's push rows only.
+- **Health and access, exactly.** `docs/deploy.md` says what `/livez` and `/healthz` check (push sources do not count toward `/healthz`). The README and `docs/reference.md` say that without `web.auth` the web service also serves an enabled push source's endpoint, which checks its own ingest key.
+- **`.env.example`** lists the Plaid, Ramp, Mercury and review-login variables the example config names, commented out. The README's configuration table adds `version` and `fx`.
 
 ## 0.9.0 (2026-12-14)
 

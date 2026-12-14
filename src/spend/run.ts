@@ -105,8 +105,6 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       out.push({ connector: k.id, state: "skipped", reason: "not due" });
       continue;
     }
-    // An experimental connector says so each time it is read (not under --only another source, not when not due).
-    if (k.connector.describe.experimental) o.log({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental });
     const secrets = connectorSecrets(k, o.env);
     const missing = k.connector.describe.credentials.filter((c) => c.required && !secrets[c.option]).map((c) => k.auth[c.option] ?? c.option);
     const runId = await startRun(o.db, k.id, o.now);
@@ -117,6 +115,9 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       out.push({ connector: k.id, state: "failed", reason: err });
       continue;
     }
+    // An experimental connector says so once each time it is read: not under --only another source, not when not due,
+    // not when its credentials are missing (it is not read then). The CLI does not log it again.
+    if (k.connector.describe.experimental) o.log({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental });
     const pair = rawPair(k.connector)!;
     const plan = planFetch({
       lookback: lookbackOf(k.connector.describe),
@@ -131,11 +132,13 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.historyDays, reason: "the vendor serves no days before history_from" });
     const started = Date.now();
     let from = plan.ranges[0]?.from ?? today;
+    // Shared by the ranges of this read only (CollectContext.readCache): cleared when the read ends, ok or not.
+    const readCache = new Map<string, unknown>();
     try {
       let unreadable = 0;
       for (const range of plan.ranges) {
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
-        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log });
+        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache });
         const covered = f.covered && f.covered.from < range.from ? { from: f.covered.from, to: range.to } : range;
         // Rows the vendor sent that could not be stored: nothing stored for those days is removed.
         await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable ? [] : f.complete, covered, mode: plan.mode }, o.log);
@@ -151,6 +154,8 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       await finishRun(o.db, runId, false, 0, 0, null, err);
       o.log({ event: "source_failed", connector: k.id, mode: plan.mode, from, to: today, backfill: plan.mode !== "incremental", ...errorFields(e), duration_ms: Date.now() - started });
       out.push({ connector: k.id, state: "failed", reason: err });
+    } finally {
+      readCache.clear();
     }
   }
   return out;

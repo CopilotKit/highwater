@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { experimentalNotices } from "../src/app.ts";
 import { parseConfig } from "../src/config/index.ts";
 import { ledgerCharge, normalizePlaid, plaid, PLAID_KINDS, type PlaidOptions, type PlaidTransaction } from "../src/connectors/plaid/index.ts";
 import type { RawRecord } from "../src/connectors/types.ts";
@@ -160,6 +159,14 @@ describe("plaid (experimental)", () => {
     assert.ok(calls.every((c) => c.url.startsWith("https://production.plaid.com/")));
   });
 
+  it("PLAID_ENV that names an Object.prototype key (constructor, __proto__, toString) is the same config error, before any request", async () => {
+    for (const env of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      const fake = fakePlaid();
+      await assert.rejects(plaid.fetch!({ id: "plaid-cards", options: options(), secrets: { ...SECRETS, environment_env: env }, window: WINDOW, now: new Date("2026-12-12T17:00:00Z"), fetchImpl: fake.fetchImpl, log: () => {} }), /PLAID_ENV.*sandbox or production/, env);
+      assert.deepEqual(fake.calls, [], `${env}: no request`);
+    }
+  });
+
   it("end to end: a Plaid refund pairs with its charge in the personal-looking charges (0.8.5 matching)", async () => {
     const { out } = await read();
     const toRows = (records: RawRecord[]) => {
@@ -175,17 +182,12 @@ describe("plaid (experimental)", () => {
     assert.deepEqual(groups.map((g) => [g.holder, g.count, g.refunds, g.total]), [["Robin Example", 1, 0, 14.5]]);
   });
 
-  it("is registered, configurable, and logs one experimental notice at startup when enabled", () => {
+  it("is registered, configurable, and says it is experimental (collect logs it when Plaid is read: test/experimental-notice.test.ts)", () => {
     const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  plaid-cards:\n    type: plaid\n    card_owners: { \"1001\": Robin Example, acct-example-card-eur-3003: Sam Example }\n    auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }\n");
-    const config = parseConfig(yaml);
-    const notices = experimentalNotices(config);
-    assert.equal(notices.length, 1);
-    assert.equal(notices[0].event, "connector_experimental");
-    assert.equal(notices[0].connector, "plaid-cards");
-    assert.equal(notices[0].type, "plaid");
-    assert.match(String(notices[0].note), /needs testers/);
-    const off = parseConfig(yaml.replace("    type: plaid\n", "    type: plaid\n    enabled: false\n"));
-    assert.deepEqual(experimentalNotices(off), []);
+    const k = parseConfig(yaml).connectors.find((c) => c.id === "plaid-cards");
+    assert.ok(k?.enabled);
+    assert.equal(k.connector.describe.type, "plaid");
+    assert.match(String(k.connector.describe.experimental), /needs testers/);
   });
 });
 
@@ -280,12 +282,20 @@ describe("plaid review fixes (PR 17)", () => {
   it("5: window.to is honored, and several ranges in one read page Plaid once", async () => {
     const { fetchImpl, calls } = scripted((token) => ({ status: 200, body: syncPage({ added: token === TOKEN_A ? [txn("t-sep", "2026-09-10"), txn("t-oct", "2026-10-15"), txn("t-dec", "2026-12-03"), txn("t-late", "2026-12-11")] : [] }) }));
     const now = new Date("2026-12-12T17:00:00Z");
-    const run = (from: string, to: string) => plaid.fetch!({ id: "plaid-cards", options: options(), secrets: SECRETS, window: { from, to, backfill: true }, now, fetchImpl, log: () => {} });
+    const readCache = new Map<string, unknown>();
+    const run = (from: string, to: string) => plaid.fetch!({ id: "plaid-cards", options: options(), secrets: SECRETS, window: { from, to, backfill: true }, now, fetchImpl, log: () => {}, readCache });
     const first = await run("2026-09-01", "2026-09-30");
     const second = await run("2026-12-01", "2026-12-05");
     assert.deepEqual(txKeys(first.records), ["t-sep 2026-09-10"], "nothing after window.to");
     assert.deepEqual(txKeys(second.records), ["t-dec 2026-12-03", "t-oct 2026-10-15"], "the second range gets its own days and the history between the ranges, nothing after its end");
     assert.deepEqual(calls, [TOKEN_A, TOKEN_B], "each Item is paged once for the whole read");
+  });
+
+  it("5b: outside a collect (no read cache) nothing is kept: a second fetch with the same fetchImpl and time pages Plaid again", async () => {
+    const { fetchImpl, calls } = scripted(() => ({ status: 200, body: syncPage({ added: [txn("t-dec", "2026-12-03")] }) }));
+    await readWith(fetchImpl);
+    await readWith(fetchImpl);
+    assert.deepEqual(calls, [TOKEN_A, TOKEN_B, TOKEN_A, TOKEN_B], "no sync is held in module memory between reads");
   });
 
   it("6: unknown accounts, id-less accounts and removed rows, and missing amounts are counted; cents are rounded safely", async () => {
@@ -303,14 +313,6 @@ describe("plaid review fixes (PR 17)", () => {
     assert.deepEqual(ledgerCharge(txn("t-round", "2026-12-04", 1.005), CARD).usd, { cents: 101 });
     const r = ledgerCharge(txn("t-round-refund", "2026-12-04", -1.005), CARD);
     assert.deepEqual([r.kind, r.usd], ["refund", { cents: 101 }]);
-  });
-
-  it("7: the experimental notice is logged only when plaid is among the connectors collected (collect --only)", () => {
-    const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  plaid-cards:\n    type: plaid\n    auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }\n");
-    const config = parseConfig(yaml);
-    assert.deepEqual(experimentalNotices(config, ["some-other-connector"]), []);
-    assert.equal(experimentalNotices(config, ["plaid-cards"]).length, 1);
-    assert.equal(experimentalNotices(config).length, 1, "no --only: every enabled connector");
   });
 });
 
@@ -362,6 +364,30 @@ describe("plaid review fixes on Postgres (PR 17): what the raw store keeps", { s
     state.status = "HISTORICAL_UPDATE_COMPLETE";
     assert.equal((await collect("2026-12-10T09:00:00Z")).good, true);
     assert.deepEqual(await stored(), ["t-a 2026-12-03", "t-b 2026-12-05", "t-old 2026-11-03"]);
+  });
+
+  it("5c: the sync is held only for one collect: the read cache is empty after it, and a second collect at the same time reads Plaid again", async () => {
+    const original = plaid.fetch!;
+    const caches: Map<string, unknown>[] = [];
+    plaid.fetch = (ctx) => {
+      if (ctx.readCache) caches.push(ctx.readCache);
+      return original(ctx);
+    };
+    try {
+      state.txs = [txn("t-a", "2026-12-03")];
+      state.status = "HISTORICAL_UPDATE_COMPLETE";
+      sync.calls.length = 0;
+      assert.equal((await collect("2026-12-11T15:00:00Z", { backfillFrom: "2026-09-01" })).good, true);
+      assert.ok(caches.length >= 2, "the collect read several ranges, each with the read cache");
+      assert.equal(new Set(caches).size, 1, "one cache for every range of one read");
+      assert.equal(caches[0].size, 0, "nothing is held once the collect ends");
+      state.txs = [txn("t-a", "2026-12-03"), txn("t-new", "2026-12-04")];
+      assert.equal((await collect("2026-12-11T15:00:00Z")).good, true);
+      assert.deepEqual(sync.calls, [TOKEN_A, TOKEN_A], "the second collect synced again, not from the memory of the first");
+      assert.ok((await stored()).includes("t-new 2026-12-04"), "the second collect stored what Plaid sends now");
+    } finally {
+      plaid.fetch = original;
+    }
   });
 
   it("5: a backfill with several ranges pages Plaid once, and each range keeps its own days", async () => {

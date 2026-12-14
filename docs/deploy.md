@@ -98,6 +98,8 @@ Give each connector the narrowest read-only access its vendor offers. The config
 | `depot` | An organization API token (Depot has no read-only scope; rotate it) |
 | `brex` | A user token with `cards.readonly`, `transactions.card.readonly`, `users.readonly`, `expenses.card.readonly` |
 | `ramp` (experimental) | A Ramp developer app (client credentials) with scopes `transactions:read`, `cards:read`, `users:read`; `RAMP_BASE_URL=https://demo-api.ramp.com` for the sandbox |
+| `plaid` (experimental) | `PLAID_CLIENT_ID` and `PLAID_SECRET` for the Transactions product, `PLAID_ENV` (`sandbox` or `production`), and `PLAID_ACCESS_TOKENS`: one access token per linked Item, comma-separated |
+| `mercury` (experimental) | A Mercury Read Only API token (with its `secret-token:` prefix) |
 | `billing-mail` | An internal OAuth client and refresh token for the billing mailbox, scope `gmail.readonly` |
 | `openai`, `anthropic`, `openrouter` | The vendor's admin or management key (read usage and keys) |
 | Slack output | An incoming webhook per channel |
@@ -146,12 +148,17 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `run_start` | Start of `collect` and `runway` | `cmd`, `live`, `live_source`, `connectors_enabled`, `outputs`, `notion`, `heartbeat` |
 | `migrated` | After migrations run (`migrate`, `collect`, `runway`) | `applied`, `ms` |
 | `source_read` / `source_failed` | Each connector read in `collect` | `connector`, `from`, `to`, `backfill`, `inserted`, `updated`, `revised`, `removed`, `rejected`, `unreadable`, `duration_ms`; `error`, `name`, `code` on failure |
-| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
-| `connector_experimental` | `collect` is about to read a connector that is experimental (`describe.experimental`); not for one `--only` leaves out or one not due | `connector`, `type`, `note` |
+| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `plaid_read`, `mercury_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
+| `connector_experimental` | `collect` is about to read a connector that is experimental (`describe.experimental`); not for one `--only` leaves out, one not due, or one whose credentials are missing (it is not read); once per read | `connector`, `type`, `note` |
 | `ramp_token_refreshed` | A Ramp request answered 401 mid-read; one new token is fetched, then the read goes on (a second 401 fails it) | `status`, `path` |
 | `ramp_declines_skipped` | A Ramp read with `declines: false`: declines are not read | `reason` |
 | `ramp_settled_without_date` / `ramp_decline_time_unknown` / `ramp_swipe_time_unknown` | A Ramp transaction that cannot be dated: not stored, counted as unreadable (the read removes nothing) | `count`, `ids` |
 | `ramp_declined_refunds` | A Ramp declined refund or credit (negative declined amount): stored, never a declined payment | `count`, `ids` |
+| `plaid_item_read` | Each Plaid Item synced in a Plaid read (Items are named by index, never by token) | `connector`, `item`, `pages`, `transactions`, `update_status`, `ms` |
+| `plaid_item_failed` | One Plaid Item failed alone (it needs re-login: Plaid Link update mode); the other Items are read, and the read removes nothing stored | `connector`, `item`, `items`, `error`, `name`, `code`, `note`, `ms` |
+| `plaid_unknown_account` | Plaid transactions on an account Plaid did not list: not read as card charges | `connector`, `transactions`, `note` |
+| `mercury_users_unreadable` | Mercury users could not be read (HTTP 403, 404 or 5xx): cardholders come from `card_owners` only | `status`, `reason`, `ms` |
+| `page_cap_hit` | A paged vendor list passed its page cap: the read fails so a partial read is not stored (Ramp transactions: raise `transaction_pages_per_day`) | `source`, `what`, `pages`, `items` or `option` |
 | `http_retry` | Before each retry of a vendor, Slack or Notion request (429, 5xx, network error) | `source`, `path` (a Slack post names the channel, never the webhook), `status`, `attempt`, `wait_ms` |
 | `window_zeroing_skipped` | A read was not complete (unreadable rows, or refused facts): stored facts in its window are kept, not zeroed | `connector`, `window`, `reason`, `unreadable` or `rejected` |
 | `facts_written` | Each batch of spend facts stored | `connector`, `rows`, `inserted`, `updated`, `revised`, `removed`, `outcome` (commit or rollback) |

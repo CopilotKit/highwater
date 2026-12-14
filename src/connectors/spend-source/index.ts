@@ -6,7 +6,7 @@ import { emptyOutput, LEDGER_DECLINE_PREFIX, type CardChargeInput, type CardInpu
 import { classifyCharge, cleanDescriptor, excludeRuleSchema, mergeReviews, merchantRuleSchema, personalSchema, PERSONAL_REASON, reviewedChargeSchema, type ClassifyOptions, type ReviewedCharge } from "./classify.ts";
 
 /**
- * SpendSource: the abstraction for card and payment ledgers (Brex first, Plaid experimental; Ramp, Rippling, Mercury later). The
+ * SpendSource: the abstraction for card and payment ledgers (Brex first; Plaid, Ramp and Mercury experimental; Rippling later). The
  * adapter reads its vendor (`fetch`, raw records as the vendor sent them) and maps those records onto the normalized
  * ledger below (`normalize`). Everything else is common and lives here: the card rules, reviewed charges and
  * personal-looking charges (classify.ts), charge facts on the cash basis, held charges, per-charge card rows (the

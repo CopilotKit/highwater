@@ -96,14 +96,6 @@ export function runStart(cmd: string, config: SpendConfig, env: Env, live: boole
   };
 }
 
-/**
- * One `connector_experimental` log line per enabled connector that is experimental (describe.experimental) and that
- * this collect reads (in `only`, from collect --only, when given), for the start of a collect: the id, type and why.
- */
-export function experimentalNotices(config: Pick<SpendConfig, "connectors">, only?: string[]): Record<string, unknown>[] {
-  return config.connectors.filter((k) => k.enabled && k.connector.describe.experimental && (!only || only.includes(k.id))).map((k) => ({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental }));
-}
-
 export async function runApp(o: AppOptions): Promise<AppSummary> {
   const fetchImpl = o.fetchImpl ?? defaultFetch;
   if (!o.secrets.slackWebhook && !o.dryRun) throw new Error("Slack webhook is not set: cannot alert");

@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { experimentalNotices } from "../src/app.ts";
 import { parseConfig } from "../src/config/index.ts";
 import { ledgerCharge, normalizePlaid, plaid, PLAID_KINDS, type PlaidOptions, type PlaidTransaction } from "../src/connectors/plaid/index.ts";
 import type { RawRecord } from "../src/connectors/types.ts";
@@ -175,17 +174,12 @@ describe("plaid (experimental)", () => {
     assert.deepEqual(groups.map((g) => [g.holder, g.count, g.refunds, g.total]), [["Robin Example", 1, 0, 14.5]]);
   });
 
-  it("is registered, configurable, and logs one experimental notice at startup when enabled", () => {
+  it("is registered, configurable, and says it is experimental (collect logs it when Plaid is read: test/experimental-notice.test.ts)", () => {
     const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  plaid-cards:\n    type: plaid\n    card_owners: { \"1001\": Robin Example, acct-example-card-eur-3003: Sam Example }\n    auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }\n");
-    const config = parseConfig(yaml);
-    const notices = experimentalNotices(config);
-    assert.equal(notices.length, 1);
-    assert.equal(notices[0].event, "connector_experimental");
-    assert.equal(notices[0].connector, "plaid-cards");
-    assert.equal(notices[0].type, "plaid");
-    assert.match(String(notices[0].note), /needs testers/);
-    const off = parseConfig(yaml.replace("    type: plaid\n", "    type: plaid\n    enabled: false\n"));
-    assert.deepEqual(experimentalNotices(off), []);
+    const k = parseConfig(yaml).connectors.find((c) => c.id === "plaid-cards");
+    assert.ok(k?.enabled);
+    assert.equal(k.connector.describe.type, "plaid");
+    assert.match(String(k.connector.describe.experimental), /needs testers/);
   });
 });
 
@@ -303,14 +297,6 @@ describe("plaid review fixes (PR 17)", () => {
     assert.deepEqual(ledgerCharge(txn("t-round", "2026-12-04", 1.005), CARD).usd, { cents: 101 });
     const r = ledgerCharge(txn("t-round-refund", "2026-12-04", -1.005), CARD);
     assert.deepEqual([r.kind, r.usd], ["refund", { cents: 101 }]);
-  });
-
-  it("7: the experimental notice is logged only when plaid is among the connectors collected (collect --only)", () => {
-    const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  plaid-cards:\n    type: plaid\n    auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }\n");
-    const config = parseConfig(yaml);
-    assert.deepEqual(experimentalNotices(config, ["some-other-connector"]), []);
-    assert.equal(experimentalNotices(config, ["plaid-cards"]).length, 1);
-    assert.equal(experimentalNotices(config).length, 1, "no --only: every enabled connector");
   });
 });
 

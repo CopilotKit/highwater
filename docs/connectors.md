@@ -121,7 +121,7 @@ Never classify in an adapter, and never copy Brex code. Not built yet: `LedgerTr
 
 ### Plaid (`plaid`)
 
-The `plaid` spend source reads card transactions with the Plaid Transactions API (`POST /transactions/sync`) for one or more linked Items, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Plaid's documented response shape and tested only against invented fixtures and a fake HTTP server. **No real Plaid account, sandbox or production, has been read through it.** When it is enabled, `collect` logs one `connector_experimental` line at start.
+The `plaid` spend source reads card transactions with the Plaid Transactions API (`POST /transactions/sync`) for one or more linked Items, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Plaid's documented response shape and tested only against invented fixtures and a fake HTTP server. **No real Plaid account, sandbox or production, has been read through it.** Each time `collect` reads it, it logs one `connector_experimental` line (not when `--only` names other sources, when it is not due, or when its credentials are missing).
 
 Config (credentials come from the environment only, as for every connector):
 
@@ -161,7 +161,7 @@ How to report: open an issue on the highwater GitHub repository, titled "Plaid t
 
 ### Ramp (`ramp`)
 
-The `ramp` spend source reads Ramp card transactions, cards and users with the Ramp Developer API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Ramp's published API schema ([developer-api.json](https://docs.ramp.com/openapi/developer-api.json)) and tested only against invented fixtures in that shape and a fake HTTP server. **No real Ramp account, sandbox or production, has been read through it.** Each time `collect` reads it, it logs one `connector_experimental` line.
+The `ramp` spend source reads Ramp card transactions, cards and users with the Ramp Developer API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Ramp's published API schema ([developer-api.json](https://docs.ramp.com/openapi/developer-api.json)) and tested only against invented fixtures in that shape and a fake HTTP server. **No real Ramp account, sandbox or production, has been read through it.** Each time `collect` reads it, it logs one `connector_experimental` line (not when `--only` names other sources, when it is not due, or when its credentials are missing).
 
 Config (credentials come from the environment only, as for every connector):
 
@@ -202,7 +202,7 @@ How to report: open an issue on the highwater GitHub repository, titled "Ramp te
 
 ### Mercury (`mercury`)
 
-The `mercury` spend source reads Mercury debit and credit card transactions with the Mercury API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Mercury's API reference (docs.mercury.com) and tested only against invented fixtures in the documented shape and a fake HTTP server. **No real Mercury account, sandbox or production, has been read through it.** Each time `collect` reads it, `collect` logs a `connector_experimental` line (not when `--only` names other sources, nor when it is not due).
+The `mercury` spend source reads Mercury debit and credit card transactions with the Mercury API, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Mercury's API reference (docs.mercury.com) and tested only against invented fixtures in the documented shape and a fake HTTP server. **No real Mercury account, sandbox or production, has been read through it.** Each time `collect` reads it, it logs one `connector_experimental` line (not when `--only` names other sources, when it is not due, or when its credentials are missing).
 
 Config (the token comes from the environment only, as for every connector):
 

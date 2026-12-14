@@ -105,8 +105,6 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       out.push({ connector: k.id, state: "skipped", reason: "not due" });
       continue;
     }
-    // An experimental connector says so each time it is read (not under --only another source, not when not due).
-    if (k.connector.describe.experimental) o.log({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental });
     const secrets = connectorSecrets(k, o.env);
     const missing = k.connector.describe.credentials.filter((c) => c.required && !secrets[c.option]).map((c) => k.auth[c.option] ?? c.option);
     const runId = await startRun(o.db, k.id, o.now);
@@ -117,6 +115,9 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       out.push({ connector: k.id, state: "failed", reason: err });
       continue;
     }
+    // An experimental connector says so once each time it is read: not under --only another source, not when not due,
+    // not when its credentials are missing (it is not read then). The CLI does not log it again.
+    if (k.connector.describe.experimental) o.log({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental });
     const pair = rawPair(k.connector)!;
     const plan = planFetch({
       lookback: lookbackOf(k.connector.describe),

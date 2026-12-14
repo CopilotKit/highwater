@@ -61,7 +61,8 @@ export interface ConnectorDescription {
   deriveVersion?: number;
   /**
    * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Collect logs it
-   * (`connector_experimental`) each time it reads the connector (spend/run.ts collectSources).
+   * (`connector_experimental`) once each time it reads the connector, after the credentials check (spend/run.ts
+   * collectSources).
    */
   experimental?: string;
 }

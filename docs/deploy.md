@@ -147,7 +147,7 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `migrated` | After migrations run (`migrate`, `collect`, `runway`) | `applied`, `ms` |
 | `source_read` / `source_failed` | Each connector read in `collect` | `connector`, `from`, `to`, `backfill`, `inserted`, `updated`, `revised`, `removed`, `rejected`, `unreadable`, `duration_ms`; `error`, `name`, `code` on failure |
 | `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
-| `connector_experimental` | `collect` is about to read a connector that is experimental (`describe.experimental`); not for one `--only` leaves out or one not due | `connector`, `type`, `note` |
+| `connector_experimental` | `collect` is about to read a connector that is experimental (`describe.experimental`); not for one `--only` leaves out, one not due, or one whose credentials are missing (it is not read); once per read | `connector`, `type`, `note` |
 | `ramp_token_refreshed` | A Ramp request answered 401 mid-read; one new token is fetched, then the read goes on (a second 401 fails it) | `status`, `path` |
 | `ramp_declines_skipped` | A Ramp read with `declines: false`: declines are not read | `reason` |
 | `ramp_settled_without_date` / `ramp_decline_time_unknown` / `ramp_swipe_time_unknown` | A Ramp transaction that cannot be dated: not stored, counted as unreadable (the read removes nothing) | `count`, `ids` |

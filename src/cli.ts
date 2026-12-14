@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
-import { experimentalNotices, heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
+import { heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
 import { createWebAuth } from "./auth/index.ts";
 import { checkEnv, checkWebEnv, ConfigError, configPath, isLive, loadConfig, printable, pushConnectors, pushEnvProblem, pushSecrets, webAuthSecrets, type SpendConfig } from "./config/index.ts";
 import { connect, migrate, migrationsDir, type Db } from "./db.ts";
@@ -97,12 +97,10 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     const issues = checkEnv(config, env).filter((i) => !/connectors\./.test(i.path)); // a connector without its env var fails alone, as a stale source
     if (issues.length) throw new ConfigError(issues);
     jsonLog(runStart("collect", config, env, live));
-    const only = flag(args, "--only");
-    // Only for the connectors this collect reads: `--only` leaves the others out.
-    for (const n of experimentalNotices(config, only ? only.split(",") : undefined)) jsonLog(n);
     return withDb(config, env, async (db) => {
       await migrateLogged(db, env);
       const notionToken = env[config.outputs.notion.token_env]?.trim();
+      const only = flag(args, "--only");
       const refetchFrom = flag(args, "--refetch-from") ?? undefined;
       // Re-reading closed history costs vendor calls (Cost Explorer bills each one): only for sources named on purpose.
       if (refetchFrom && !only) throw new Error("collect --refetch-from needs --only <connector ids>: closed history is re-read only for named sources");

@@ -19,7 +19,7 @@ import type { HeldChargeInput } from "../src/connectors/types.ts";
 import { addDays, isoDay } from "../src/time.ts";
 import { DASH_YAML, seedDashboard } from "./dashboard-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
-import { app, cookieHeader, cookiesOf, fakeIssuer, get, login, SESSION, type FakeIssuer } from "./web-helpers.ts";
+import { app, cookieHeader, cookiesOf, dashboard, fakeIssuer, get, login, SESSION, type Dashboard, type FakeIssuer } from "./web-helpers.ts";
 
 const personal: ClassifyOptions["personal"] = {
   rules: [
@@ -298,5 +298,115 @@ describe("reviewed charges (one transaction's answer, by its card vendor id)", (
     assert.equal(classifyCharge({ id: "t10", descriptor: "VERCEL INC.", merchantName: "", mcc: "7372", cardName: "1234" }, rules).disposition, "service");
     const yaml = DASH_YAML.replace("connectors:\n", "connectors:\n  cards2:\n    type: brex\n    auth: { token_env: T }\n    reviewed_charges: [{ id: t1, verdict: business, note: no category }]\n");
     assert.throws(() => parseConfig(yaml), /reviewed_charges\[0\].*needs a category/s);
+  });
+});
+
+/** A negative amount is a refund or credit: never a charge. A full refund (same card and merchant, within 30 days) cancels its charge. */
+describe("refunds and credits are not charges", () => {
+  const row = (id: string, day: string, merchant: string, amount: number, last4: string, holder: string | null) => ({ id, day, merchant, amount, card: last4, cardLast4: last4, cardholder: holder, detail: "drugstore (MCC 5912)" });
+
+  it("R1: a charge and its full refund leave the list; a group with nothing left goes", () => {
+    const groups = personalByHolder([
+      row("f1", "2026-04-22", "EXAMPLE DRUGSTORE #01", 104, "4242", "Sam Example"),
+      row("f2", "2026-04-23", "EXAMPLE DRUGSTORE #01", -104, "4242", "Sam Example"),
+      row("k1", "2026-04-22", "EXAMPLE BARBER", 30, "1111", "Kai Example"),
+      row("k2", "2026-04-10", "EXAMPLE DRUGSTORE #01", 12.5, "1111", "Kai Example"),
+      row("k3", "2026-04-28", "EXAMPLE DRUGSTORE #01", -12.5, "1111", "Kai Example"),
+    ]);
+    assert.deepEqual(groups.map((g) => g.holder), ["Kai Example"], "Sam's pair nets to $0 with no charge left: no group");
+    assert.deepEqual(groups[0].charges.map((c) => c.id), ["k1"], "Kai's pair leaves; the barber charge stays");
+    assert.equal(groups[0].count, 1);
+    assert.equal(groups[0].refunds, 0);
+    assert.equal(groups[0].total, 30);
+  });
+
+  it("R2: a partial refund stays as a refund row, is not counted as a charge, and nets the total", () => {
+    const [g] = personalByHolder([
+      row("c1", "2026-04-15", "EXAMPLE CLOTHIER", 661, "5858", "Lee Example"),
+      row("c2", "2026-04-15", "EXAMPLE CLOTHIER", -163, "5858", "Lee Example"),
+      row("c3", "2026-04-16", "EXAMPLE BARBER", 50, "5858", "Lee Example"),
+    ]);
+    assert.deepEqual(g.charges.map((c) => c.id).sort(), ["c1", "c2", "c3"]);
+    assert.equal(g.count, 2, "two charges");
+    assert.equal(g.refunds, 1, "one refund");
+    assert.equal(g.total, 548);
+  });
+
+  it("R3: a refund with no matching charge is shown as a refund, not counted as a charge", () => {
+    const [g] = personalByHolder([row("u1", "2026-04-20", "EXAMPLE DRUGSTORE #01", -40, "7777", "Ray Example")]);
+    assert.equal(g.holder, "Ray Example");
+    assert.equal(g.count, 0);
+    assert.equal(g.refunds, 1);
+    assert.equal(g.total, -40);
+  });
+
+  it("R4: only the same card and merchant, the same amount, on or after the charge and within 30 days, cancel a charge", () => {
+    const groups = personalByHolder([
+      row("a1", "2026-04-10", "EXAMPLE DRUGSTORE #01", 20, "4242", "Sam Example"),
+      row("a2", "2026-04-09", "EXAMPLE DRUGSTORE #01", -20, "4242", "Sam Example"), // before the charge
+      row("b1", "2026-03-01", "EXAMPLE BARBER", 35, "4242", "Sam Example"),
+      row("b2", "2026-04-01", "EXAMPLE BARBER", -35, "4242", "Sam Example"), // 31 days after
+      row("c1", "2026-04-12", "EXAMPLE GROCER", 60, "4242", "Sam Example"),
+      row("c2", "2026-04-13", "EXAMPLE GROCER", -60, "1111", "Sam Example"), // another card
+      row("d1", "2026-04-14", "EXAMPLE CLOTHIER", 80, "4242", "Sam Example"),
+      row("d2", "2026-04-14", "EXAMPLE CLOTHIER #2", -80, "4242", "Sam Example"), // another merchant
+      row("e1", "2026-04-02", "EXAMPLE BARBER", 35, "4242", "Sam Example"),
+      row("e2", "2026-05-02", "EXAMPLE BARBER", -35, "4242", "Sam Example"), // 30 days after: cancels e1
+    ]);
+    assert.deepEqual(groups[0].charges.map((c) => c.id).sort(), ["a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2"]);
+    assert.equal(groups[0].count, 4);
+    assert.equal(groups[0].refunds, 4);
+  });
+});
+
+describe("the overview's personal-looking charges: refunds and credits", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let d: Dashboard;
+  const now = new Date();
+  const m0 = `${localToday(now, TZ).slice(0, 7)}-01`;
+  const held = (id: string, merchant: string, amount: number, last4: string, holder: string): HeldChargeInput => ({
+    externalId: id,
+    date: m0,
+    merchant,
+    mcc: null,
+    card: last4,
+    amount,
+    currency: "USD",
+    disposition: "excluded",
+    reason: PERSONAL_REASON,
+    detail: "drugstore (MCC 5912)",
+    cardLast4: last4,
+    cardholder: holder,
+  });
+
+  before(async () => {
+    d = await dashboard(URL_!, MIGRATIONS, DASH_YAML, async (db) => {
+      await seedDashboard(db, parseConfig(DASH_YAML), isoDay(now), now);
+      await upsertHeldCharges(db, "cards", [
+        // A full refund: the pair and its group go.
+        held("r1", "EXAMPLE DRUGSTORE #01", 104, "4242", "Sam Example"),
+        held("r2", "EXAMPLE DRUGSTORE #01", -104, "4242", "Sam Example"),
+        // A partial refund: listed as a refund, not counted as a charge.
+        held("r3", "EXAMPLE CLOTHIER", 661, "5858", "Lee Example"),
+        held("r4", "EXAMPLE CLOTHIER", -163, "5858", "Lee Example"),
+        held("r5", "EXAMPLE BARBER", 50, "5858", "Lee Example"),
+        // A refund with no charge.
+        held("r6", "EXAMPLE GROCER", -40, "7777", "Ray Example"),
+      ]);
+    });
+  });
+  after(async () => {
+    await d?.close();
+  });
+
+  it("RV1: refunds read as refunds and are not counted as charges; a fully refunded charge is not listed", async () => {
+    const o = await d.page("/");
+    assert.equal(o.status, 200);
+    const s = o.body.slice(o.body.indexOf('id="pc"'));
+    assert.ok(!s.includes("Sam Example") && !s.includes("EXAMPLE DRUGSTORE"), "the full refund pair and its group are gone");
+    assert.match(s, /<b>Lee Example<\/b> <small class="muted">2 charges, 1 refund<\/small>/);
+    assert.match(s, /<b>Ray Example<\/b> <small class="muted">1 refund<\/small>/);
+    assert.ok(s.includes('data-personal-total="548.00"') && s.includes('data-personal-total="-40.00"'), "the totals still net the refunds");
+    assert.equal((s.match(/<span class="tag">refund<\/span>/g) ?? []).length, 2, "each refund row says so");
+    assert.match(s, / 2 charges, 2 refunds, \$508\.<\/p>/, "the summary counts charges and refunds apart");
   });
 });

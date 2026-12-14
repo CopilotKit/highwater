@@ -1,4 +1,10 @@
-# highwater
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/brand/lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="site/brand/lockup-light.svg">
+    <img alt="highwater" src="site/brand/lockup-light.svg" width="308">
+  </picture>
+</h1>
 
 **Catch a runaway bill the day it starts.**
 

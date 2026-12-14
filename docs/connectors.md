@@ -90,7 +90,7 @@ export async function fetchVercel(ctx: CollectContext<VercelOptions>): Promise<F
 
 ## Card and payment ledgers (SpendSource)
 
-A card or payment ledger (Brex today; Ramp, Rippling, Mercury or Plaid would fit) is a `SpendSource`, in `src/connectors/spend-source/`. It is still a `Connector`, built by `spendSource({...})`.
+A card or payment ledger (Brex today, Plaid as an experiment; Ramp, Rippling or Mercury would fit) is a `SpendSource`, in `src/connectors/spend-source/`. It is still a `Connector`, built by `spendSource({...})`.
 
 The abstraction owns (do not re-implement): the normalized ledger types, the common options (`spendSourceOptions(cardOwnerKey, authSchema)`: reviewed_charges, merchants, exclude, personal, card_owners, declines), the card rules (`spend-source/classify.ts`), cash-basis charge facts, held charges, per-charge card rows (`cardCharges`, the unseen-account check), cards with limits, declines as payment events, cardholders, the `<type>_cardholders` / `<type>_classified` logs and `serviceRefs`.
 
@@ -114,5 +114,47 @@ Never classify in an adapter, and never copy Brex code. Not built yet: `LedgerTr
 - Day-capped usage API with keys and models: `src/connectors/openai/`, `src/connectors/openrouter/`, `src/connectors/anthropic/`.
 - Per-project billing charges: `src/connectors/vercel/`.
 - Bespoke auth (service-account JWT, AAD client credentials): `src/connectors/gcp-billing/`, `src/connectors/azure-cost/`.
-- A card ledger: `src/connectors/brex/` on top of `src/connectors/spend-source/`.
+- A card ledger: `src/connectors/brex/` on top of `src/connectors/spend-source/`. `src/connectors/plaid/` is a second one (experimental, below).
 - A push source (the vendor sends to highwater): `src/connectors/claude-code/`.
+
+## Experimental: needs testers
+
+### Plaid (`plaid`)
+
+The `plaid` spend source reads card transactions with the Plaid Transactions API (`POST /transactions/sync`) for one or more linked Items, and feeds them to the same SpendSource rules as Brex. It is a first pass. It was built from Plaid's documented response shape and tested only against invented fixtures and a fake HTTP server. **No real Plaid account, sandbox or production, has been read through it.** When it is enabled, `collect` logs one `connector_experimental` line at start.
+
+Config (credentials come from the environment only, as for every connector):
+
+```yaml
+plaid-cards:
+  type: plaid
+  merchants: [{ match: "^vercel", service: vercel }]
+  card_owners: { "1001": Alex Example }      # by account mask or Plaid account id
+  auth: { client_id_env: PLAID_CLIENT_ID, secret_env: PLAID_SECRET, environment_env: PLAID_ENV, access_tokens_env: PLAID_ACCESS_TOKENS }
+```
+
+- `PLAID_CLIENT_ID` and `PLAID_SECRET`: from the Plaid Dashboard. They are sent as the `PLAID-CLIENT-ID` and `PLAID-SECRET` headers, never logged. Error messages carry only the HTTP status and Plaid's `error_type` and `error_code`.
+- `PLAID_ENV`: `sandbox` or `production`. Anything else fails the read.
+- `PLAID_ACCESS_TOKENS`: one or more access tokens, separated by commas. Getting a token (Plaid Link and `/item/public_token/exchange`) is not part of highwater.
+
+How Plaid maps onto the ledger:
+
+- **Sign.** Plaid amounts are positive when money leaves the account and negative when it comes in. On a card, a positive amount is a purchase (usage) and a negative one is a refund (`kind: refund`), so the 0.8.5 refund matching pairs it with its charge.
+- **Cards.** Only `credit` accounts are cards. Transactions on depository, loan or investment accounts are skipped. The card id is the Plaid `account_id`. Its last four is the account `mask`. Card rules match the mask, because account names are product names that many cards share.
+- **Skipped.** A pending transaction is skipped until it posts. A payment to the card, a transfer, a fee or interest (`personal_finance_category.primary` of `TRANSFER_IN`, `TRANSFER_OUT`, `LOAN_PAYMENTS` or `BANK_FEES`, or the legacy category when that field is missing) is skipped, as Brex skips fees and transfers.
+- **Amounts.** USD only, in whole cents from Plaid's dollar amount. A transaction in another currency is skipped and counted (`skipped_non_usd` in `plaid_classified`).
+- **Descriptor.** `merchant_name`, else `name`.
+- **MCC.** Plaid does not give a merchant category code. Every Plaid charge has no MCC, so `mcc` conditions in `exclude`, `personal` and `allow` rules match nothing. Use `match` (descriptor) conditions instead.
+- **Cardholder.** Plaid does not say who holds a card. The holder is the account: set it with `card_owners`, keyed by the mask or the account id. Without that, a charge shows as "unknown (card ••1001)".
+- **Declines.** Plaid lists no declined attempts, so there are none.
+
+What is not tested yet, and needs testers:
+
+- **Real Plaid accounts.** Nothing has run against the Plaid sandbox or production. The response parsing, the header auth and the error handling are checked against the documented shape only.
+- **Amex business coverage.** It is not known whether an American Express business account, linked through Plaid, lists each employee card as its own account (with its own mask), or all cards under one account. With one account, card rules and cardholders cannot tell the cards apart.
+- **MCC gaps.** MCC-based exclude and personal rules do nothing on Plaid. We do not yet know how much a `match`-only rule set misses.
+- **Cardholder mapping.** Holders come only from `card_owners`. Plaid's `account_owner` field is not read, because it is usually empty.
+- **Volume.** This first pass keeps no sync cursor. Every read (every 6 hours) pages each Item's whole history from the start, up to 200 pages of 500 transactions. A large or old Item can hit the page cap or Plaid's rate limits. A `TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION` error fails that read; the next read starts again.
+- **First read after Link.** Right after an Item is linked, Plaid can return few or no transactions until its historical update is done. `plaid_item_read` logs `update_status` for each Item.
+
+How to report: open an issue on the highwater GitHub repository, titled "Plaid tester report". Say which institution and account types you linked, the `plaid_read`, `plaid_item_read` and `plaid_classified` log lines, and what looked wrong. Never paste an access token, a secret, account ids or real transactions.

@@ -59,6 +59,11 @@ export interface ConnectorDescription {
    * collector then rebuilds this connector's whole raw coverage once (spend/run.ts), without calling the vendor.
    */
   deriveVersion?: number;
+  /**
+   * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Each enabled one is
+   * logged once at the start of a collect (app.ts experimentalNotices).
+   */
+  experimental?: string;
 }
 
 /**

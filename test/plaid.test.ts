@@ -159,6 +159,14 @@ describe("plaid (experimental)", () => {
     assert.ok(calls.every((c) => c.url.startsWith("https://production.plaid.com/")));
   });
 
+  it("PLAID_ENV that names an Object.prototype key (constructor, __proto__, toString) is the same config error, before any request", async () => {
+    for (const env of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      const fake = fakePlaid();
+      await assert.rejects(plaid.fetch!({ id: "plaid-cards", options: options(), secrets: { ...SECRETS, environment_env: env }, window: WINDOW, now: new Date("2026-12-12T17:00:00Z"), fetchImpl: fake.fetchImpl, log: () => {} }), /PLAID_ENV.*sandbox or production/, env);
+      assert.deepEqual(fake.calls, [], `${env}: no request`);
+    }
+  });
+
   it("end to end: a Plaid refund pairs with its charge in the personal-looking charges (0.8.5 matching)", async () => {
     const { out } = await read();
     const toRows = (records: RawRecord[]) => {

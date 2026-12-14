@@ -168,7 +168,9 @@ export function normalizePlaid(records: RawRecord[]): LedgerRead {
 
 /** The API host for PLAID_ENV (sandbox or production). Anything else is a config error, said loudly. */
 export function plaidHost(env: string | undefined, envVar: string): string {
-  const host = HOSTS[(env ?? "").trim().toLowerCase()];
+  const key = (env ?? "").trim().toLowerCase();
+  // Own keys only: PLAID_ENV=constructor or __proto__ must not find Object.prototype members.
+  const host = Object.hasOwn(HOSTS, key) ? HOSTS[key] : undefined;
   if (!host) throw new ConnectorError(`plaid: env var ${envVar} must be sandbox or production`);
   return host;
 }

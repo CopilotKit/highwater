@@ -5,7 +5,7 @@ highwater is one image with several commands. A deployment has three parts:
 | Part | Command | How it runs |
 |---|---|---|
 | Collector | `collect` | Once an hour (cron), runs once and exits. Migrates the database first |
-| Web | `web` | Long-running. `/livez` (process up) and `/healthz` (data fresh) stay open; everything else is behind sign-in |
+| Web | `web` | Long-running. `/livez` (200 when the process is up and the database answers `select 1`, else 503) and `/healthz` (200 when there is at least one enabled source that collects and each has a good read within its allowed lag; 503 otherwise, and when the database cannot be read. Push sources such as `claude-code` do not count, so a config with only push sources enabled gets 503) stay open; everything else is behind sign-in |
 | Database | | Postgres 16 or later |
 
 Optional: `runway` (the AI key runway monitor) on its own schedule.
@@ -89,7 +89,7 @@ Alerts start in dry run: every message goes to the log as `message_not_sent`. Wh
 
 ## Credentials and minimum scopes
 
-Give each connector the narrowest read-only access its vendor offers. The config names the env var; the value lives in your secret store.
+Give each connector the narrowest read-only access its vendor offers. The config names the env var; the value lives in your secret store. This table covers the common ones; every connector is in [reference.md](reference.md#credentials-and-minimum-scopes).
 
 | Connector | Minimum access |
 |---|---|

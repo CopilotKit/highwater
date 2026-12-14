@@ -600,6 +600,8 @@ export interface PersonalCharge {
   cardholder: string | null;
   /** Why it was flagged, e.g. "drugstore (MCC 5912)". */
   detail: string | null;
+  /** Reviewed as business: read only to match its refund (loadPersonalCharges with `businessIds`), never listed. */
+  reviewed?: boolean;
 }
 
 /**
@@ -612,24 +614,28 @@ const storedBusiness = (n: number) => `exists (select 1 from charge_review r whe
  * Personal-looking charges (held_charge with `reason`) posted in [fromDay, toDay], oldest first. A charge a stored
  * review clears as business is left out even while its held row still says personal-looking (a derive that read the
  * reviews before the click wrote it back): the next derive rewrites it. `configured`: the ids the config's
- * reviewed_charges name (they win over a stored review).
+ * reviewed_charges name (they win over a stored review). With `businessIds` (the config's reviewed-business ids), the
+ * charges reviewed as business (as countReviewedCharges) come too, marked `reviewed`: only to match their refunds.
  */
-export async function loadPersonalCharges(db: Db, reason: string, fromDay: string, toDay: string, configured: string[] = []): Promise<PersonalCharge[]> {
-  const r = await db.query<{ id: string; day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null; detail: string | null }>(
-    `select h.external_id as id, to_char(h.day, 'YYYY-MM-DD') as day, h.merchant, h.amount, h.card, h.card_last4, h.cardholder, h.detail
-     from held_charge h where h.disposition = 'excluded' and h.reason = $1 and h.day between $2 and $3 and not ${storedBusiness(4)}
+export async function loadPersonalCharges(db: Db, reason: string, fromDay: string, toDay: string, configured: string[] = [], businessIds: string[] | null = null): Promise<PersonalCharge[]> {
+  const reviewed = `(h.external_id = any($5::text[]) or ${storedBusiness(4)})`;
+  const r = await db.query<{ id: string; day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null; detail: string | null; reviewed: boolean }>(
+    `select h.external_id as id, to_char(h.day, 'YYYY-MM-DD') as day, h.merchant, h.amount, h.card, h.card_last4, h.cardholder, h.detail, ${reviewed} as reviewed
+     from held_charge h where h.day between $2 and $3
+       and ((h.disposition = 'excluded' and h.reason = $1 and not ${storedBusiness(4)}) or ($6 and ${reviewed}))
      order by h.day, h.merchant, h.external_id`,
-    [reason, fromDay, toDay, configured],
+    [reason, fromDay, toDay, configured, businessIds ?? [], businessIds != null],
   );
-  return r.rows.map((x) => ({ id: x.id, day: x.day, merchant: x.merchant, amount: Number(x.amount), card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, detail: x.detail }));
+  return r.rows.map((x) => ({ id: x.id, day: x.day, merchant: x.merchant, amount: Number(x.amount), card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, detail: x.detail, ...(x.reviewed ? { reviewed: true } : {}) }));
 }
 
 /**
- * How many held charges posted in [fromDay, toDay] were reviewed as business: the config's reviewed_charges
- * (`businessIds`), or a stored review for a charge the config does not name (`configured`: every id it names).
+ * How many held charges (positive amounts: a refund or credit is not a charge) posted in [fromDay, toDay] were reviewed
+ * as business: the config's reviewed_charges (`businessIds`), or a stored review for a charge the config does not name
+ * (`configured`: every id it names).
  */
 export async function countReviewedCharges(db: Db, businessIds: string[], configured: string[], fromDay: string, toDay: string): Promise<number> {
-  const r = await db.query<{ n: number }>(`select count(*)::int as n from held_charge h where h.day between $1 and $2 and (h.external_id = any($3::text[]) or ${storedBusiness(4)})`, [fromDay, toDay, businessIds, configured]);
+  const r = await db.query<{ n: number }>(`select count(*)::int as n from held_charge h where h.day between $1 and $2 and h.amount > 0 and (h.external_id = any($3::text[]) or ${storedBusiness(4)})`, [fromDay, toDay, businessIds, configured]);
   return r.rows[0]?.n ?? 0;
 }
 

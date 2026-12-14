@@ -312,7 +312,7 @@ services:
     const o = await body("/");
     assert.deepEqual(excludedOf(o), [sumFor(m0, today)], "exactly one row, this month's sum");
     const t = o.slice(o.indexOf('id="svc"'));
-    assert.ok(t.indexOf("Excluded</summary>") > t.indexOf(">Metered svc</a>"), "under the services");
+    assert.ok(t.indexOf('<summary>Excluded <span class="tag adm"><span aria-hidden="true">[admin]</span>') > t.indexOf(">Metered svc</a>"), "under the services");
     for (const k of ["asset purchase", "travel", 'Matches "Northwind"', "SPACESHIP.COM", "Northwind GRI 2"]) assert.ok(t.includes(k.replace(/"/g, "&quot;")), `breakdown names ${k}`);
     assert.ok(!t.includes("MYSTERY LLC"), "an unclassified charge is not excluded spend");
     // Not counted: the month total is the metered service's alone.

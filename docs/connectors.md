@@ -90,7 +90,7 @@ export async function fetchVercel(ctx: CollectContext<VercelOptions>): Promise<F
 
 ## Card and payment ledgers (SpendSource)
 
-A card or payment ledger (Brex today, Plaid as an experiment; Ramp, Rippling or Mercury would fit) is a `SpendSource`, in `src/connectors/spend-source/`. It is still a `Connector`, built by `spendSource({...})`.
+A card or payment ledger (Brex today; Plaid, Ramp and Mercury as experiments; Rippling would fit) is a `SpendSource`, in `src/connectors/spend-source/`. It is still a `Connector`, built by `spendSource({...})`.
 
 The abstraction owns (do not re-implement): the normalized ledger types, the common options (`spendSourceOptions(cardOwnerKey, authSchema)`: reviewed_charges, merchants, exclude, personal, card_owners, declines), the card rules (`spend-source/classify.ts`), cash-basis charge facts, held charges, per-charge card rows (`cardCharges`, the unseen-account check), cards with limits, declines as payment events, cardholders, the `<type>_cardholders` / `<type>_classified` logs and `serviceRefs`.
 

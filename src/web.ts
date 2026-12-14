@@ -3,6 +3,7 @@ import type { WebAuth } from "./auth/index.ts";
 import type { SpendConfig } from "./config/index.ts";
 import { lastRuns, type Db } from "./db.ts";
 import { dashboardPages, movedPath, type Page } from "./dashboard/index.ts";
+import { REVIEW_PATH, reviewEndpoint } from "./dashboard/review.ts";
 import { mayOpen } from "./dashboard/serve.ts";
 import { sourceFreshness } from "./freshness.ts";
 import { PRODUCT } from "./name.ts";
@@ -17,6 +18,11 @@ export interface WebOptions {
   auth: WebAuth | null;
   /** The push sources' endpoints (receive.ts), before the login gate: each has its own ingest key. */
   pushes?: ((req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>)[];
+  /**
+   * The review login (web.review_database_url_env): with it, an admin can mark a personal-looking charge as company
+   * (POST /api/charges/:id/review, dashboard/review.ts) and the overview draws the [X]. Without it, neither exists.
+   */
+  reviewDb?: Db | null;
 }
 
 /** Without a login, the server listens here only: nothing outside the machine can reach it. */
@@ -66,8 +72,9 @@ export function startWeb(o: WebOptions): Server {
   };
 
   const open: Record<string, (res: ServerResponse) => Promise<void>> = { "/livez": livez, "/healthz": healthz };
-  // Pages behind the login: the dashboard (dashboard/index.ts). Read-only.
-  const pages: Record<string, Page> = dashboardPages({ config, db, log });
+  // Pages behind the login: the dashboard (dashboard/index.ts). Read-only; the one write is a review, through its own login.
+  const reviewCharge = auth && o.reviewDb ? reviewEndpoint({ config, db: o.reviewDb, log }) : null;
+  const pages: Record<string, Page> = dashboardPages({ config, db, log, reviews: reviewCharge != null });
   const notFound = (res: ServerResponse) => res.writeHead(404, { "Content-Type": "text/plain" }).end(`${PRODUCT}\n`);
 
   const host = auth ? undefined : LOCAL_ONLY_HOST;
@@ -92,6 +99,9 @@ export function startWeb(o: WebOptions): Server {
       return null;
     });
     if (!user) return;
+    // A review (admins only: the handler answers anyone else 404, like an admin-only page).
+    const review = reviewCharge ? REVIEW_PATH.exec(url.pathname) : null;
+    if (reviewCharge && review) return reviewCharge(req, res, user, review[1]);
     const page = Object.hasOwn(pages, url.pathname) ? pages[url.pathname] : undefined;
     // An admin-only page is the same 404 as an unknown path to anyone else (dashboard/serve.ts adminOnly).
     if (!page || !mayOpen(page, user)) {
@@ -99,5 +109,5 @@ export function startWeb(o: WebOptions): Server {
       return notFound(res);
     }
     return page(req, res, user);
-  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0 }));
+  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
 }

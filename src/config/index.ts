@@ -211,6 +211,10 @@ const webSchema = object({
   public_url: optional(string()),
   // No auth block: the web command binds 127.0.0.1 and serves /livez and /healthz only.
   auth: optional(webAuthSchema),
+  // The env var with the review login's database URL: with it, admins can mark a personal-looking charge as company
+  // (the dashboard's [X]). That login may only write charge_review and reclassify held_charge (docs/deploy.md). Unset,
+  // or its env var empty: no [X] and no review endpoint; the web keeps its read-only login for everything else.
+  review_database_url_env: optional(envName()),
 });
 
 const rootSchema = object({
@@ -260,6 +264,8 @@ export type WebAuthConfig = ReturnType<typeof webAuthSchema>;
 export interface WebConfig {
   public_url: string | null;
   auth: WebAuthConfig | null;
+  /** The env var with the review login ("Mark as company"), or null: no reviews. */
+  review_database_url_env: string | null;
 }
 
 /** A connector entry after validation. `options` is the connector's own block. */
@@ -498,7 +504,8 @@ function webIssues(w: Root["web"], issues: Issue[]): WebConfig {
   }
   // The lists as matched: trimmed, lowercased, each email once.
   const emails = (l: string[]) => [...new Set(l.map(normalizeEmail))];
-  return { public_url: publicUrl, auth: a ? { ...a, authorized_users: emails(a.authorized_users), authorized_admins: emails(a.authorized_admins) } : null };
+  if (w.review_database_url_env && !a) issues.push({ path: "web.review_database_url_env", message: "needs web.auth (a review is an admin's, signed in)" });
+  return { public_url: publicUrl, auth: a ? { ...a, authorized_users: emails(a.authorized_users), authorized_admins: emails(a.authorized_admins) } : null, review_database_url_env: w.review_database_url_env ?? null };
 }
 
 /** Issues for a connector's credential sets (see ConnectorDescription.credentialSets): one set named in full, none in part. */
@@ -687,6 +694,7 @@ export function printable(c: SpendConfig, env: Record<string, string | undefined
         ...c.web.auth,
         ...Object.fromEntries(WEB_AUTH_ENV_KEYS.map((k) => [k, envStatus(c.web.auth?.[k] ?? "", env)])),
       },
+      review_database_url_env: c.web.review_database_url_env && envStatus(c.web.review_database_url_env, env),
     },
   };
 }

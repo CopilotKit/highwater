@@ -1,7 +1,7 @@
 import type { ConnectorConfig, SpendConfig } from "../config/index.ts";
 import { rawPair } from "../connectors/raw.ts";
 import type { CollectOutput } from "../connectors/types.ts";
-import { syncRegistry, upsertAccountPayments, upsertCardCharges, upsertCards, upsertFacts, upsertHeldCharges, upsertPaymentEvents, replaceReported, type Db, type UpsertResult } from "../db.ts";
+import { loadChargeReviews, syncRegistry, upsertAccountPayments, upsertCardCharges, upsertCards, upsertFacts, upsertHeldCharges, upsertPaymentEvents, replaceReported, type Db, type UpsertResult } from "../db.ts";
 import { loadCoverage, loadRaw, pushedRange, type DayRange } from "../raw-store.ts";
 import { isoDay, monthStart } from "../time.ts";
 import type { LogFn } from "../types.ts";
@@ -52,7 +52,9 @@ export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, window: 
   const t0 = Date.now();
   // From the 1st of the window's month: a derive can need the month so far (Depot's allowances are used up from the 1st).
   const records = await loadRaw(d.db, k.id, { from: monthStart(window.from), to: window.to });
-  const res = clip(pair.derive(records, { id: k.id, options: k.options, timeZone: d.config.org.time_zone, window: { ...window, backfill: false }, now: d.now, log: d.log }), window);
+  // A spend source also applies the reviews given in the dashboard (charge_review), after its config's reviewed_charges.
+  const chargeReviews = k.connector.reviewedCharges ? await loadChargeReviews(d.db) : undefined;
+  const res = clip(pair.derive(records, { id: k.id, options: k.options, timeZone: d.config.org.time_zone, window: { ...window, backfill: false }, now: d.now, log: d.log, chargeReviews }), window);
   const unreadable = res.unreadable + fetchUnreadable;
   // A complete read of [from, to] replaces it: stored facts the vendor no longer reports are zeroed.
   // Rows that could not be read make it incomplete, so nothing stored is removed (never erase spend).

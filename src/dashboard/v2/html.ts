@@ -553,4 +553,11 @@ a.more { display:inline-block; margin-top:8px; font-size:12.5px; font-weight:600
 
 /** The admin-only parts' styles (the personal-looking charges' holder rows, the Excluded row): in the frame for an admin only. */
 const ADMIN_CSS = `.pgrp td { background:var(--group); padding-top:8px; } .excl summary { cursor:pointer; font-weight:600; } .excl table { margin:6px 0 4px; font-size:13px; } .exrow td { vertical-align:top; padding-top:10px; }
+/* The [X] that marks a personal-looking charge as company (client.ts markCompany), and its inline error. Its column
+   stays at the right edge while a narrow screen scrolls the table, so it is always in reach. */
+.pcxc { position:sticky; right:0; width:1%; background:var(--surface); } td.pcxc { padding:4px 4px 4px 8px; text-align:right; white-space:nowrap; } .pgrp td.pcxc { background:var(--group); }
+.pcx { appearance:none; width:26px; height:26px; border:1px solid var(--border); border-radius:6px; background:var(--surface); color:var(--ink2); font:inherit; font-size:16px; line-height:1; cursor:pointer; padding:0; }
+.pcx:hover { background:var(--hover); color:var(--ink); border-color:var(--axis); } .pcx:focus-visible { outline:2px solid var(--link); outline-offset:1px; }
+.pcx[aria-busy="true"] { opacity:.5; cursor:progress; }
+.pcx-err { display:block; min-width:12em; max-width:18em; margin:3px 0 0 auto; color:var(--up-bad); font-size:12px; white-space:normal; text-align:right; }
 `;

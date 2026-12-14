@@ -1,4 +1,4 @@
-import { reviewedIdsOf } from "../../connectors/spend-source/index.ts";
+import { configuredReviewIdsOf, reviewedIdsOf } from "../../connectors/spend-source/index.ts";
 import type { SpendConfig } from "../../config/index.ts";
 import { CLAUDE_CODE_TYPE, type ClaudeCodeOptions } from "../../connectors/claude-code/index.ts";
 import type { Db } from "../../db.ts";
@@ -20,6 +20,8 @@ export interface V2Options {
   db: Db;
   log: (m: Record<string, unknown>) => void;
   clock: () => Date;
+  /** Admins can mark a personal-looking charge as company (dashboard/review.ts): each row gets an [X]. */
+  reviews: boolean;
 }
 
 const TABS: AlertTab[] = ["open", "acknowledged", "closed"];
@@ -32,6 +34,9 @@ const TABS: AlertTab[] = ["open", "acknowledged", "closed"];
 export function v2Pages(o: V2Options): Record<string, Page> {
   const { config, db, log, clock } = o;
   const timeZone = config.org.time_zone;
+  // The config's reviewed charges: business ones for the reviewed count; every one they name wins over a stored review.
+  const reviewedIds = reviewedIdsOf(config.connectors);
+  const configuredIds = configuredReviewIdsOf(config.connectors);
   const serve = pageServer<NavV2>({
     log,
     clock,
@@ -78,16 +83,15 @@ const load = async (url: URL, now: Date): Promise<{ c: Ctx; rows: number }> => {
 const readAdminParts = async (c: Ctx, now: Date): Promise<{ reads: AdminReads; rows: number }> => {
   const { period } = c;
   const to = c.cal.partial ? isoDay(now) : c.cal.end;
-  const reviewedIds = reviewedIdsOf(config.connectors);
   const [excluded, personal, reviewedCount] = await Promise.all([
     Promise.all(period.months.map((m) => readExcluded(db, m, m === c.cal.m0 ? to : monthLast(m)))),
-    readPersonal(db, period.from, to),
-    readReviewedCount(db, reviewedIds, period.from, to),
+    readPersonal(db, period.from, to, configuredIds),
+    readReviewedCount(db, reviewedIds, configuredIds, period.from, to),
   ]);
   const excludedRows = excluded.reduce((n, x) => n + x.reasons.reduce((t, r) => t + r.items.length, 0), 0);
   log({ event: "web_personal", from: period.from, to, span: period.span, charges: personal.length, reviewed: reviewedCount, holders: new Set(personal.map((p) => p.cardholder ?? `card ${p.cardLast4 ?? p.card}`)).size });
   log({ event: "web_excluded", from: period.from, to, months: period.months.length, total: Math.round(excluded.reduce((t, x) => t + x.total, 0) * 100) / 100 });
-  return { reads: { excluded, personal, reviewedCount }, rows: excludedRows + personal.length };
+  return { reads: { excluded, personal, reviewedCount, reviews: o.reviews, decided: configuredIds }, rows: excludedRows + personal.length };
 };
   /**
    * The Claude Team service page's Claude Code section (the enabled claude-code connector's `billed`): Claude Code's reported usage over the period,

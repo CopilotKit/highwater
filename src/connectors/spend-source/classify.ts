@@ -88,6 +88,18 @@ export interface ReviewedCharge {
   note: string;
 }
 
+/**
+ * The reviews a derive applies: the config's reviewed_charges, then the reviews stored in the database (an admin's
+ * "Mark as company" in the dashboard, table charge_review) for charges the config does not name. The config wins
+ * for a charge both name: it is reviewed in code, and a click cannot quietly undo it (the web refuses that click).
+ */
+export function mergeReviews(configured: ReviewedCharge[] | undefined, stored: ReviewedCharge[] | undefined): ReviewedCharge[] {
+  const own = configured ?? [];
+  if (!stored?.length) return own;
+  const named = new Set(own.map((r) => r.id));
+  return [...own, ...stored.filter((r) => !named.has(r.id))];
+}
+
 export interface ClassifyOptions {
   /** Reviewed charges, checked before every rule. */
   reviewed?: ReviewedCharge[];

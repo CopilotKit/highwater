@@ -60,6 +60,15 @@ npx highwater web                 # GET /livez and /healthz; every other route b
 - Logs: `auth_login_start`, `auth_login_ok` (email, hd), `auth_denied` (reason: `bad_state`, `bad_nonce`, `invalid_id_token`, `unverified_email`, `wrong_domain`, `token_exchange_failed`, `provider_error`), `auth_logout`, `auth_required`, `auth_session_rejected`. Tokens, codes and secrets are never logged.
 - If `web.auth` is set and its env vars are missing, `web` exits with a config error before it listens.
 
+### Marking a charge as company
+
+With `web.review_database_url_env` set (and its env var holding the review login, [deploy.md](deploy.md)), each row of the overview's personal-looking charges has an [X] ("Mark as company"). An admin's click sends `POST /api/charges/<transaction id>/review` with `{"verdict":"business"}`. The review is stored in `charge_review` (who and when) and the held charge is reclassified at once, so the row leaves the list. Every later `collect` and `rederive` applies stored reviews with the config's `reviewed_charges`, so the answer stays.
+
+- Precedence: the config wins. A charge the config's `reviewed_charges` names (any verdict) is decided there; a click on it is refused (409). Stored reviews apply only to charges the config does not name.
+- Only admins: anyone else gets the same 404 as an unknown path; no session gets 401.
+- Cross-site requests are refused: the `Origin` header must be `web.public_url`'s (403), the body must be `application/json` (415), and the session cookie is SameSite=Lax.
+- Logs: `charge_reviewed` (id, verdict, reason, admin), `charge_review_refused` (status, reason), `charge_review_failed`.
+
 Until `alerts.live: true` (or `HIGHWATER_LIVE=true`), the run is a DRY-RUN: nothing is posted to Slack or written to Notion, and messages go to the log. A dry-run `collect` still stores spend data and alert state in Postgres. A dry-run `runway` reads its state from Postgres and writes none back. Both apply pending migrations first. Secrets come from the environment only; the config holds their names (see `.env.example`).
 
 Docker: `docker build -t highwater .` then run it with `HIGHWATER_CONFIG` pointing at a mounted config. The collector runs once and exits; schedule it hourly.

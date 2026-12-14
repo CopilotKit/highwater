@@ -11,13 +11,16 @@ export interface DashboardOptions {
   log: (m: Record<string, unknown>) => void;
   /** The clock. Tests may pin it. */
   now?: () => Date;
+  /** An admin can mark a personal-looking charge as company here (web.ts reviewDb): the overview draws the [X]. */
+  reviews?: boolean;
 }
 
 /**
- * The dashboard: v2, the approved prototype's layout, at the root (v2/index.ts). Read-only, behind the login.
+ * The dashboard: v2, the approved prototype's layout, at the root (v2/index.ts). Read-only, behind the login (a review
+ * is its own endpoint, dashboard/review.ts).
  */
 export function dashboardPages(o: DashboardOptions): Record<string, Page> {
-  return v2Pages({ config: o.config, db: o.db, log: o.log, clock: o.now ?? (() => new Date()) });
+  return v2Pages({ config: o.config, db: o.db, log: o.log, clock: o.now ?? (() => new Date()), reviews: o.reviews ?? false });
 }
 
 /**

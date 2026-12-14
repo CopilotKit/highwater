@@ -330,7 +330,103 @@ export function barTips(): void {
   count("load");
 }
 
+/**
+* The [X] on each personal-looking charge (views.ts markCompanyButton; admins only, and only with reviews on): a
+* click marks the charge as company (POST /api/charges/:id/review, dashboard/review.ts, {"verdict":"business"}).
+*
+* - On success the row leaves the list at once (its holder's header too when it was the last), #hw-live says so, and
+*   the section (#pc) is fetched again and swapped in place, so the counts and subtotals are the server's. Focus goes
+*   to the next row's [X], else to the section.
+* - On failure the row stays, the [X] works again, and the reason is shown in the row (role="alert").
+* No confirmation: the answer is one click, and a reviewer can still change it in the config (reviewed_charges win).
+* Logged to the console as `highwater mark_company {id, ms}` or `highwater mark_company_failed {id, status, error}`.
+*
+* Self-contained like monthSwitch: its source text is the script.
+*/
+export function markCompany(): void {
+  const SWAP_HEADER = "X-Highwater-Swap";
+  const log = (event: string, detail: Record<string, unknown>) => console.info(`highwater ${event}`, JSON.stringify(detail));
+  const say = (text: string) => {
+    const live = document.getElementById("hw-live");
+    if (live) live.textContent = text;
+  };
+
+  /** The section again from the server (counts and subtotals), swapped in place; on any failure the page keeps what it has. */
+  const refresh = async (focusAfter: string | null) => {
+    try {
+      const res = await fetch(location.href, { headers: { [SWAP_HEADER]: "1" }, credentials: "same-origin", redirect: "manual" });
+      if (!res.ok) return;
+      const next = new DOMParser().parseFromString(await res.text(), "text/html").getElementById("pc");
+      const now = document.getElementById("pc");
+      if (!next || !now) return;
+      now.replaceWith(next);
+      const target = (focusAfter && next.querySelector<HTMLElement>(`button.pcx[data-review="${CSS.escape(focusAfter)}"]`)) || null;
+      if (target) target.focus();
+      else if (document.activeElement === document.body) {
+        const h = next.querySelector<HTMLElement>("h2");
+        if (h) {
+          h.tabIndex = -1;
+          h.focus();
+        }
+      }
+    } catch {
+      // The row is already gone; the next page load shows the rest.
+    }
+  };
+
+  async function mark(b: HTMLButtonElement): Promise<void> {
+    const id = b.dataset.review ?? "";
+    const row = b.closest("tr");
+    const cell = b.parentElement;
+    cell?.querySelector(".pcx-err")?.remove();
+    b.setAttribute("aria-busy", "true");
+    b.disabled = true;
+    const t0 = performance.now();
+    let status = 0;
+    try {
+      const res = await fetch(`/api/charges/${encodeURIComponent(id)}/review`, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ verdict: "business" }) });
+      status = res.status;
+      const body: unknown = await res.json().catch(() => null);
+      if (!res.ok) {
+        const error = body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : `HTTP ${res.status}`;
+        throw new Error(error);
+      }
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      b.removeAttribute("aria-busy");
+      b.disabled = false;
+      const msg = document.createElement("span");
+      msg.className = "pcx-err";
+      msg.setAttribute("role", "alert");
+      msg.textContent = `Not marked: ${error}`;
+      cell?.append(msg);
+      b.focus();
+      log("mark_company_failed", { id, status, error, ms: Math.round(performance.now() - t0) });
+      return;
+    }
+    const label = b.getAttribute("aria-label") ?? "Marked as company";
+    // The next row's [X], for focus once the section is swapped in.
+    const rows = Array.from(document.querySelectorAll<HTMLButtonElement>("#pc button.pcx[data-review]"));
+    const after = rows[rows.indexOf(b) + 1] ?? rows[rows.indexOf(b) - 1] ?? null;
+    const head = row?.previousElementSibling;
+    const lastOfHolder = head?.classList.contains("pgrp") && (!row?.nextElementSibling || row.nextElementSibling.classList.contains("pgrp"));
+    row?.remove();
+    if (lastOfHolder) head?.remove();
+    after?.focus();
+    say(`${label.replace(/^Mark as company: /, "")} marked as company.`);
+    log("mark_company", { id, ms: Math.round(performance.now() - t0) });
+    await refresh(after?.dataset.review ?? null);
+  }
+
+  document.addEventListener("click", (e) => {
+    const b = e.target instanceof Element ? e.target.closest<HTMLButtonElement>("button.pcx[data-review]") : null;
+    if (!b || b.getAttribute("aria-busy") === "true") return;
+    e.preventDefault();
+    void mark(b);
+  });
+}
+
 /** The script's text, served at CLIENT_SRC: the tooltip first, so its arrow keys win over the month keys. */
-export const CLIENT_JS = `"use strict";(${barTips.toString()})();(${monthSwitch.toString()})();\n`;
+export const CLIENT_JS = `"use strict";(${barTips.toString()})();(${monthSwitch.toString()})();(${markCompany.toString()})();\n`;
 /** Where the page loads it: versioned by its content, so a deploy is never served a stale copy. */
 export const CLIENT_SRC = `/assets/v2.js?v=${createHash("sha256").update(CLIENT_JS).digest("hex").slice(0, 12)}`;

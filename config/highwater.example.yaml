@@ -100,3 +100,6 @@ web:
     authorized_users: [ada@example.com, grace@example.com]   # SSO authenticates; only these get in (exact email)
     authorized_admins: [ada@example.com]     # of those, who also sees the admin-only parts (personal charges, Excluded)
     session_hours: 12
+  # Optional: the env var with the review login (docs/deploy.md). With it, admins get an [X] ("Mark as company") on
+  # each personal-looking charge. The config's reviewed_charges win over a click.
+  # review_database_url_env: REVIEW_DATABASE_URL

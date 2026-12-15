@@ -1,0 +1,107 @@
+# highwater on one machine: Postgres, migrations, the hourly collector and the dashboard.
+#
+#   cp .env.example .env                                         # fill in your connectors' credentials
+#   cp config/highwater.example.yaml config/highwater.yaml       # then edit it (README "Run with Docker Compose")
+#   docker compose up -d
+#
+# No secret goes in this file: every value comes from .env. To build the image from this checkout instead of pulling
+# the published one: docker compose -f compose.yaml -f compose.build.yaml up -d --build
+name: highwater
+
+x-app: &app
+  image: ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.1}
+  env_file: .env
+  # ./config is mounted at /app/config (the image's working directory is /app), so the relative HIGHWATER_CONFIG in
+  # .env (./config/...) names the same file inside the container as on the host.
+  volumes:
+    - ./config:/app/config:ro
+  # tini as PID 1: forwards SIGTERM, so docker compose stop is immediate.
+  init: true
+
+x-env: &env
+  # The local Postgres below. Overrides any DATABASE_URL in .env.
+  DATABASE_URL: postgres://highwater:${POSTGRES_PASSWORD:-highwater}@postgres:5432/highwater
+  HIGHWATER_CONFIG: ${HIGHWATER_CONFIG:-./config/highwater.yaml}
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: highwater
+      POSTGRES_DB: highwater
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-highwater}
+    # Postgres 18 keeps its data under /var/lib/postgresql/18/docker: mount the parent.
+    volumes:
+      - pgdata:/var/lib/postgresql
+    # No ports: only the services in this file reach the database.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U highwater -d highwater"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # Applies pending migrations once and exits. collect applies them too; web only waits for them.
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    environment:
+      <<: *env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # One collect run each HIGHWATER_COLLECT_INTERVAL seconds (default 3600). A failed run is logged and retried at the
+  # next interval. Healthy while the loop runs: after each run it writes the time to /tmp/collect-ran.
+  collector:
+    <<: *app
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while :; do
+          node dist/highwater.mjs collect
+          date +%s > /tmp/collect-ran
+          sleep "$${HIGHWATER_COLLECT_INTERVAL:-3600}"
+        done
+    environment:
+      <<: *env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/collect-ran && [ $$(( $$(date +%s) - $$(cat /tmp/collect-ran) )) -lt $$(( $${HIGHWATER_COLLECT_INTERVAL:-3600} * 2 )) ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # The first run on a fresh database backfills (90 days by default) and can take a while.
+      start_period: 1h
+      start_interval: 5s
+    restart: unless-stopped
+
+  # The dashboard, /livez and /healthz. It needs web.auth in the config (README "Run with Docker Compose"): without it,
+  # web listens on 127.0.0.1 inside the container only, so the port below reaches nothing.
+  web:
+    <<: *app
+    command: ["web"]
+    environment:
+      <<: *env
+      PORT: "8080"
+    ports:
+      # The host's loopback only.
+      - "127.0.0.1:${HIGHWATER_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # /livez: process up and database reachable. /healthz stays 503 until each enabled source has a good read.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/livez').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+      start_interval: 2s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

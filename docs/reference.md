@@ -60,7 +60,7 @@ Each connector lists its credentials in `describe.credentials` (`src/connectors/
 | `plaid` (experimental) | `client_id_env`, `secret_env`, `environment_env` (not a secret), `access_tokens_env` | The Transactions product; one access token per linked Item |
 | `mercury` (experimental) | `token_env` | Read Only API token (with its `secret-token:` prefix) |
 | `billing-mail` | `client_id_env`, `client_secret_env`, `refresh_token_env` | `gmail.readonly` on the billing mailbox |
-| `claude-code` (push) | `key_env`, `database_url_env` (both optional, read by the web service only) | An ingest key that can only push OTLP metrics; a database login that can only read and write this connector's push rows (`raw_record`, `push_state`, `reported_usage`; grants and row-level security in [deploy.md](deploy.md#database-logins)) |
+| `claude-code` (push) | `key_env`, `database_url_env` (both optional, read by the web service only) | An ingest key that can only push OTLP metrics; a database login that can only read and write this connector's push rows (`raw_record`, `push_state`, `reported_usage`; grants and row-level security in [deploy.md](deploy.md#database-logins)). Server and client setup: [claude-code.md](claude-code.md) |
 
 To list them from the code, with each credential's `readOnly` and scope:
 

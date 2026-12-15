@@ -83,6 +83,13 @@ connectors:
     # Cardholders by last four or Mercury user id; else the Mercury user; else "unknown (card ••1234)".
     card_owners: { "4321": Alex Example }
     auth: { token_env: MERCURY_API_TOKEN, environment: production }
+  # Claude Code usage, pushed by each member's Claude Code over OpenTelemetry to POST /otlp/v1/metrics on the web
+  # service (docs/claude-code.md). Needs a hosted install; the web service reads HIGHWATER_OTLP_KEY and OTLP_DATABASE_URL.
+  # claude-code:
+  #   type: claude-code
+  #   enabled: true
+  #   billed: { service: claude-team, item: Extra usage }   # optional: where the Team extra usage is billed
+  #   auth: { key_env: HIGHWATER_OTLP_KEY, database_url_env: OTLP_DATABASE_URL }   # the defaults
 
 services:
   vercel: { name: Vercel, category: hosting, cost_type: card, primary_connector: cards }

@@ -93,7 +93,7 @@ export function pageServer<N extends string>(o: ServeOptions<N>) {
       const out = frame({ title: r.title, nav: r.nav, email: user.email, admin: user.admin, local: user.local === true, timeZone, now, body: r.body });
       res.writeHead(r.status, HEADERS).end(method === "HEAD" ? undefined : out);
       // The query names the service, tab, sort and expansion asked for (ids only, never personal data).
-      const query = new URL(req.url ?? path, "http://local").search;
+      const query = URL.parse(req.url ?? path, "http://local")?.search;
       // via "swap": the page's script fetched it to swap the content in place (client.ts), not a navigation.
       const via = req.headers[SWAP_HEADER] ? "swap" : undefined;
       log({ event: "web_page", path, ...(query ? { query } : {}), ...(via ? { via } : {}), admin: user.admin, status: r.status, ms: Date.now() - t0, rows: r.rows });

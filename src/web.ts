@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { WebAuth } from "./auth/index.ts";
 import { localBindProblem, localRequestRefusal, type LocalMode } from "./auth/local.ts";
+import { checkOrigin, clientIp, ORIGIN_EXEMPT_PATHS, type CloudflareLock } from "./cloudflare.ts";
 import type { SpendConfig } from "./config/index.ts";
 import { lastRuns, type Db } from "./db.ts";
 import { dashboardPages, movedPath, type Page } from "./dashboard/index.ts";
@@ -29,6 +30,11 @@ export interface WebOptions {
    * 0.0.0.0 in a loopback-published container) and answers 403 to any request whose socket peer local mode does not serve.
    */
   local?: LocalMode | null;
+  /**
+   * The origin lock (cloudflare.ts, HIGHWATER_CLOUDFLARE): every request but /livez and /healthz must carry the right
+   * X-Origin-Auth, else 403 (enforce) or served and logged (log). Null or absent: off. Never with local mode.
+   */
+  cloudflare?: CloudflareLock | null;
 }
 
 /** Without a login, the server listens here only: nothing outside the machine can reach it. */
@@ -90,6 +96,8 @@ export function startWeb(o: WebOptions): Server {
     const problem = localBindProblem(local.host, local);
     if (problem) throw new Error(problem);
   }
+  const cloudflare = o.cloudflare ?? null;
+  if (local && cloudflare) throw new Error("local mode serves this machine only: it never runs behind Cloudflare");
   const host = local ? local.host : auth ? undefined : LOCAL_ONLY_HOST;
   if (!auth) log({ event: "web_auth_disabled", host: LOCAL_ONLY_HOST, reason: "no web.auth in the config: listening on 127.0.0.1 only and serving /livez and /healthz only" });
 
@@ -108,6 +116,15 @@ export function startWeb(o: WebOptions): Server {
     }
     const health = open[url.pathname];
     if (health) return health(res);
+    // The origin lock: only Cloudflare knows the secret, so a request without it came to the host directly.
+    if (cloudflare && !ORIGIN_EXEMPT_PATHS.has(url.pathname)) {
+      const origin = checkOrigin(req, cloudflare);
+      if (!origin.ok) {
+        const ua = req.headers["user-agent"];
+        log({ event: "web_origin_refused", mode: cloudflare.mode, would_block: true, reason: origin.reason, method: req.method ?? "GET", path: url.pathname, ip: clientIp(req), user_agent: typeof ua === "string" ? ua.slice(0, 200) : null });
+        if (cloudflare.mode === "enforce") return res.writeHead(403, { "Content-Type": "text/plain", ...(req.complete ? {} : { Connection: "close" }) }).end("forbidden\n");
+      }
+    }
     // Push sources: authorized by their own ingest key (never a login). With none configured, a plain 404 below.
     for (const push of o.pushes ?? []) if (await push(req, res, url)) return;
     if (!auth) return notFound(res);
@@ -142,5 +159,5 @@ export function startWeb(o: WebOptions): Server {
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end("server error\n");
       else res.destroy();
     });
-  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
+  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", cloudflare: cloudflare?.mode ?? "off", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
 }

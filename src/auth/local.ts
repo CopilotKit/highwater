@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { checkWebEnv, ConfigError, webAuthSecrets, type SpendConfig } from "../config/index.ts";
 import type { LogFn } from "../types.ts";
@@ -13,9 +13,10 @@ import { isAdmin, type AccessLists } from "./policy.ts";
  * is localhost, 127.0.0.1 or [::1] (no DNS rebinding), and that carry no proxy header (X-Forwarded-For, Forwarded,
  * X-Real-IP, Via: a proxy on this machine connects from loopback for someone else). In a container, published-port traffic arrives from the bridge, not from loopback: there
  * HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1 states that the host publishes the port on its own 127.0.0.1 only (compose.yaml
- * does), and the server then binds all of the container's addresses and serves loopback and private-range peers only.
- * That setting is refused outside a container. Local mode refuses to start at all where a host or the config says
- * this is a deployment (localModeProblems).
+ * does), and the server then binds all of the container's addresses and serves loopback and the container's default
+ * gateway only: that is where the host's published traffic arrives, read from /proc/net/route at start. No gateway
+ * there, or the setting outside a container, and it refuses to start. Local mode refuses to start at all where a host
+ * or the config says this is a deployment (localModeProblems).
  */
 export const LOCAL_ENV = "HIGHWATER_LOCAL";
 export const LOCAL_PUBLISHED_ENV = "HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK";
@@ -36,6 +37,13 @@ export const PRODUCTION_MARKERS = [
   "RENDER",
   "DYNO",
   "K_SERVICE",
+  "CLOUD_RUN_JOB",
+  "WEBSITE_SITE_NAME",
+  "CONTAINER_APP_NAME",
+  "NOMAD_ALLOC_ID",
+  "KOYEB_APP_NAME",
+  "KOYEB_SERVICE_NAME",
+  "AWS_LAMBDA_FUNCTION_NAME",
   "ECS_CONTAINER_METADATA_URI_V4",
   "VERCEL",
 ] as const;
@@ -43,8 +51,17 @@ export const PRODUCTION_MARKERS = [
 export interface LocalMode {
   /** The address the server binds: 127.0.0.1, or 0.0.0.0 in a container whose port the host publishes on loopback. */
   host: string;
-  /** HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1, in a container: private-range peers (the bridge) are served too. */
+  /** HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1, in a container: the default gateway is served too. */
   containerPublished: boolean;
+  /** The container's default gateway (dotted IPv4), where host-published traffic arrives; null unless containerPublished. */
+  gateway: string | null;
+}
+
+/** Where to find the default gateway, and whether this runs in a container. Tests pass both. */
+export interface LocalHost {
+  inContainer: boolean;
+  /** The text of /proc/net/route; null when it cannot be read. Read from the file when left out. */
+  routes?: string | null;
 }
 
 /** Local mode is asked for: HIGHWATER_LOCAL is exactly "1". "true", "yes", "0" and the rest are not. */
@@ -59,20 +76,47 @@ export function inContainer(): boolean {
 
 const LOOPBACK_URL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+/** /proc/net/route, or null (not Linux, or unreadable). */
+function readRoutes(): string | null {
+  try {
+    return readFileSync("/proc/net/route", "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The default gateway from /proc/net/route: the up route (flag 0x1) with a gateway (0x2) to destination 00000000.
+ * Addresses there are little-endian hex: 0129C70A is 10.199.41.1. Null when there is none, or the text is not that.
+ */
+export function defaultGateway(routes: string | null | undefined): string | null {
+  for (const line of (routes ?? "").split("\n").slice(1)) {
+    const [, dest, gw, flags] = line.trim().split(/\s+/);
+    if (dest !== "00000000" || !/^[0-9A-Fa-f]{8}$/.test(gw ?? "") || !/^[0-9A-Fa-f]{1,4}$/.test(flags ?? "")) continue;
+    if ((Number.parseInt(flags, 16) & 0x3) !== 0x3 || gw === "00000000") continue;
+    return [6, 4, 2, 0].map((i) => Number.parseInt(gw.slice(i, i + 2), 16)).join(".");
+  }
+  return null;
+}
+
+const routesOf = (o: LocalHost): string | null => ("routes" in o ? (o.routes ?? null) : readRoutes());
+
 /** Why local mode must not start here: a production marker, a public URL, or the container setting outside a container. */
-export function localModeProblems(config: SpendConfig, env: Record<string, string | undefined>, o: { inContainer: boolean }): string[] {
+export function localModeProblems(config: SpendConfig, env: Record<string, string | undefined>, o: LocalHost): string[] {
   const out: string[] = [];
   if (env.NODE_ENV === "production") out.push("NODE_ENV is production");
   for (const k of PRODUCTION_MARKERS) if (env[k]?.trim()) out.push(`${k} is set (a hosting platform)`);
   if (config.web.public_url && !LOOPBACK_URL_HOSTS.has(new URL(config.web.public_url).hostname)) out.push(`web.public_url is not on this machine (${new URL(config.web.public_url).host})`);
   if (env[LOCAL_PUBLISHED_ENV] === "1" && !o.inContainer) out.push(`${LOCAL_PUBLISHED_ENV}=1 is only for a container whose port the host publishes on 127.0.0.1`);
+  // Fail closed: without the gateway, the host's published traffic cannot be told apart from anyone else's.
+  if (env[LOCAL_PUBLISHED_ENV] === "1" && o.inContainer && !defaultGateway(routesOf(o))) out.push("no default gateway in /proc/net/route, so the host's published traffic cannot be told apart");
   return out;
 }
 
 /** The bind address local mode uses. */
-export function localMode(env: Record<string, string | undefined>, o: { inContainer: boolean }): LocalMode {
+export function localMode(env: Record<string, string | undefined>, o: LocalHost): LocalMode {
   const containerPublished = env[LOCAL_PUBLISHED_ENV] === "1" && o.inContainer;
-  return { host: containerPublished ? "0.0.0.0" : "127.0.0.1", containerPublished };
+  return { host: containerPublished ? "0.0.0.0" : "127.0.0.1", containerPublished, gateway: containerPublished ? defaultGateway(routesOf(o)) : null };
 }
 
 const v4 = (addr: string): number[] | null => {
@@ -85,13 +129,6 @@ export function isLoopbackAddress(addr: string): boolean {
   return a ? a[0] === 127 : addr === "::1";
 }
 
-/** 10/8, 172.16/12, 192.168/16, fc00::/7 and fe80::/10: a container bridge or a private network, never the internet. */
-export function isPrivateAddress(addr: string): boolean {
-  const a = v4(addr);
-  if (a) return a[0] === 10 || (a[0] === 172 && a[1] >= 16 && a[1] <= 31) || (a[0] === 192 && a[1] === 168);
-  return /^f[cd][0-9a-f]{0,2}:/i.test(addr) || /^fe[89ab][0-9a-f]?:/i.test(addr);
-}
-
 /** Why the server must not listen on `host` in local mode, or null. Checked again by startWeb before it listens. */
 export function localBindProblem(host: string, m: LocalMode): string | null {
   if (isLoopbackAddress(host)) return null;
@@ -99,10 +136,12 @@ export function localBindProblem(host: string, m: LocalMode): string | null {
   return `local mode binds loopback only; refusing to listen on ${host}`;
 }
 
-/** The socket peer local mode serves: loopback, or in a loopback-published container the bridge (a private address). */
+/** The socket peer local mode serves: loopback, or in a loopback-published container its default gateway, exactly. */
 export function localPeerAllowed(addr: string | undefined, m: LocalMode): boolean {
   if (!addr) return false;
-  return isLoopbackAddress(addr) || (m.containerPublished && isPrivateAddress(addr));
+  if (isLoopbackAddress(addr)) return true;
+  const a = v4(addr);
+  return m.containerPublished && m.gateway !== null && a !== null && a.join(".") === m.gateway;
 }
 
 /** The Host a request to this machine carries: localhost, 127.0.0.1 or [::1], with an optional port. */
@@ -133,16 +172,19 @@ export function createLocalAuth(): WebAuth {
  * The web command's login: local mode when HIGHWATER_LOCAL=1 (after its refusals, as a ConfigError), else web.auth's
  * login (its env vars checked first), else none.
  */
-export function webLogin(config: SpendConfig, env: Record<string, string | undefined>, log: LogFn, o: { inContainer: boolean } = { inContainer: inContainer() }): { auth: WebAuth | null; local: LocalMode | null } {
+export function webLogin(config: SpendConfig, env: Record<string, string | undefined>, log: LogFn, o: LocalHost = { inContainer: inContainer() }): { auth: WebAuth | null; local: LocalMode | null } {
   if (localModeOn(env)) {
-    const problems = localModeProblems(config, env, o);
+    // One read of /proc/net/route for both the check and the mode.
+    const host: LocalHost = { inContainer: o.inContainer, routes: routesOf(o) };
+    const problems = localModeProblems(config, env, host);
     if (problems.length) throw new ConfigError(problems.map((message) => ({ path: LOCAL_ENV, message: `local mode refused: ${message}` })));
-    const local = localMode(env, o);
+    const local = localMode(env, host);
     log({
       event: "web_local_mode",
       warning: "LOCAL MODE: NO SIGN-IN. Every request from this machine is the local admin and sees everything. Never expose this port.",
       host: local.host,
       container_published: local.containerPublished,
+      gateway: local.gateway,
       replaces_web_auth: config.web.auth != null,
     });
     return { auth: createLocalAuth(), local };

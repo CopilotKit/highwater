@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { createLocalAuth, isLoopbackAddress, isPrivateAddress, LOCAL_EMAIL, localBindProblem, localModeOn, localPeerAllowed, PRODUCTION_MARKERS, webLogin } from "../src/auth/local.ts";
+import { createLocalAuth, isLoopbackAddress, LOCAL_EMAIL, localBindProblem, localModeOn, localPeerAllowed, PRODUCTION_MARKERS, webLogin } from "../src/auth/local.ts";
 import { isAdmin, isAuthorized } from "../src/auth/policy.ts";
 import { ConfigError, type SpendConfig } from "../src/config/index.ts";
 import { connect } from "../src/db.ts";
@@ -30,10 +30,19 @@ const raw = (url: string, headers: Record<string, string>) =>
     r.on("error", reject).end();
   });
 const OUTSIDE = { inContainer: false };
+const PUBLISHED = { ...LOCAL, HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1" };
+/** A container's /proc/net/route: the default route (destination 0) goes through 10.199.41.1 (little-endian hex). */
+const ROUTES = [
+  "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT",
+  "eth0\t00000000\t0129C70A\t0003\t0\t0\t0\t00000000\t0\t0\t0",
+  "eth0\t0029C70A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0",
+  "",
+].join("\n");
+const INSIDE = { inContainer: true, routes: ROUTES };
 const noWeb = (): SpendConfig => parseConfig(FIXTURE);
 const google = (publicUrl = "https://spend.example.com"): SpendConfig => configWith(WEB(publicUrl, accessLists(["alex@example.com"], ["alex@example.com"])));
 
-const refusals = (config: SpendConfig, env: Record<string, string>, o = OUTSIDE): string[] => {
+const refusals = (config: SpendConfig, env: Record<string, string>, o: { inContainer: boolean; routes?: string | null } = OUTSIDE): string[] => {
   try {
     webLogin(config, env, () => {}, o);
     return [];
@@ -104,19 +113,26 @@ describe("local mode: refusals", () => {
     assert.deepEqual(refusals(google("http://localhost:8080"), LOCAL), []);
   });
 
-  it("L8: refuses the container setting outside a container", () => {
-    assert.deepEqual(refusals(noWeb(), { ...LOCAL, HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1" }), [
+  it("L8: refuses the container setting outside a container; inside one it binds 0.0.0.0 and admits the default gateway only", () => {
+    assert.deepEqual(refusals(noWeb(), PUBLISHED), [
       "HIGHWATER_LOCAL: local mode refused: HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1 is only for a container whose port the host publishes on 127.0.0.1",
     ]);
-    const inside = webLogin(noWeb(), { ...LOCAL, HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1" }, () => {}, { inContainer: true });
-    assert.deepEqual(inside.local, { host: "0.0.0.0", containerPublished: true });
+    assert.deepEqual(webLogin(noWeb(), PUBLISHED, () => {}, INSIDE).local, { host: "0.0.0.0", containerPublished: true, gateway: "10.199.41.1" });
+    // Without the setting, a container is like any machine: 127.0.0.1, no gateway.
+    assert.deepEqual(webLogin(noWeb(), LOCAL, () => {}, INSIDE).local, { host: "127.0.0.1", containerPublished: false, gateway: null });
+  });
+
+  it("L18: with the container setting and no default gateway to read, refuses to start (fails closed)", () => {
+    const why = "HIGHWATER_LOCAL: local mode refused: no default gateway in /proc/net/route, so the host's published traffic cannot be told apart";
+    const none = [null, "", "Iface\tDestination\tGateway\n", ROUTES.replace("0129C70A", "00000000"), "Iface\tDestination\tGateway\neth0\t00000000\tZZZZZZZZ\t0003\n", ROUTES.replace("\t0003\t", "\t0001\t")];
+    for (const routes of none) assert.deepEqual(refusals(noWeb(), PUBLISHED, { inContainer: true, routes }), [why], JSON.stringify(routes));
   });
 
   it("L9: refuses to start on a non-loopback bind", () => {
     const config = noWeb();
     const auth = createLocalAuth();
     // The error, or null when it listened (then closed at once, so a regression fails instead of hanging).
-    const refusal = (local: { host: string; containerPublished: boolean }): string | null => {
+    const refusal = (local: { host: string; containerPublished: boolean; gateway: string | null }): string | null => {
       try {
         startWeb({ config, auth, port: 0, db: connect("postgres://127.0.0.1:1/none_test"), log: () => {}, local }).close();
         return null;
@@ -124,10 +140,10 @@ describe("local mode: refusals", () => {
         return (e as Error).message;
       }
     };
-    assert.equal(refusal({ host: "0.0.0.0", containerPublished: false }), "local mode binds loopback only; refusing to listen on 0.0.0.0");
-    assert.equal(refusal({ host: "192.168.1.5", containerPublished: true }), "local mode binds loopback only; refusing to listen on 192.168.1.5");
-    assert.equal(localBindProblem("127.0.0.1", { host: "127.0.0.1", containerPublished: false }), null);
-    assert.equal(localBindProblem("0.0.0.0", { host: "0.0.0.0", containerPublished: true }), null);
+    assert.equal(refusal({ host: "0.0.0.0", containerPublished: false, gateway: null }), "local mode binds loopback only; refusing to listen on 0.0.0.0");
+    assert.equal(refusal({ host: "192.168.1.5", containerPublished: true, gateway: "10.199.41.1" }), "local mode binds loopback only; refusing to listen on 192.168.1.5");
+    assert.equal(localBindProblem("127.0.0.1", { host: "127.0.0.1", containerPublished: false, gateway: null }), null);
+    assert.equal(localBindProblem("0.0.0.0", { host: "0.0.0.0", containerPublished: true, gateway: "10.199.41.1" }), null);
   });
 
   it("L10: logs a loud warning when it starts", () => {
@@ -139,15 +155,22 @@ describe("local mode: refusals", () => {
 });
 
 describe("local mode: who is served", () => {
-  it("L11: loopback peers only; in a loopback-published container, private (bridge) peers too; never a public address", () => {
-    const plain = { host: "127.0.0.1", containerPublished: false };
-    const box = { host: "0.0.0.0", containerPublished: true };
-    for (const a of ["127.0.0.1", "127.8.9.1", "::1", "::ffff:127.0.0.1"]) assert.equal(localPeerAllowed(a, plain), true, a);
-    for (const a of ["172.17.0.1", "192.168.65.1", "10.0.0.2", "fd00::1", "203.0.113.5", "::ffff:8.8.8.8", undefined]) assert.equal(localPeerAllowed(a, plain), false, String(a));
-    for (const a of ["172.17.0.1", "192.168.65.1", "10.0.0.2", "fd00::1", "fe80::1"]) assert.equal(localPeerAllowed(a, box), true, a);
-    for (const a of ["203.0.113.5", "::ffff:8.8.8.8", "2001:db8::1", "172.32.0.1", "192.169.0.1"]) assert.equal(localPeerAllowed(a, box), false, a);
+  it("L11: loopback peers only; in a loopback-published container, the default gateway too, and nothing else", () => {
+    const plain = webLogin(noWeb(), LOCAL, () => {}, OUTSIDE).local!;
+    const box = webLogin(noWeb(), PUBLISHED, () => {}, INSIDE).local!;
+    const unpublished = webLogin(noWeb(), LOCAL, () => {}, INSIDE).local!;
+    for (const m of [plain, box, unpublished]) for (const a of ["127.0.0.1", "127.8.9.1", "::1", "::ffff:127.0.0.1"]) assert.equal(localPeerAllowed(a, m), true, a);
+    // The gateway: where host-published 127.0.0.1 traffic arrives. Only with the setting.
+    for (const a of ["10.199.41.1", "::ffff:10.199.41.1"]) {
+      assert.equal(localPeerAllowed(a, box), true, a);
+      assert.equal(localPeerAllowed(a, unpublished), false, a);
+      assert.equal(localPeerAllowed(a, plain), false, a);
+    }
+    // A LAN host, another container, a VPC load balancer: private, but not the gateway.
+    for (const a of ["10.199.41.2", "10.0.0.2", "192.168.1.20", "192.168.65.1", "172.17.0.1", "fd00::1", "fe80::1", "203.0.113.5", "::ffff:8.8.8.8", "2001:db8::1", undefined]) {
+      assert.equal(localPeerAllowed(a, box), false, String(a));
+    }
     assert.equal(isLoopbackAddress("128.0.0.1"), false);
-    assert.equal(isPrivateAddress("172.15.0.1"), false);
   });
 
   it("L12: the local identity is an admin by the same check as a signed-in user, and only in local mode", async () => {

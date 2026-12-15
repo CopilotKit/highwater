@@ -93,7 +93,7 @@ services:
       # Local mode is on only for exactly 1. HIGHWATER_LOCAL=0 in .env: the config's web.auth sign-in instead.
       HIGHWATER_LOCAL: ${HIGHWATER_LOCAL:-1}
       # True by construction: the port below is published on the host's 127.0.0.1 only. Inside the container, published
-      # traffic comes from the bridge, so local mode binds 0.0.0.0 here and serves loopback and private (bridge) peers.
+      # traffic comes from the default gateway, so local mode binds 0.0.0.0 here and serves loopback and that gateway only.
       # Change the ports line to anything but 127.0.0.1 and this is no longer true: remove it, or set HIGHWATER_LOCAL=0.
       HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1"
       # The image sets production, and local mode refuses to start under it.

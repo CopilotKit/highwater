@@ -109,7 +109,7 @@ With `web.auth`, every other route is behind one login gate:
 - **Admins:** `web.auth.authorized_admins` (each also an authorized user) see the admin-only parts: the Excluded row, personal-looking charges, and charge review. Everyone else never sees them. Admin does not imply access.
 - **Session:** an encrypted, HttpOnly, Secure, host-only cookie, 12 hours by default.
 
-**Local mode** (`HIGHWATER_LOCAL=1`, exactly `1`) replaces the sign-in for one person on their own machine: every request is `local@localhost`, an admin, and every page says so in a banner. It serves only requests whose socket peer is loopback (`src/auth/local.ts`), binds 127.0.0.1, and refuses to start under `NODE_ENV=production`, on a hosting platform, or with a `web.public_url` that is not localhost. Docker Compose uses it by default ("Run with Docker Compose" below).
+**Local mode** (`HIGHWATER_LOCAL=1`, exactly `1`) replaces the sign-in for one person on their own machine: every request is `local@localhost`, an admin, and every page says so in a banner. It serves only requests whose socket peer is loopback, whose `Host` names this machine and that carry no proxy header (`src/auth/local.ts`), binds 127.0.0.1, and refuses to start under `NODE_ENV=production`, on a hosting platform, or with a `web.public_url` that is not localhost. Docker Compose uses it by default ("Run with Docker Compose" below).
 
 ## Quick start
 
@@ -132,7 +132,7 @@ Before you start:
 The dashboard runs in **local mode**: no sign-in, for you on this machine only. Every page shows a "Local mode: no sign-in" banner. You are `local@localhost`, an admin, so you see the `[admin]` parts too (personal-looking charges, the Excluded row). Local mode is safe by construction:
 
 - It is on only when `HIGHWATER_LOCAL` is exactly `1`. `compose.yaml` sets it; any other value, or none, uses the config's sign-in (`web.auth`).
-- It serves only requests whose network peer is this machine. It never trusts `X-Forwarded-For` or `Host`. Inside the container, requests come from the Docker bridge, so compose publishes the port on the host's `127.0.0.1` only and sets `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1` to say so. Do not change the `ports:` line of `web` to another address.
+- It serves only requests whose network peer is this machine and whose `Host` is `localhost`, `127.0.0.1` or `[::1]`, so a web page cannot reach it by pointing its own name at 127.0.0.1 (DNS rebinding). It refuses every request with a proxy header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`): do not put it behind nginx, Caddy, a tunnel or `tailscale serve`. Inside the container, requests come from the Docker bridge, so compose publishes the port on the host's `127.0.0.1` only and sets `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1` to say so. Do not change the `ports:` line of `web` to another address.
 - It refuses to start under `NODE_ENV=production`, on a hosting platform (Railway, Kubernetes, Fly, Render, Heroku, Cloud Run, ECS, Vercel), or with a `web.public_url` that is not `localhost`. It logs `web_local_mode` with a warning when it starts.
 - "Mark as company" (charge reviews) is off in local mode: a review records who decided.
 

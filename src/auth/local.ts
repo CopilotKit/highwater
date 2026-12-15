@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
 import { checkWebEnv, ConfigError, webAuthSecrets, type SpendConfig } from "../config/index.ts";
 import type { LogFn } from "../types.ts";
 import { createWebAuth, type WebAuth, type WebUser } from "./index.ts";
@@ -8,8 +9,9 @@ import { isAdmin, type AccessLists } from "./policy.ts";
  * Local mode: the dashboard with no sign-in, for one person on their own machine (docker compose up -d). On only when
  * HIGHWATER_LOCAL is exactly "1"; any other value, or none, leaves the configured login (web.auth) as it is.
  *
- * Local on both sides: the server binds 127.0.0.1 and serves only requests whose socket peer is loopback (never
- * X-Forwarded-For or Host). In a container, published-port traffic arrives from the bridge, not from loopback: there
+ * Local on both sides: the server binds 127.0.0.1 and serves only requests whose socket peer is loopback, whose Host
+ * is localhost, 127.0.0.1 or [::1] (no DNS rebinding), and that carry no proxy header (X-Forwarded-For, Forwarded,
+ * X-Real-IP, Via: a proxy on this machine connects from loopback for someone else). In a container, published-port traffic arrives from the bridge, not from loopback: there
  * HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1 states that the host publishes the port on its own 127.0.0.1 only (compose.yaml
  * does), and the server then binds all of the container's addresses and serves loopback and private-range peers only.
  * That setting is refused outside a container. Local mode refuses to start at all where a host or the config says
@@ -101,6 +103,24 @@ export function localBindProblem(host: string, m: LocalMode): string | null {
 export function localPeerAllowed(addr: string | undefined, m: LocalMode): boolean {
   if (!addr) return false;
   return isLoopbackAddress(addr) || (m.containerPublished && isPrivateAddress(addr));
+}
+
+/** The Host a request to this machine carries: localhost, 127.0.0.1 or [::1], with an optional port. */
+const LOCAL_HOST_HEADER = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
+/** Headers a proxy adds. Local mode serves no proxied request: a proxy on this machine connects from loopback. */
+export const PROXY_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip", "via"] as const;
+
+/**
+ * Why local mode refuses this request, or null to serve it. Its socket peer must be one local mode serves, its Host
+ * must name this machine (a DNS-rebound name does not), and it must carry no proxy header (a reverse proxy, tunnel or
+ * tailscale serve on this machine connects from loopback for someone else).
+ */
+export function localRequestRefusal(req: Pick<IncomingMessage, "headers" | "socket">, m: LocalMode): "peer" | "host" | "proxy_header" | null {
+  if (!localPeerAllowed(req.socket.remoteAddress, m)) return "peer";
+  if (PROXY_HEADERS.some((h) => req.headers[h] !== undefined)) return "proxy_header";
+  if (!LOCAL_HOST_HEADER.test(req.headers.host ?? "")) return "host";
+  return null;
 }
 
 /** The login gate for local mode: every request is the local user, an admin by the same check as a signed-in one. */

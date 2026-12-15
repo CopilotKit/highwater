@@ -4,6 +4,7 @@
  * The real web server over HTTP, no mocks.
  */
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
 import { createLocalAuth, isLoopbackAddress, isPrivateAddress, LOCAL_EMAIL, localBindProblem, localModeOn, localPeerAllowed, PRODUCTION_MARKERS, webLogin } from "../src/auth/local.ts";
@@ -17,6 +18,17 @@ import { accessLists, configWith, ENV, FIXTURE, get, WEB } from "./web-helpers.t
 import { parseConfig } from "../src/config/index.ts";
 
 const LOCAL = { HIGHWATER_LOCAL: "1" };
+
+/** A raw GET with exactly these headers (fetch will not send a chosen Host): status and body. */
+const raw = (url: string, headers: Record<string, string>) =>
+  new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const u = new URL(url);
+    const r = request({ host: u.hostname, port: u.port, path: u.pathname, method: "GET", headers, setHost: false }, (res) => {
+      let body = "";
+      res.setEncoding("utf8").on("data", (d: string) => (body += d)).on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    r.on("error", reject).end();
+  });
 const OUTSIDE = { inContainer: false };
 const noWeb = (): SpendConfig => parseConfig(FIXTURE);
 const google = (publicUrl = "https://spend.example.com"): SpendConfig => configWith(WEB(publicUrl, accessLists(["alex@example.com"], ["alex@example.com"])));
@@ -148,19 +160,44 @@ describe("local mode: who is served", () => {
     for (const v of ["true", "yes", "0"]) assert.deepEqual(webLogin(noWeb(), { HIGHWATER_LOCAL: v }, () => {}, OUTSIDE), { auth: null, local: null }, v);
   });
 
-  it("L13: binds 127.0.0.1, serves the dashboard with no cookie, ignores X-Forwarded-For, and says so on the page", async () => {
+  it("L13: binds 127.0.0.1 and serves the dashboard with no cookie to a local Host, and says so on the page", async () => {
     const config = noWeb();
     const { auth, local } = webLogin(config, LOCAL, () => {}, OUTSIDE);
     const s = await serve({ config, auth, local });
     assert.equal(s.address, "127.0.0.1");
-    const res = await fetch(`${s.url}/`, { redirect: "manual", headers: { "X-Forwarded-For": "203.0.113.5", Host: "spend.example.com" } });
-    // No database in this test, so the page is the "unavailable" body, but inside the real frame: no login redirect.
-    assert.notEqual(res.status, 302);
-    const body = await res.text();
-    assert.match(body, /Local mode: no sign-in\./);
-    assert.match(body, /local@localhost/);
-    assert.doesNotMatch(body, /Sign out/);
+    const port = new URL(s.url).port;
+    for (const host of ["localhost", `localhost:${port}`, `127.0.0.1:${port}`, "127.0.0.1", `[::1]:${port}`, "LOCALHOST"]) {
+      const res = await raw(`${s.url}/`, { Host: host });
+      // No database in this test, so the page is the "unavailable" body, but inside the real frame: no login redirect.
+      assert.ok(res.status !== 302 && res.status !== 403, `${host}: ${res.status}`);
+      assert.match(res.body, /Local mode: no sign-in\./, host);
+      assert.match(res.body, /local@localhost/);
+      assert.doesNotMatch(res.body, /Sign out/);
+    }
     assert.equal(s.logs.find((l) => l.event === "web_listening")?.auth, "local");
+    await s.close();
+  });
+
+  it("L16: a Host that is not this machine gets 403 (DNS rebinding: a page whose name now resolves to 127.0.0.1)", async () => {
+    const config = noWeb();
+    const { auth, local } = webLogin(config, LOCAL, () => {}, OUTSIDE);
+    const s = await serve({ config, auth, local });
+    const port = new URL(s.url).port;
+    for (const host of ["spend.example.com", "evil.example", `evil.example:${port}`, "localhost.evil.example", "127.0.0.1.nip.io", "127.0.0.2", "0.0.0.0", "localhost:", "localhost:abc", "[::1]evil", ""]) {
+      for (const path of ["/", "/livez"]) assert.equal((await raw(`${s.url}${path}`, { Host: host })).status, 403, `${host} ${path}`);
+    }
+    assert.ok(s.logs.some((l) => l.event === "web_local_refused" && l.reason === "host"));
+    await s.close();
+  });
+
+  it("L17: any proxy header gets 403, whatever it says: a same-host reverse proxy (nginx, Caddy, ngrok, tailscale serve) connects from 127.0.0.1", async () => {
+    const config = noWeb();
+    const { auth, local } = webLogin(config, LOCAL, () => {}, OUTSIDE);
+    const s = await serve({ config, auth, local });
+    for (const [h, v] of [["X-Forwarded-For", "127.0.0.1"], ["Forwarded", "for=127.0.0.1"], ["X-Real-IP", "127.0.0.1"], ["Via", "1.1 caddy"], ["X-Forwarded-For", ""]]) {
+      for (const path of ["/", "/livez"]) assert.equal((await raw(`${s.url}${path}`, { Host: "localhost", [h]: v })).status, 403, `${h}: ${v} ${path}`);
+    }
+    assert.ok(s.logs.some((l) => l.event === "web_local_refused" && l.reason === "proxy_header"));
     await s.close();
   });
 

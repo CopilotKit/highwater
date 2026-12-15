@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { WebAuth } from "./auth/index.ts";
-import { localBindProblem, localPeerAllowed, type LocalMode } from "./auth/local.ts";
+import { localBindProblem, localRequestRefusal, type LocalMode } from "./auth/local.ts";
 import type { SpendConfig } from "./config/index.ts";
 import { lastRuns, type Db } from "./db.ts";
 import { dashboardPages, movedPath, type Page } from "./dashboard/index.ts";
@@ -94,9 +94,10 @@ export function startWeb(o: WebOptions): Server {
   if (!auth) log({ event: "web_auth_disabled", host: LOCAL_ONLY_HOST, reason: "no web.auth in the config: listening on 127.0.0.1 only and serving /livez and /healthz only" });
 
   return createServer(async (req, res) => {
-    // Local mode serves this machine only: the socket peer decides, never X-Forwarded-For or Host.
-    if (local && !localPeerAllowed(req.socket.remoteAddress, local)) {
-      log({ event: "web_local_refused", peer: req.socket.remoteAddress ?? null });
+    // Local mode serves this machine only: a local socket peer, a local Host (no DNS rebinding) and no proxy header.
+    const refused = local ? localRequestRefusal(req, local) : null;
+    if (refused) {
+      log({ event: "web_local_refused", reason: refused, peer: req.socket.remoteAddress ?? null });
       return res.writeHead(403, { "Content-Type": "text/plain" }).end("local mode: this machine only\n");
     }
     const url = new URL(req.url ?? "/", "http://local");

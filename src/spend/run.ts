@@ -39,7 +39,7 @@ import { alertRoute, formatAlert, formatDigest, formatGoLive, type MessageContex
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rederive } from "./derive.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
-import { lookbackOf, planFetch } from "./windows.ts";
+import { chunkRanges, initialFrom, lookbackOf, planFetch } from "./windows.ts";
 
 export interface CollectOptions {
   config: SpendConfig;
@@ -123,20 +123,25 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       lookback: lookbackOf(k.connector.describe),
       coverage,
       today,
-      initialFrom: o.config.collect.backfill_from ?? addDays(today, -o.config.collect.backfill_days),
+      initialFrom: initialFrom(o.config.collect, k.connector.describe.history, today),
       backfillFrom: o.backfillFrom,
       refetchFrom: o.refetch?.includes(k.id) ? o.refetchFrom : undefined,
-      historyDays: k.connector.describe.historyDays,
+      history: k.connector.describe.history,
     });
     o.log({ event: "fetch_planned", connector: k.id, mode: plan.mode, hwm: plan.hwm, lookback: lookbackOf(k.connector.describe), ranges: plan.ranges, raw_store: pair.native ? "records" : "output" });
-    if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.historyDays, reason: "the vendor serves no days before history_from" });
+    if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.history.days, reason: "the vendor serves no days before history_from" });
     const started = Date.now();
     let from = plan.ranges[0]?.from ?? today;
     // Shared by the ranges of this read only (CollectContext.readCache): cleared when the read ends, ok or not.
     const readCache = new Map<string, unknown>();
+    // A long read goes in chunks of a few months, oldest first, each stored as it is read (resumable, see chunkRanges).
+    const chunks = chunkRanges(plan.ranges);
+    if (chunks.length > plan.ranges.length) o.log({ event: "fetch_chunked", connector: k.id, mode: plan.mode, chunks: chunks.length, from: chunks[0].from, to: chunks[chunks.length - 1].to });
+    // The days stored by this read so far: a read that fails after some chunks still derives them.
+    let stored: { from: string; to: string } | null = null;
+    let unreadable = 0;
     try {
-      let unreadable = 0;
-      for (const range of plan.ranges) {
+      for (const range of chunks) {
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
         const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache });
         const covered = f.covered && f.covered.from < range.from ? { from: f.covered.from, to: range.to } : range;
@@ -144,6 +149,7 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
         await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable ? [] : f.complete, covered, mode: plan.mode }, o.log);
         unreadable += f.unreadable;
         if (covered.from < from) from = covered.from;
+        stored = { from, to: range.to };
       }
       const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
       await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null);
@@ -151,6 +157,15 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       out.push({ connector: k.id, state: "ok", facts: d.facts, revised: d.facts_written.revised, ...(coverage.length ? {} : { firstRead: true }) });
     } catch (e) {
       const err = safeError(e);
+      // Chunks already stored are derived now, so their facts are there; the next run reads on from their high-water mark.
+      if (stored) {
+        try {
+          const d = await deriveAndStore(o, k, stored, unreadable);
+          o.log({ event: "source_read_partial", connector: k.id, mode: plan.mode, from: stored.from, to: stored.to, ...d.facts_written, reason: "the read failed after these days were stored; the next run reads on from them" });
+        } catch (de) {
+          o.log({ event: "source_partial_derive_failed", connector: k.id, from: stored.from, to: stored.to, ...errorFields(de) });
+        }
+      }
       await finishRun(o.db, runId, false, 0, 0, null, err);
       o.log({ event: "source_failed", connector: k.id, mode: plan.mode, from, to: today, backfill: plan.mode !== "incremental", ...errorFields(e), duration_ms: Date.now() - started });
       out.push({ connector: k.id, state: "failed", reason: err });

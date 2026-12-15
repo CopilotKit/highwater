@@ -217,6 +217,9 @@ const webSchema = object({
   review_database_url_env: optional(envName()),
 });
 
+/** collect.backfill_from: a real date (YYYY-MM-DD), or `max`. */
+const dateOrMax: Schema<string> = (v, path, issues) => (v === "max" ? "max" : isoDate()(v, path, issues));
+
 const rootSchema = object({
   version: number({ min: 1, max: 1 }),
   org: object({
@@ -226,9 +229,11 @@ const rootSchema = object({
     week_start: string({ default: "monday", enum: ["monday", "sunday"] }),
   }),
   storage: object({ database_url_env: envName("DATABASE_URL") }),
-  // First vendor day to read on a fresh database. Later runs re-read a trailing window only.
+  // First vendor day to read on a fresh database (per connector, the first time it is read): backfill_from a date, or
+  // max (each connector's declared history limit, ConnectorDescription.history), or backfill_days ago. Neither set:
+  // max. Later runs re-read a trailing window only.
   // exclude_accounts: case-insensitive substrings of a line-item name (an account, a key, a repo); see spend/exclusions.ts.
-  collect: object({ backfill_from: optional(isoDate()), backfill_days: number({ default: 90, min: 1 }), exclude_accounts: list(string()) }),
+  collect: object({ backfill_from: optional(dateOrMax), backfill_days: optional(number({ min: 1 })), exclude_accounts: list(string()) }),
   connectors: record((v) => v as Record<string, unknown>, { keyPattern: ID }),
   services: record(serviceSchema, { keyPattern: ID }),
   taxonomy: object({

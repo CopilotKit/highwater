@@ -5,6 +5,8 @@ import { parseCents } from "../money.ts";
 import { entityRecords, payloads } from "../raw.ts";
 import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
 import { cardInfo as ledgerCardInfo, spendSource, spendSourceOptions, toCards as ledgerCards, toLedgerFacts, type CardInfo, type LedgerCard, type LedgerCharge, type LedgerFacts, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
+import { historyCap } from "../history.ts";
+import { addDays, daysBetween, isoDay } from "../../time.ts";
 
 /**
  * Brex: the first SpendSource adapter (spend-source/index.ts holds the card rules, reviewed and personal-looking charges,
@@ -13,7 +15,16 @@ import { cardInfo as ledgerCardInfo, spendSource, spendSourceOptions, toCards as
  */
 const API = "https://api.brex.com";
 const SOURCE = "brex";
+/** Pages of the card and user lists (100 a page), and the least any list may read. */
 const MAX_PAGES = 100;
+/**
+ * Pages (100 rows each) per day a transactions or declines read spans. Brex takes no end date for card transactions
+ * (posted_at_start only), so that read spans from the window start to today: its page cap is this times those days, so
+ * a long backfill gets room in proportion instead of failing at a fixed cap. Past the cap the read fails loudly
+ * (`page_cap_hit`), never storing part of it.
+ */
+const PAGES_PER_DAY = 10;
+const pagesFor = (from: string, to: string) => Math.max(MAX_PAGES, Math.ceil(PAGES_PER_DAY * (daysBetween(from, to) + 1)));
 
 /** The common spend source options, card_owners keyed by last four or Brex user id ("cuuser_..."), and the token. */
 export interface BrexOptions extends SpendSourceOptions {
@@ -147,8 +158,8 @@ export const toBrexFacts = (txs: BrexTransaction[], o: SpendSourceOptions, cards
 export const toCards = (cards: BrexCard[]) => ledgerCards(cards.map(ledgerCard));
 
 /** Every page of a list. A query value that is a list is sent once per item (`expand[]=a&expand[]=b`). */
-function pages<T>(ctx: CollectContext<BrexOptions>, path: string, query: Record<string, string | string[]>): Promise<T[]> {
-  const client = vendorClient({ source: SOURCE, base: API, headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log, maxPages: MAX_PAGES });
+function pages<T>(ctx: CollectContext<BrexOptions>, path: string, query: Record<string, string | string[]>, maxPages = MAX_PAGES): Promise<T[]> {
+  const client = vendorClient({ source: SOURCE, base: API, headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log, maxPages });
   return client.pages<T, string>(path, async (cursor) => {
     const params = Object.entries({ limit: "100", ...query, ...(cursor ? { cursor } : {}) }).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]]));
     const q = new URLSearchParams(params);
@@ -159,7 +170,7 @@ function pages<T>(ctx: CollectContext<BrexOptions>, path: string, query: Record<
 }
 
 /**
- * Declined card expenses since the window start, or null when not read. An API error here (403: a token without
+ * Declined card expenses purchased in the window (purchased_at_start and purchased_at_end), or null when not read. An API error here (403: a token without
  * expenses.card.readonly) is logged (`brex_declines_unreadable`, with the status) and read as not read: declines are a
  * side read, and the charges already read are still stored.
  */
@@ -169,9 +180,10 @@ async function readDeclines(ctx: CollectContext<BrexOptions>): Promise<BrexExpen
     return null;
   }
   const started = Date.now();
-  const query = { "expense_type[]": "CARD", "payment_status[]": "DECLINED", "expand[]": ["merchant", "payment"], purchased_at_start: `${ctx.window.from}T00:00:00` };
+  // The window end keeps a backfill chunk from reading on to today.
+  const query = { "expense_type[]": "CARD", "payment_status[]": "DECLINED", "expand[]": ["merchant", "payment"], purchased_at_start: `${ctx.window.from}T00:00:00`, purchased_at_end: `${ctx.window.to}T23:59:59.999` };
   try {
-    const expenses = await pages<BrexExpense>(ctx, "/v1/expenses", query);
+    const expenses = await pages<BrexExpense>(ctx, "/v1/expenses", query, pagesFor(ctx.window.from, ctx.window.to));
     ctx.log({ event: "brex_declines_read", from: ctx.window.from, to: ctx.window.to, expenses: expenses.length, ms: Date.now() - started });
     return expenses;
   } catch (e) {
@@ -203,18 +215,53 @@ async function readUsers(ctx: CollectContext<BrexOptions>): Promise<BrexUser[]> 
 /** Raw record kinds (raw store): transactions by id on their posted day, declined expenses by id, cards and users by id. */
 export const BREX_KINDS = { transaction: "brex.transaction", expense: "brex.expense", card: "brex.card", user: "brex.user" } as const;
 
-/** The vendor read: cards, users, settled card transactions and declined expenses since the window start. No rule applies here. */
-async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput> {
-  const started = Date.now();
+/** One read of cards, users and card transactions from `from` to today, shared by the ranges of a collect (readCache). */
+interface BrexShared {
+  from: string;
+  cards: BrexCard[];
+  users: BrexUser[];
+  txs: BrexTransaction[];
+}
+
+const txDay = (t: BrexTransaction) => t.posted_at_date?.slice(0, 10) ?? t.initiated_at_date?.slice(0, 10) ?? null;
+
+/**
+ * Cards, users and card transactions posted from the window start to today. Brex takes no end date here, so the
+ * collect's ranges of one read (oldest first, CollectContext.readCache) share the first range's read instead of each
+ * reading on to today again.
+ */
+async function readShared(ctx: CollectContext<BrexOptions>): Promise<BrexShared> {
+  const key = `brex.read\u0000${ctx.id}\u0000${ctx.now.getTime()}`;
+  const held = ctx.readCache?.get(key) as BrexShared | undefined;
+  if (held && held.from <= ctx.window.from) return held;
   const cards = await pages<BrexCard>(ctx, "/v2/cards", {});
   const users = await readUsers(ctx);
   // Brex rejects a zone suffix on posted_at_start (HTTP 400); a bare date-time is accepted.
-  const txs = await pages<BrexTransaction>(ctx, "/v2/transactions/card/primary", { posted_at_start: `${ctx.window.from}T00:00:00` });
+  const txs = await pages<BrexTransaction>(ctx, "/v2/transactions/card/primary", { posted_at_start: `${ctx.window.from}T00:00:00` }, pagesFor(ctx.window.from, isoDay(ctx.now)));
+  const read = { from: ctx.window.from, cards, users, txs };
+  ctx.readCache?.set(key, read);
+  return read;
+}
+
+/**
+ * The vendor read: cards, users, settled card transactions posted in the window, and declined expenses purchased in it.
+ * Transactions after a backfill chunk's end are left to the range that holds them (one with no day is kept). No rule applies here.
+ */
+async function fetchBrex(ctx: CollectContext<BrexOptions>): Promise<FetchOutput> {
+  const started = Date.now();
+  const { cards, users, txs: read } = await readShared(ctx);
+  // A range that ends before yesterday (a backfill chunk) leaves later days to the range that holds them; the last range
+  // keeps everything read, as Brex dates a posting in UTC.
+  const upTo = ctx.window.to < addDays(isoDay(ctx.now), -1) ? ctx.window.to : null;
+  const txs = read.filter((t) => {
+    const d = txDay(t);
+    return d == null || (d >= ctx.window.from && (upTo == null || d <= upTo));
+  });
   const expenses = await readDeclines(ctx);
   const records = [
     ...entityRecords(BREX_KINDS.card, cards, (c) => c.id),
     ...entityRecords(BREX_KINDS.user, users, (u) => u.id),
-    ...entityRecords(BREX_KINDS.transaction, txs, (t) => t.id, (t) => t.posted_at_date?.slice(0, 10) ?? t.initiated_at_date?.slice(0, 10) ?? null),
+    ...entityRecords(BREX_KINDS.transaction, txs, (t) => t.id, txDay),
     ...entityRecords(BREX_KINDS.expense, expenses ?? [], (e) => e.id, (e) => (e.purchased_at ?? e.updated_at)?.slice(0, 10) ?? null),
   ];
   const complete: string[] = [BREX_KINDS.transaction, ...(expenses ? [BREX_KINDS.expense] : [])];
@@ -283,6 +330,8 @@ export const brex: Connector<BrexOptions> = spendSource<BrexOptions>({
     everyHours: 1,
     settleDays: 3,
     rereadDays: 10,
+    // https://developer.brex.com/openapi/transactions_api/ : posted_at_start only, no documented history limit.
+    history: historyCap("Brex documents no history limit for card transactions"),
     // Card charges post up to ~10 days after the swipe (pending -> posted).
     lookback: { days: 10 },
     // 1: per-charge card rows (card_charge) for the "paying an account we can't see" check; stored history is rebuilt once.

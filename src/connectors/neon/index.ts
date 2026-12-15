@@ -6,6 +6,7 @@ import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from ".
 import { readSpans } from "../read-loop.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { vendorHistory } from "../history.ts";
 
 /**
  * Neon consumption per project, from the consumption API (neon.com/docs/guides/consumption-metrics), read only:
@@ -314,8 +315,9 @@ export const neon: Connector<NeonOptions> = {
     rereadDays: 2,
     // Usage updates about every 15 minutes; a day is final the day after.
     lookback: { days: 2 },
-    // Monthly granularity reaches back to the 1st of the month 11 months ago; the connector clips to it.
-    historyDays: 365,
+    // https://api-docs.neon.tech/reference/getconsumptionhistoryperprojectv2 : monthly granularity reaches back to the
+    // 1st of the month 11 months ago; the connector clips to it.
+    history: vendorHistory(365),
     onePerType: true,
   },
   options: optionsSchema as Connector<NeonOptions>["options"],

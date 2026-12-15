@@ -9,6 +9,7 @@ import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * Google Cloud cost from the Cloud Billing detailed usage cost export in BigQuery
@@ -234,6 +235,9 @@ export const gcpBilling: Connector<GcpOptions> = {
     everyHours: 6,
     settleDays: 3,
     rereadDays: 7,
+    // https://cloud.google.com/billing/docs/how-to/export-data-bigquery : the export holds data from when it was
+    // enabled; there is no API limit.
+    history: historyCap("the BigQuery billing export holds only what it has exported since it was enabled"),
     lookback: { days: 3, monthClose: 5 },
     onePerType: true,
     // No `payments`: Google charges the card when spend crosses a threshold as well as monthly, so card charges do not

@@ -5,6 +5,8 @@ import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { entityRecords, payloads } from "../raw.ts";
 import { spendSource, spendSourceOptions, type LedgerCard, type LedgerCharge, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
 import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
+import { daysBetween } from "../../time.ts";
 
 /**
  * Mercury: an EXPERIMENTAL SpendSource adapter (spend-source/index.ts holds every rule). It reads cards, users and card
@@ -30,7 +32,14 @@ const SOURCE = "mercury";
 const HOSTS = { production: "https://api.mercury.com/api/v1", sandbox: "https://api-sandbox.mercury.com/api/v1" } as const;
 /** Every list endpoint allows up to 1000 a page. */
 const PAGE_SIZE = 1000;
+/** Pages of the card and user lists, and the least the transactions read may read. */
 const MAX_PAGES = 100;
+/**
+ * Pages (1000 rows each) per day of the window the transactions read may read: its page cap is this times the days,
+ * so a long backfill gets room in proportion instead of failing at a fixed cap. Past the cap the read fails loudly
+ * (`page_cap_hit`), never storing part of it.
+ */
+const PAGES_PER_DAY = 1;
 
 /** The common spend source options, card_owners keyed by last four or Mercury user id, the token and the environment. */
 export interface MercuryOptions extends SpendSourceOptions {
@@ -166,7 +175,7 @@ export function normalizeMercury(records: RawRecord[]): LedgerRead {
 }
 
 /** Every page of a Mercury list: `field` holds the items, `page.nextPage` the id to start after (none on the last page). */
-function pages<T>(client: VendorClient, path: string, field: string, query: Record<string, string>): Promise<T[]> {
+function pages<T>(client: VendorClient, path: string, field: string, query: Record<string, string>, maxPages?: number): Promise<T[]> {
   return client.pages<T, string>(path, async (cursor) => {
     const q = new URLSearchParams({ ...query, limit: String(PAGE_SIZE), ...(cursor ? { start_after: cursor } : {}) });
     const body = await client.get(`${path}?${q}`, { path });
@@ -175,7 +184,7 @@ function pages<T>(client: VendorClient, path: string, field: string, query: Reco
     if (page != null && typeof page !== "object") throw unexpectedShape(SOURCE, path);
     const next = (page as { nextPage?: unknown } | null)?.nextPage;
     return { items, next: typeof next === "string" && next && items.length ? next : null };
-  });
+  }, maxPages);
 }
 
 /**
@@ -209,7 +218,7 @@ async function fetchMercury(ctx: CollectContext<MercuryOptions>): Promise<FetchO
   const client = vendorClient({ source: SOURCE, base: HOSTS[ctx.options.auth.environment], headers: { ...bearer(token), Accept: "application/json" }, fetchImpl: ctx.fetchImpl, log: ctx.log, maxPages: MAX_PAGES });
   const cards = await pages<MercuryCard>(client, "/cards", "cards", {});
   const users = await readUsers(ctx, client);
-  const txs = await pages<MercuryTransaction>(client, "/transactions", "transactions", { postedStart: ctx.window.from, postedEnd: `${ctx.window.to}T23:59:59.999Z` });
+  const txs = await pages<MercuryTransaction>(client, "/transactions", "transactions", { postedStart: ctx.window.from, postedEnd: `${ctx.window.to}T23:59:59.999Z` }, Math.max(MAX_PAGES, Math.ceil(PAGES_PER_DAY * (daysBetween(ctx.window.from, ctx.window.to) + 1))));
   const dayOf = (t: MercuryTransaction) => (t.postedAt ?? t.createdAt)?.slice(0, 10) ?? null;
   const records = [
     ...entityRecords(MERCURY_KINDS.card, cards, (c) => c.id),
@@ -238,6 +247,8 @@ export const mercury: Connector<MercuryOptions> = spendSource<MercuryOptions>({
     everyHours: 1,
     settleDays: 3,
     rereadDays: 10,
+    // https://docs.mercury.com/reference/listtransactions : postedStart/postedEnd, no documented history limit.
+    history: historyCap("Mercury documents no history limit for transactions"),
     // Card charges post a few days after the swipe (pending -> posted), as on Brex.
     lookback: { days: 10 },
     experimental: "the Mercury spend source is experimental and needs testers: no real Mercury account has been read through it yet (docs/connectors.md)",

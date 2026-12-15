@@ -8,6 +8,7 @@ import { parseAmount } from "../money.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FetchOutput, type RawRecord } from "../types.ts";
+import { vendorHistory } from "../history.ts";
 
 /**
  * Azure cost from the Cost Management Query API (learn.microsoft.com/rest/api/cost-management/query/usage), read by a
@@ -194,6 +195,9 @@ export const azureCost: Connector<AzureOptions> = {
     everyHours: 6,
     settleDays: 3,
     rereadDays: 7,
+    // https://learn.microsoft.com/azure/cost-management-billing/costs/understand-cost-mgt-data : cost data is available
+    // for the last 13 months (older needs the Exports API).
+    history: vendorHistory(390),
     lookback: { days: 3, monthClose: 5 },
     onePerType: true,
   },

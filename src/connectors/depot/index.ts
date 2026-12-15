@@ -7,6 +7,7 @@ import { parseAmount } from "../money.ts";
 import { append, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
 import { readSpans, sideKind } from "../read-loop.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 const API = "https://api.depot.dev/depot.core.v1.UsageAnalyticsService";
 const SOURCE = "depot";
@@ -283,6 +284,8 @@ export const depot: Connector<DepotOptions> = {
     everyHours: 1,
     settleDays: 2,
     rereadDays: 7,
+    // https://depot.dev/docs/api/overview : the usage analytics API documents no history limit.
+    history: historyCap("Depot documents no history limit for usage"),
     // Job and build usage settles in ~2 days. The usage series (the plan's allowances) is read from the month's 1st every time,
     // so the month is restated until it closes without re-reading each day's jobs.
     lookback: { days: 2 },

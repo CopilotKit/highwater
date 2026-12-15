@@ -6,6 +6,7 @@ import { derived, distinct, fact, FactRows, isDay, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * LangSmith usage per day, workspace and project, from the granular usage API
@@ -213,6 +214,8 @@ export const langsmith: Connector<LangsmithOptions> = {
         everyHours: 6,
         settleDays: 2,
         rereadDays: 3,
+    // https://api.smith.langchain.com/redoc : granular usage states no history limit.
+    history: historyCap("LangSmith documents no history limit for granular usage"),
         // The monthly allowance is taken from the month's 1st: every read starts at the 1st, and the previous month
         // is re-read until the 3rd of the next.
         lookback: { days: 3, monthClose: 3 },

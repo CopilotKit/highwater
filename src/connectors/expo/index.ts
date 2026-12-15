@@ -7,6 +7,7 @@ import { fromCents } from "../money.ts";
 import { append, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { clipToSpan, readSpans, type Span } from "../read-loop.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { vendorHistory } from "../history.ts";
 
 /**
  * Expo (EAS) spend per project and type for one Expo organization, from the GraphQL API (robot token, Viewer role):
@@ -29,7 +30,7 @@ const BUILD_PAGE = 50;
 /** Billing periods walked back from the window's end at most (a year and a bit). */
 const MAX_PERIODS = 14;
 /**
- * Days back a read may start (describe.historyDays): the collector clips an older backfill_from to this, with a logged
+ * Days back a read may start (describe.history, a vendor limit): the collector clips an older backfill_from to this, with a logged
  * warning, instead of the period walk failing at MAX_PERIODS. A year of monthly periods is at most 13 of them.
  */
 const HISTORY_DAYS = 365;
@@ -285,7 +286,8 @@ export const expo: Connector<ExpoOptions> = {
     settleDays: 1,
     rereadDays: 3,
     lookback: { days: 3 },
-    historyDays: HISTORY_DAYS,
+    // https://docs.expo.dev/eas/ : billing periods are read one by one (MAX_PERIODS), so a read never starts earlier.
+    history: vendorHistory(HISTORY_DAYS),
     onePerType: true,
   },
   options: optionsSchema as Connector<ExpoOptions>["options"],

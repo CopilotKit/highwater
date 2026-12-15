@@ -41,9 +41,10 @@ Do not tell the person to run `npx highwater` from a clone. The package is priva
 
 ### Backfill and history
 
-- On a fresh database, the first read starts at `collect.backfill_from` (a `YYYY-MM-DD` date) or, if that is not set, `collect.backfill_days` ago. The default is 90 days (`src/config/index.ts`, `src/spend/run.ts`, `src/spend/windows.ts`).
+- The first read of a connector (nothing of it stored yet) starts at `collect.backfill_from`: a `YYYY-MM-DD` date, or `max`, which reads back to that connector's history limit (`describe.history`). With `collect.backfill_days` and no `backfill_from`, it starts that many days ago. With neither set, the default is `max` (`src/config/index.ts`, `src/spend/run.ts`, `src/spend/windows.ts` `initialFrom`). Later runs stay incremental.
+- A long read goes in chunks of 3 calendar months, oldest first (`chunkRanges`). Each chunk is stored as it is read. If the read fails, the chunks already stored are derived (`source_read_partial`), and the next run reads on from their high-water mark: it does not start again. Raw records and facts are upserts by key, so a re-run adds no rows.
 - `collect --backfill-from YYYY-MM-DD` later fills only the days from that date that no read has covered (`src/cli.ts`).
-- Some vendors serve only limited history (`describe.historyDays`): `aws-cost-explorer` 420 days, `openai` 364, `anthropic` 364, `neon` 365, `expo` 365. An older start is clipped to that limit and logged as `fetch_history_clipped` (`src/spend/run.ts`).
+- Every connector declares `describe.history` (`src/connectors/types.ts`), with the vendor doc it rests on in a comment. `vendor`: the API serves no older days, so every read is clipped to it, an explicit date too, and logged as `fetch_history_clipped`: `aws-cost-explorer` 420 days, `datadog` 420, `azure-cost` 390, `openai` 364, `anthropic` 364, `neon` 365, `expo` 365, `plaid` 730. `cap`: no documented limit, so `max` reads `HISTORY_CAP_DAYS` (730 days, `src/connectors/history.ts`) and an explicit date may go further: `brex`, `mercury`, `ramp`, `cloudflare`, `depot`, `gcp-billing`, `github`, `langsmith`, `openrouter`, `posthog`, `railway`, `vercel`. `billing-mail` is capped at 30 days (its mail query decides what is read) and `claude-code` at 0 (a push source).
 
 ### Deploy
 
@@ -84,10 +85,11 @@ A deployment has three parts: one image that runs two roles, and a database (`RE
 
 `compose.yaml` runs Postgres, the migrations, the collector and the dashboard on one machine (`README.md` "Run with Docker Compose"). It does not run the AI key runway monitor: run it with `docker compose run --rm --no-deps web runway`, on a host cron schedule if the person wants one.
 
-1. `cp .env.example .env` and fill in the connectors' credentials. Set `HIGHWATER_CONFIG=./config/highwater.yaml`.
-2. `cp config/highwater.example.yaml config/highwater.yaml`, enable the connectors, and delete the `web:` block (local mode refuses a `web.public_url` that is not localhost).
-3. `docker compose up -d`, then open `http://localhost:8080`. The dashboard is in local mode (below): no sign-in.
-4. For a shared or hosted install: `HIGHWATER_LOCAL=0` in `.env`, a `web.auth` block, and a Google OAuth client with redirect URI `<public_url>/auth/callback` (`README.md` "For a shared or hosted install", `docs/deploy.md`).
+1. `cp .env.example .env`
+2. `cp config/highwater.example.yaml config/highwater.yaml`
+3. `docker compose up -d`, then open `http://localhost:8080`. The dashboard is in local mode (below): no sign-in. These three steps need no edits: `.env.example` names `./config/highwater.yaml`, and the example config's `web:` block is commented out (local mode refuses a `web.public_url` that is not localhost).
+4. To read spend: enable the connectors in `config/highwater.yaml`, put their credentials in `.env`, and run `docker compose up -d` again.
+5. For a shared or hosted install: `HIGHWATER_LOCAL=0` in `.env`, a `web.auth` block, and a Google OAuth client with redirect URI `<public_url>/auth/callback` (`README.md` "For a shared or hosted install", `docs/deploy.md`).
 
 | Service | What it runs |
 |---|---|
@@ -97,7 +99,7 @@ A deployment has three parts: one image that runs two roles, and a database (`RE
 | `web` | `web` on `127.0.0.1:${HIGHWATER_PORT:-8080}`; its container health check is `/livez` |
 
 - Compose sets `DATABASE_URL` to its own Postgres (`POSTGRES_PASSWORD`, default `highwater`, URL-safe characters only); the `.env` value is ignored. `./config` is mounted read-only at `/app/config`, so the relative `HIGHWATER_CONFIG` resolves the same inside the container.
-- Image: `ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.2}`: pinned to the current release, and each release pull request moves it (`CONTRIBUTING.md` "Releasing"); local mode needs 0.9.2 or later. Build from the checkout instead: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- Image: `ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.3}`: pinned to the current release, and each release pull request moves it (`CONTRIBUTING.md` "Releasing"); local mode needs 0.9.2 or later. Build from the checkout instead: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 - `web` runs in local mode: `HIGHWATER_LOCAL: ${HIGHWATER_LOCAL:-1}`, `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1"` (true because `ports:` publishes on `127.0.0.1` only) and `NODE_ENV: development` (the image sets `production`, which local mode refuses). See "Local mode" in section 4.
 - `/healthz` is 503 until each enabled source has a good read. One database login serves every role; for a shared deployment use `docs/deploy.md` "Database logins".
 - Stop: `docker compose down`. Delete the database too: `docker compose down -v`.

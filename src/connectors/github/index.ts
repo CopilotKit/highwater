@@ -11,6 +11,7 @@ import { datedRows, fact, FactMerger, isDay } from "../facts.ts";
 import { append, bucketRecords, bucketRows, groupBy, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 const API = "https://api.github.com";
 const SOURCE = "github";
@@ -213,6 +214,9 @@ export const github: Connector<GitHubOptions> = {
     everyHours: 1,
     settleDays: 2,
     rereadDays: 7,
+    // https://docs.github.com/en/rest/billing/usage : the org usage report states no history limit (other billing
+    // endpoints say the past 24 months).
+    history: historyCap("GitHub states no history limit for the org usage report"),
     // Billing lines can still change for 2 days.
     lookback: { days: 2 },
   },

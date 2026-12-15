@@ -7,6 +7,7 @@ import { fieldCursor, vendorClient, type VendorClient } from "../client.ts";
 import { entityRecords, payloads } from "../raw.ts";
 import { spendSource, spendSourceOptions, type LedgerCard, type LedgerCharge, type LedgerRead, type SpendSourceOptions } from "../spend-source/index.ts";
 import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
+import { vendorHistory } from "../history.ts";
 
 /**
  * Plaid: an EXPERIMENTAL SpendSource adapter (spend-source/index.ts holds every rule). It reads card transactions with
@@ -400,6 +401,9 @@ export const plaid: Connector<PlaidOptions> = spendSource<PlaidOptions>({
     everyHours: 6,
     settleDays: 3,
     rereadDays: 10,
+    // https://plaid.com/docs/api/products/transactions/ : "up to 24 months of historical transaction data"
+    // (days_requested is at most 730).
+    history: vendorHistory(730),
     // Card charges post a few days after the swipe (pending -> posted), as on Brex.
     lookback: { days: 10 },
     experimental: "the Plaid spend source is experimental and needs testers: no real Plaid account has been read through it yet (docs/connectors.md)",

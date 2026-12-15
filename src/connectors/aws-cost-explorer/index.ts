@@ -8,6 +8,7 @@ import { readSpans } from "../read-loop.ts";
 import { AmountCounter, parseAmount } from "../money.ts";
 import { append, bucketRecords, bucketRows, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FactKind, type FetchOutput, type RawRecord } from "../types.ts";
+import { vendorHistory } from "../history.ts";
 
 export interface AwsOptions {
   /** Service id the facts belong to. */
@@ -297,8 +298,9 @@ export const awsCostExplorer: Connector<AwsOptions> = {
     rereadDays: 7,
     // Days revise for ~3 days, and Cost Explorer restates the month to date until the month closes (by the 5th).
     lookback: { days: 3, monthClose: 5 },
-    // Daily data for the last 14 months by default (docs.aws.amazon.com cost-management, ce-services-hourly; 2023-11 launch).
-    historyDays: 420,
+    // https://docs.aws.amazon.com/cost-management/latest/userguide/ce-what-is.html : daily data for the last 14 months
+    // by default (multi-year data is monthly only).
+    history: vendorHistory(420),
   },
   options: optionsSchema,
   serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),

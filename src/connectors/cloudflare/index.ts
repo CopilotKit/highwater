@@ -7,6 +7,7 @@ import { focusDay, focusFacts, type FocusRow } from "../focus.ts";
 import { clipToSpan, readSpans, sideKind } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * Cloudflare dollars per zone and service for one account, from the account billing API (token: Billing Read and the
@@ -199,6 +200,9 @@ export const cloudflare: Connector<CloudflareOptions> = {
     everyHours: 6,
     settleDays: 1,
     rereadDays: 3,
+    // https://developers.cloudflare.com/api/resources/accounts/ : billing history has no date filter; billable usage
+    // reads 31 days a request, with no documented history limit.
+    history: historyCap("Cloudflare documents no history limit for billable usage"),
     lookback: { days: 3 },
     onePerType: true,
   },

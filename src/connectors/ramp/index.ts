@@ -6,6 +6,7 @@ import { bearer, oauthToken, vendorClient, type VendorClient } from "../client.t
 import { entityRecords, payloads } from "../raw.ts";
 import { spendSource, spendSourceOptions, type LedgerCard, type LedgerCharge, type LedgerDecline, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
 import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * Ramp: a SpendSource adapter (spend-source/index.ts holds the card rules, reviewed and personal-looking charges, the
@@ -412,6 +413,8 @@ export const ramp: Connector<RampOptions> = spendSource<RampOptions>({
     everyHours: 1,
     settleDays: 3,
     rereadDays: 10,
+    // https://docs.ramp.com/developer-api/v1/api/transactions : from_date/to_date, no documented history limit.
+    history: historyCap("Ramp documents no history limit for transactions"),
     // Card charges settle days after the swipe (pending -> cleared).
     lookback: { days: 10 },
     experimental: "the Ramp spend source is experimental and needs testers: no real Ramp account has been read through it yet (docs/connectors.md)",

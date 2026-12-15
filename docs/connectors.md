@@ -14,7 +14,7 @@ The adapter (your connector) implements only the vendor-specific parts:
 
 | Member | What you write |
 |---|---|
-| `describe` | type, vendor, name, category, cost type, contributor kinds, `credentials`, `everyHours`, `settleDays`, `rereadDays`, `lookback`, `historyDays` |
+| `describe` | type, vendor, name, category, cost type, contributor kinds, `credentials`, `everyHours`, `settleDays`, `rereadDays`, `lookback`, `history` (a `vendor` limit, or a `cap` with why; cite the vendor doc) |
 | `options` | the config schema of your block (`config/schema.ts`) |
 | `fetch(ctx)` | the vendor read for `ctx.window` -> `{ records, complete, unreadable }`. No rules here. |
 | `derive(records, ctx)` | raw records -> facts. Pure: no vendor call. Every rule lives here, so a rule change is a `rederive`. |
@@ -217,7 +217,7 @@ mercury-cards:
 - `MERCURY_API_TOKEN`: a **Read Only** API token from the Mercury dashboard (Settings, API tokens), with its `secret-token:` prefix. A Read Only token needs no IP allow list. It is sent as `Authorization: Bearer`, never logged. Errors carry only the path and the HTTP status. Mercury deletes a token that is not used for 45 days; an hourly read keeps it alive.
 - `environment`: `production` (`https://api.mercury.com`, the default) or `sandbox` (`https://api-sandbox.mercury.com`, with a token made in the Mercury sandbox).
 
-What it reads, each read: `GET /api/v1/cards`, `GET /api/v1/users` and `GET /api/v1/transactions?postedStart=<window start>&postedEnd=<window end>T23:59:59.999Z`, all paged with `limit=1000` and `start_after=<page.nextPage>`. A 401, 403 or any other error on cards or transactions fails the read, and nothing is stored. Users are a side read, as on Brex: an HTTP 403, 404 or 5xx there is logged (`mercury_users_unreadable`, with the status), and holders then come from `card_owners`. Any other error on users fails the read: a 401, another 4xx, a network failure, a changed response shape, or more pages than the page cap. The window end (`postedEnd`, the last instant of the window's last UTC day) keeps a backfill range from reading on to today and reaching the page cap.
+What it reads, each read: `GET /api/v1/cards`, `GET /api/v1/users` and `GET /api/v1/transactions?postedStart=<window start>&postedEnd=<window end>T23:59:59.999Z`, all paged with `limit=1000` and `start_after=<page.nextPage>`. A 401, 403 or any other error on cards or transactions fails the read, and nothing is stored. Users are a side read, as on Brex: an HTTP 403, 404 or 5xx there is logged (`mercury_users_unreadable`, with the status), and holders then come from `card_owners`. Any other error on users fails the read: a 401, another 4xx, a network failure, a changed response shape, or more pages than the page cap. The window end (`postedEnd`, the last instant of the window's last UTC day) keeps a backfill range from reading on to today. The transactions page cap is 1 page of 1000 for each day of the window (at least 100), so a long backfill is not refused for its size; past it the read fails (`page_cap_hit`).
 
 How Mercury maps onto the ledger:
 

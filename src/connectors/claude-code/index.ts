@@ -5,6 +5,7 @@ import { payloads } from "../raw.ts";
 import { emptyOutput, type CollectOutput, type Connector, type DeriveContext, type PushState, type RawRecord, type ReceiveContext } from "../types.ts";
 import { decodeJson, decodeProtobuf, OtlpDecodeError, requestCounts, type MetricsRequest } from "./otlp.ts";
 import { cumulativeKeys, toDelta, usageOf, type DeltaStats, type SeriesState } from "./usage.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * Claude Code usage, pushed by Claude Code itself over OpenTelemetry (OTLP/HTTP metrics, http/json or http/protobuf) to
@@ -100,6 +101,8 @@ export const claudeCode: Connector<ClaudeCodeOptions> = {
     everyHours: 1,
     settleDays: 0,
     rereadDays: 0,
+    // https://code.claude.com/docs/en/monitoring-usage : a push source (OTLP); nothing is read back from a vendor.
+    history: historyCap("push source: Claude Code sends its usage; there is no history to read", 0),
   },
   options: object({
     max_body_bytes: number({ default: 1_048_576, min: 1024, max: 16_777_216 }),

@@ -3,6 +3,7 @@ import type { Connector } from "../types.ts";
 import { aiOptions, type AiLimits } from "../ai-limits.ts";
 import { collectOpenAI } from "./monitor.ts";
 import { collectOpenAISpend, deriveOpenAISpend, fetchOpenAISpend } from "./spend.ts";
+import { vendorHistory } from "../history.ts";
 
 const DEFAULT_SERVICE = "openai";
 
@@ -34,8 +35,9 @@ export const openai: Connector<OpenAIOptions> = {
     settleDays: 2,
     rereadDays: 7,
     lookback: { days: 2 },
-    // "Usage and cost data are available for the past year" (the costs API's HTTP 400 for older start_time).
-    historyDays: 364,
+    // https://platform.openai.com/docs/api-reference/usage/costs : "Usage and cost data are available for the past year"
+    // (the costs API's HTTP 400 for an older start_time).
+    history: vendorHistory(364),
     onePerType: true,
   },
   options: optionsSchema as Connector<OpenAIOptions>["options"],

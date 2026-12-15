@@ -7,6 +7,7 @@ import { AmountCounter } from "../money.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { vendorHistory } from "../history.ts";
 
 /**
  * Datadog cost per product from the Usage Metering API (docs.datadoghq.com/api/latest/usage-metering), read only
@@ -243,6 +244,9 @@ export const datadog: Connector<DatadogOptions> = {
     settleDays: 3,
     // Re-read the whole estimated range (this and last month) so every day's difference uses the latest totals.
     rereadDays: 62,
+    // https://docs.datadoghq.com/api/latest/usage-metering/ : usage data "is retained for 15 months"; a month's margin
+    // keeps the oldest month read whole.
+    history: vendorHistory(420),
     // Estimated cost is restated through the month; the previous month settles by mid-month (historical cost).
     lookback: { days: 3, monthClose: 15 },
     onePerType: true,

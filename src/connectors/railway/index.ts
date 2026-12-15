@@ -7,6 +7,7 @@ import { graphql } from "../graphql.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * Railway resource usage per project, service and environment, from the public GraphQL API (read queries only):
@@ -281,6 +282,8 @@ export const railway: Connector<RailwayOptions> = {
     everyHours: 6,
     settleDays: 1,
     rereadDays: 2,
+    // https://docs.railway.com/reference/public-api : usage by date range, no documented history limit.
+    history: historyCap("Railway documents no history limit for usage"),
     // Usage is metered by the minute; a UTC day is final the day after.
     lookback: { days: 2 },
     onePerType: true,

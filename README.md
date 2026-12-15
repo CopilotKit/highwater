@@ -119,15 +119,12 @@ One command runs Postgres, the migrations, the hourly collector and the dashboar
 
 ```sh
 git clone https://github.com/CopilotKit/highwater && cd highwater
-cp .env.example .env                                     # fill in your connectors' credentials
-cp config/highwater.example.yaml config/highwater.yaml   # then edit it (see below)
-docker compose up -d                                     # then open http://localhost:8080
+cp .env.example .env
+cp config/highwater.example.yaml config/highwater.yaml
+docker compose up -d
 ```
 
-Before you start:
-
-- In `.env`, set `HIGHWATER_CONFIG=./config/highwater.yaml` (the example names the example config).
-- In `config/highwater.yaml`, enable your connectors and delete the `web:` block at the end. The example's `web.public_url` is a hosted address, and local mode refuses to start with one.
+Then open http://localhost:8080. It runs as is, with no edits. To read your spend, enable your connectors in `config/highwater.yaml`, put their credentials in `.env`, and run `docker compose up -d` again.
 
 The dashboard runs in **local mode**: no sign-in, for you on this machine only. Every page shows a "Local mode: no sign-in" banner. You are `local@localhost`, an admin, so you see the `[admin]` parts too (personal-looking charges, the Excluded row). Local mode is safe by construction:
 
@@ -145,14 +142,14 @@ The dashboard runs in **local mode**: no sign-in, for you on this machine only. 
 
 - Not included: the AI key runway monitor. Run it once with `docker compose run --rm --no-deps web runway`, and schedule that line with cron if you use it.
 - Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. To change the local database password, set `POSTGRES_PASSWORD` in `.env` before the first start. It goes into a URL, so use only letters, digits and `- . _ ~` (`openssl rand -hex 24`).
-- The image is `ghcr.io/copilotkit/highwater:0.9.2`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- The image is `ghcr.io/copilotkit/highwater:0.9.3`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 - `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
 - Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm --no-deps web config check`.
 - Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.
 
 #### For a shared or hosted install: Google sign-in
 
-To sign in with Google instead, set `HIGHWATER_LOCAL=0` in `.env`, and add a `web` block to the config:
+To sign in with Google instead, set `HIGHWATER_LOCAL=0` in `.env`, and add a `web` block to the config (the example config has one, commented out, at the end):
 
 ```yaml
 web:
@@ -206,7 +203,7 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `version` | Required, must be `1` |
 | `org` | Name, time zone, currency |
 | `storage` | The env var that holds the Postgres URL |
-| `collect` | First day (or number of days) to backfill, accounts to exclude by name |
+| `collect` | How far back a first read goes: `backfill_from` (a date, or `max`: each connector's history limit, the default) or `backfill_days`; accounts to exclude by name |
 | `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options |
 | `services` | What you pay for: name, vendor, category, cost type, owner, primary connector, which contributor kinds to check |
 | `taxonomy` | Extra service categories and their groups |

@@ -6,6 +6,7 @@ import { focusDay, focusFacts, type FocusRow } from "../focus.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * Vercel usage and billing per project and product, from the billing charges API (FOCUS v1.3), read only:
@@ -160,6 +161,9 @@ export const vercel: Connector<VercelOptions> = {
     everyHours: 6,
     settleDays: 2,
     rereadDays: 3,
+    // https://vercel.com/docs/rest-api/reference/endpoints/billing : at most a year per request, no documented
+    // history limit.
+    history: historyCap("Vercel documents no history limit for billing charges"),
     // Usage for a day can still land a day or two later.
     lookback: { days: 3 },
     onePerType: true,

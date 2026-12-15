@@ -11,8 +11,9 @@ storage:
   database_url_env: DATABASE_URL
 
 collect:
-  # First vendor day to read on a fresh database (backfill).
-  backfill_from: 2026-10-01
+  # How far back each connector's first read goes: max (the default) reads all the history the vendor serves, or
+  # two years where the vendor states no limit. A date (YYYY-MM-DD), or backfill_days: N, reads less.
+  backfill_from: max
 
 connectors:
   github-main:
@@ -116,18 +117,20 @@ outputs:
   digest: { time: "08:00" }
   heartbeat: { url_env: HEARTBEAT_URL }
 
-# The web UI. Without web.auth, `highwater web` listens on 127.0.0.1 only and serves /livez and /healthz only.
-web:
-  public_url: https://spend.example.com
-  auth:
-    provider: google                  # OpenID Connect: authorization code + PKCE, state and nonce
-    allowed_domains: [example.com]    # required; the ID token's hosted-domain (hd) claim must be one of these
-    client_id_env: OIDC_CLIENT_ID
-    client_secret_env: OIDC_CLIENT_SECRET
-    session_secret_env: WEB_SESSION_SECRET   # at least 32 characters
-    authorized_users: [ada@example.com, grace@example.com]   # SSO authenticates; only these get in (exact email)
-    authorized_admins: [ada@example.com]     # of those, who also sees the admin-only parts (personal charges, Excluded)
-    session_hours: 12
-  # Optional: the env var with the review login (docs/deploy.md). With it, admins get an [X] ("Mark as company") on
-  # each personal-looking charge. The config's reviewed_charges win over a click.
-  # review_database_url_env: REVIEW_DATABASE_URL
+# The web UI, for a shared or hosted install with Google sign-in (README "For a shared or hosted install"). Leave it
+# commented out for Docker Compose: local mode (HIGHWATER_LOCAL=1) needs no sign-in and refuses a public_url not on
+# this machine. Without web.auth, `highwater web` listens on 127.0.0.1 only and serves /livez and /healthz only.
+# web:
+#   public_url: https://spend.example.com
+#   auth:
+#     provider: google                  # OpenID Connect: authorization code + PKCE, state and nonce
+#     allowed_domains: [example.com]    # required; the ID token's hosted-domain (hd) claim must be one of these
+#     client_id_env: OIDC_CLIENT_ID
+#     client_secret_env: OIDC_CLIENT_SECRET
+#     session_secret_env: WEB_SESSION_SECRET   # at least 32 characters
+#     authorized_users: [ada@example.com, grace@example.com]   # SSO authenticates; only these get in (exact email)
+#     authorized_admins: [ada@example.com]     # of those, who also sees the admin-only parts (personal charges, Excluded)
+#     session_hours: 12
+#   # Optional: the env var with the review login (docs/deploy.md). With it, admins get an [X] ("Mark as company") on
+#   # each personal-looking charge. The config's reviewed_charges win over a click.
+#   # review_database_url_env: REVIEW_DATABASE_URL

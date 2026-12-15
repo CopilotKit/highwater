@@ -203,7 +203,7 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `version` | Required, must be `1` |
 | `org` | Name, time zone, currency |
 | `storage` | The env var that holds the Postgres URL |
-| `collect` | First day (or number of days) to backfill, accounts to exclude by name |
+| `collect` | How far back a first read goes: `backfill_from` (a date, or `max`: each connector's history limit, the default) or `backfill_days`; accounts to exclude by name |
 | `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options |
 | `services` | What you pay for: name, vendor, category, cost type, owner, primary connector, which contributor kinds to check |
 | `taxonomy` | Extra service categories and their groups |

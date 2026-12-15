@@ -158,7 +158,7 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `plaid_item_failed` | One Plaid Item failed alone (it needs re-login: Plaid Link update mode); the other Items are read, and the read removes nothing stored | `connector`, `item`, `items`, `error`, `name`, `code`, `note`, `ms` |
 | `plaid_unknown_account` | Plaid transactions on an account Plaid did not list: not read as card charges | `connector`, `transactions`, `note` |
 | `mercury_users_unreadable` | Mercury users could not be read (HTTP 403, 404 or 5xx): cardholders come from `card_owners` only | `status`, `reason`, `ms` |
-| `page_cap_hit` | A paged vendor list passed its page cap: the read fails so a partial read is not stored (Ramp transactions: raise `transaction_pages_per_day`) | `source`, `what`, `pages`, `items` or `option` |
+| `page_cap_hit` | A paged vendor list passed its page cap: the read fails so a partial read is not stored (Ramp transactions: raise `transaction_pages_per_day`; Brex and Mercury transaction caps grow with the days read) | `source`, `what`, `pages`, `items` or `option` |
 | `http_retry` | Before each retry of a vendor, Slack or Notion request (429, 5xx, network error) | `source`, `path` (a Slack post names the channel, never the webhook), `status`, `attempt`, `wait_ms` |
 | `window_zeroing_skipped` | A read was not complete (unreadable rows, or refused facts): stored facts in its window are kept, not zeroed | `connector`, `window`, `reason`, `unreadable` or `rejected` |
 | `facts_written` | Each batch of spend facts stored | `connector`, `rows`, `inserted`, `updated`, `revised`, `removed`, `outcome` (commit or rollback) |

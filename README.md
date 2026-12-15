@@ -109,7 +109,65 @@ With `web.auth`, every other route is behind one login gate:
 - **Admins:** `web.auth.authorized_admins` (each also an authorized user) see the admin-only parts: the Excluded row, personal-looking charges, and charge review. Everyone else never sees them. Admin does not imply access.
 - **Session:** an encrypted, HttpOnly, Secure, host-only cookie, 12 hours by default.
 
+**Local mode** (`HIGHWATER_LOCAL=1`, exactly `1`) replaces the sign-in for one person on their own machine: every request is `local@localhost`, an admin, and every page says so in a banner. It serves only requests whose socket peer is loopback, whose `Host` names this machine and that carry no proxy header (`src/auth/local.ts`), binds 127.0.0.1, and refuses to start under `NODE_ENV=production`, on a hosting platform, or with a `web.public_url` that is not localhost. Docker Compose uses it by default ("Run with Docker Compose" below).
+
 ## Quick start
+
+### Run with Docker Compose
+
+One command runs Postgres, the migrations, the hourly collector and the dashboard. You need Docker with Compose v2.
+
+```sh
+git clone https://github.com/CopilotKit/highwater && cd highwater
+cp .env.example .env                                     # fill in your connectors' credentials
+cp config/highwater.example.yaml config/highwater.yaml   # then edit it (see below)
+docker compose up -d                                     # then open http://localhost:8080
+```
+
+Before you start:
+
+- In `.env`, set `HIGHWATER_CONFIG=./config/highwater.yaml` (the example names the example config).
+- In `config/highwater.yaml`, enable your connectors and delete the `web:` block at the end. The example's `web.public_url` is a hosted address, and local mode refuses to start with one.
+
+The dashboard runs in **local mode**: no sign-in, for you on this machine only. Every page shows a "Local mode: no sign-in" banner. You are `local@localhost`, an admin, so you see the `[admin]` parts too (personal-looking charges, the Excluded row). Local mode is safe by construction:
+
+- It is on only when `HIGHWATER_LOCAL` is exactly `1`. `compose.yaml` sets it; any other value, or none, uses the config's sign-in (`web.auth`).
+- It serves only requests whose network peer is this machine and whose `Host` is `localhost`, `127.0.0.1` or `[::1]`, so a web page cannot reach it by pointing its own name at 127.0.0.1 (DNS rebinding). It refuses every request with a proxy header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`): do not put it behind nginx, Caddy, a tunnel or `tailscale serve`. Inside the container, the host's requests arrive from the container's default gateway, so compose publishes the port on the host's `127.0.0.1` only and sets `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1` to say so. Local mode then serves loopback and that one gateway address (read from `/proc/net/route` at start; none found, and it refuses to start), never another container or a LAN address. Do not change the `ports:` line of `web` to another address. On Docker Desktop and rootless Docker, traffic from your LAN to a port published beyond `127.0.0.1` also arrives from the gateway, so only the `Host` check stands between your LAN and the admin dashboard. A forwarder that adds no proxy header, such as `ssh -R` or `socat`, exposes it the same way: treat running one as deliberately exposing the dashboard.
+- It refuses to start under `NODE_ENV=production`, on a hosting platform (Railway, Kubernetes, Fly, Render, Heroku, Cloud Run, ECS, Lambda, Vercel, Azure App Service and Container Apps, Nomad, Koyeb), or with a `web.public_url` that is not `localhost`. It logs `web_local_mode` with a warning when it starts.
+- "Mark as company" (charge reviews) is off in local mode: a review records who decided.
+
+| Service | What it does |
+|---|---|
+| `postgres` | Postgres 18, data in the `pgdata` volume. Not published on the host |
+| `migrate` | `migrate` once, then exits. The collector and the dashboard start after it succeeds |
+| `collector` | `collect` every hour (`HIGHWATER_COLLECT_INTERVAL` seconds). A failed run is logged and tried again at the next interval |
+| `web` | The dashboard, `/livez` and `/healthz`, on `127.0.0.1:8080` only (`HIGHWATER_PORT`) |
+
+- Not included: the AI key runway monitor. Run it once with `docker compose run --rm --no-deps web runway`, and schedule that line with cron if you use it.
+- Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. To change the local database password, set `POSTGRES_PASSWORD` in `.env` before the first start. It goes into a URL, so use only letters, digits and `- . _ ~` (`openssl rand -hex 24`).
+- The image is `ghcr.io/copilotkit/highwater:main` until the next release, which pins its version (`HIGHWATER_VERSION` picks another tag; 0.9.1 has no local mode). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
+- Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm --no-deps web config check`.
+- Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.
+
+#### For a shared or hosted install: Google sign-in
+
+To sign in with Google instead, set `HIGHWATER_LOCAL=0` in `.env`, and add a `web` block to the config:
+
+```yaml
+web:
+  public_url: http://localhost:8080
+  auth:
+    provider: google
+    allowed_domains: [example.com]               # your Google Workspace domain
+    authorized_users: [you@example.com]          # who may sign in
+    authorized_admins: [you@example.com]         # who also sees the admin-only parts
+    cookie: { name: highwater_session, secure: false }   # plain http on localhost
+```
+
+Create a Google OAuth client (type "Web application") with the redirect URI `<public_url>/auth/callback`, and put its id and secret in `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` in `.env`. Set `WEB_SESSION_SECRET` to at least 32 random characters (`openssl rand -base64 48`). On a real host, use its https address as `public_url`, drop the `cookie` line, and follow [docs/deploy.md](docs/deploy.md): one database login per role, backups, going live.
+
+### Run from a clone
 
 You need Node.js 22.18 or later and Postgres 16 or later.
 

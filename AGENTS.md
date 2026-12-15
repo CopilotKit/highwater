@@ -72,13 +72,37 @@ A deployment has three parts: one image that runs two roles, and a database (`RE
 
 ### Sign-in, users and admins
 
-- `web` fails closed. Without `web.auth`, it listens on 127.0.0.1 only and serves only `/livez`, `/healthz` and the push endpoints of any enabled push source; every other path is 404 (`src/web.ts`, `README.md` "Access control").
+- `web` fails closed. Without `web.auth`, it listens on 127.0.0.1 only and serves only `/livez`, `/healthz` and the push endpoints of any enabled push source; every other path is 404 (`src/web.ts`, `README.md` "Access control"). The exception is local mode, `HIGHWATER_LOCAL=1`: the dashboard with no sign-in, for loopback peers only (section 4, "Local mode: the sign-in bypass").
 - Push endpoints (today only `claude-code`: `POST /otlp/v1/metrics`) never use `web.auth`, with or without it. Each is authenticated by its own ingest key: the sender sends `Authorization: Bearer <key>`, compared in constant time, else 401 (`src/receive.ts`). The key comes from the env var that `connectors.<id>.auth.key_env` names (default `HIGHWATER_OTLP_KEY`, at least 32 characters). A push source whose key or database login env var is not set answers 503 (`push_disabled`). Requests are rate-limited (`requests_per_minute`, default 600) and the body size is capped.
 - `web.auth`: Google OpenID Connect with PKCE. The ID token is verified (issuer, audience, signature against Google's JWKS) in `src/auth/oidc.ts`. The access rules are in `src/auth/policy.ts` (`denialFor`): `email_verified` must be true and the `hd` claim must be in `allowed_domains`. See `docs/reference.md` "Web login".
 - `web.auth.authorized_users` decides who gets in. `web.auth.authorized_admins` decides who also sees the admin-only parts. An admin must also be an authorized user (`src/auth/policy.ts`).
 - Register `<web.public_url>/auth/callback` as the redirect URI. Set the client id, client secret and session secret (at least 32 characters) env vars that `web.auth` names.
 
 ## 3. Run
+
+### One command: Docker Compose
+
+`compose.yaml` runs Postgres, the migrations, the collector and the dashboard on one machine (`README.md` "Run with Docker Compose"). It does not run the AI key runway monitor: run it with `docker compose run --rm --no-deps web runway`, on a host cron schedule if the person wants one.
+
+1. `cp .env.example .env` and fill in the connectors' credentials. Set `HIGHWATER_CONFIG=./config/highwater.yaml`.
+2. `cp config/highwater.example.yaml config/highwater.yaml`, enable the connectors, and delete the `web:` block (local mode refuses a `web.public_url` that is not localhost).
+3. `docker compose up -d`, then open `http://localhost:8080`. The dashboard is in local mode (below): no sign-in.
+4. For a shared or hosted install: `HIGHWATER_LOCAL=0` in `.env`, a `web.auth` block, and a Google OAuth client with redirect URI `<public_url>/auth/callback` (`README.md` "For a shared or hosted install", `docs/deploy.md`).
+
+| Service | What it runs |
+|---|---|
+| `postgres` | `postgres:18`, volume `pgdata`, not published on the host |
+| `migrate` | `migrate` once; `collector` and `web` wait until it exits 0 (`service_completed_successfully`) |
+| `collector` | `collect` in a loop, every `HIGHWATER_COLLECT_INTERVAL` seconds (default 3600) |
+| `web` | `web` on `127.0.0.1:${HIGHWATER_PORT:-8080}`; its container health check is `/livez` |
+
+- Compose sets `DATABASE_URL` to its own Postgres (`POSTGRES_PASSWORD`, default `highwater`, URL-safe characters only); the `.env` value is ignored. `./config` is mounted read-only at `/app/config`, so the relative `HIGHWATER_CONFIG` resolves the same inside the container.
+- Image: `ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-main}`: the tip of `main` until the next release, which pins its own version (`CONTRIBUTING.md` "Releasing"); 0.9.1 has no local mode. Build from the checkout instead: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- `web` runs in local mode: `HIGHWATER_LOCAL: ${HIGHWATER_LOCAL:-1}`, `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1"` (true because `ports:` publishes on `127.0.0.1` only) and `NODE_ENV: development` (the image sets `production`, which local mode refuses). See "Local mode" in section 4.
+- `/healthz` is 503 until each enabled source has a good read. One database login serves every role; for a shared deployment use `docs/deploy.md` "Database logins".
+- Stop: `docker compose down`. Delete the database too: `docker compose down -v`.
+
+### Commands
 
 | Task | Command (`src/cli.ts`) |
 |---|---|
@@ -126,6 +150,18 @@ Every outbound HTTP destination, from the code. The process makes no other netwo
 - It scans every file under the repository root except `node_modules`, `dist`, `.git`, `package-lock.json` and images. That includes git-ignored files: a local `.env` and a real `config/highwater.yaml` are scanned, so on a real checkout it reports their secrets and ids as findings. Each finding prints only the file, line, shape name and the first 4 characters of the match (`sk-F…`), never the whole value. To audit the tracked files only, run it in a fresh clone or worktree.
 - CI also runs a secret scan (`.github/workflows/sentinel.yml`).
 
+### Local mode: the sign-in bypass
+
+Audit this first: it is the one way into the dashboard without `web.auth`. Code: `src/auth/local.ts`, wired in `src/cli.ts` (`webLogin`) and enforced in `src/web.ts`. Tests: `test/local-mode.test.ts`.
+
+- On only when `HIGHWATER_LOCAL` is exactly `1` (`localModeOn`). `true`, `yes`, `0` and unset leave the configured login as it is.
+- It refuses to start (`localModeProblems`, a config error before anything listens) under `NODE_ENV=production`, when any hosting platform variable in `PRODUCTION_MARKERS` is set (Railway, Kubernetes, Fly, Render, Heroku, Cloud Run, ECS, Lambda, Vercel, Azure App Service and Container Apps, Nomad, Koyeb), when `web.public_url` is not localhost, and when `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1` is set outside a container.
+- Bind: 127.0.0.1. `startWeb` refuses any other address (`localBindProblem`), except 0.0.0.0 in a container with `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1`, which states that the host publishes the port on its 127.0.0.1 only (`compose.yaml` does).
+- Peer: every request, `/livez` and `/healthz` included, is answered 403 unless its socket peer address is loopback, or, in that container case, exactly the container's default gateway, read from `/proc/net/route` at start (`defaultGateway`; none found, and local mode refuses to start). Host-published traffic arrives from the gateway; other containers, LAN hosts and load balancers do not. It is also 403 unless `Host` is `localhost`, `127.0.0.1` or `[::1]` with an optional port (DNS rebinding), and whenever `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or `Via` is present, so a reverse proxy or tunnel on the same machine cannot pass requests through (`localRequestRefusal`; `web_local_refused` with `reason` peer, host or proxy_header in the log). The peer is the socket address; no header can change it. Residual risk: publishing the port beyond `127.0.0.1` exposes the admin dashboard to the LAN on Docker Desktop and rootless Docker, where LAN traffic arrives from the same gateway, so only the `Host` check stands in the way. A forwarder that adds no proxy header (`ssh -R`, `socat`) to the port is deliberate exposure in the same way. Tell the person never to do either.
+- The user: `local@localhost`, an admin through the same `isAdmin` check as a signed-in user (local mode's access lists name it in both). Without local mode no login lists it. Reviews ("Mark as company") are off in local mode.
+- Visible: the startup log `web_local_mode` carries a warning, `web_listening` says `"auth":"local"`, and every page has a "Local mode: no sign-in" banner in place of "Sign out".
+- Tell the person: never use it on a shared host or behind a proxy, and never change `web`'s `ports:` line in `compose.yaml` to anything but `127.0.0.1`.
+
 ### Admin-only data
 
 - Admin-only parts: the Excluded row, the personal-looking charges (overview and `/personal`), the per-person Claude Code column, and the card columns on `/alerts`. Each carries an `[admin]` tag (`src/dashboard/v2/html.ts` `adminTag`, `CHANGELOG.md` 0.9.0).
@@ -140,7 +176,7 @@ Every outbound HTTP destination, from the code. The process makes no other netwo
 
 ### Tests that pin behavior
 
-- Sign-in and access: `test/web-auth.test.ts`, `test/admin-group.test.ts`.
+- Sign-in and access: `test/web-auth.test.ts`, `test/admin-group.test.ts`, `test/local-mode.test.ts`.
 - Personal charges and review: `test/personal-charges.test.ts`, `test/charge-review.test.ts`.
 - Connectors: `test/connectors.test.ts`, `test/spend-source.test.ts`, one file per vendor group (for example `test/plaid.test.ts`, `test/ramp.test.ts`, `test/mercury.test.ts`), `test/experimental-notice.test.ts`.
 - Alerts and delivery: `test/alerts.test.ts`, `test/alert-lifecycle.test.ts`, `test/delivery.test.ts`.

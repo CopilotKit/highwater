@@ -2,8 +2,8 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
 import { heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
-import { createWebAuth } from "./auth/index.ts";
-import { checkEnv, checkWebEnv, ConfigError, configPath, isLive, loadConfig, printable, pushConnectors, pushEnvProblem, pushSecrets, webAuthSecrets, type SpendConfig } from "./config/index.ts";
+import { localModeOn, webLogin } from "./auth/local.ts";
+import { checkEnv, ConfigError, configPath, isLive, loadConfig, printable, pushConnectors, pushEnvProblem, pushSecrets, type SpendConfig } from "./config/index.ts";
 import { connect, migrate, migrationsDir, type Db } from "./db.ts";
 import { errorDetail } from "./errors.ts";
 import { defaultFetch } from "./http.ts";
@@ -80,7 +80,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     const issues = args.includes("--no-env") ? [] : checkEnv(config, env);
     if (issues.length) throw new ConfigError(issues);
     const live = isLive(config, env);
-    const web = config.web.auth ? `web login: ${config.web.auth.provider} for ${config.web.auth.allowed_domains.join(", ")} at ${config.web.public_url}` : "web login: none (web serves health checks on 127.0.0.1 only)";
+    const web = localModeOn(env) ? "web login: LOCAL MODE (HIGHWATER_LOCAL=1: no sign-in, this machine only)" : config.web.auth ? `web login: ${config.web.auth.provider} for ${config.web.auth.allowed_domains.join(", ")} at ${config.web.public_url}` : "web login: none (web serves health checks on 127.0.0.1 only)";
     console.log(`config ok: ${config.connectors.length} connectors (${config.connectors.filter((c) => c.enabled).map((c) => c.id).join(", ") || "none enabled"}), ${config.services.length} services; ${web}; ${live ? "LIVE" : "DRY-RUN (nothing is posted to Slack or Notion; collect still stores what it reads)"}`);
     return 0;
   }
@@ -171,10 +171,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
   if (cmd === "web") {
     const url = env[config.storage.database_url_env]?.trim();
     if (!url) throw new Error(`env var ${config.storage.database_url_env} is not set`);
-    // Fail closed: a configured login with a missing secret stops here, before anything listens.
-    const issues = checkWebEnv(config, env);
-    if (issues.length) throw new ConfigError(issues);
-    const auth = config.web.auth ? createWebAuth({ web: config.web, secrets: webAuthSecrets(config, env), log: jsonLog }) : null;
+    // Fail closed: a configured login with a missing secret, or local mode (HIGHWATER_LOCAL=1) where it is refused,
+    // stops here, before anything listens.
+    const { auth, local } = webLogin(config, env, jsonLog);
     // Push sources (Connector.receive) write through their own ingest login; the dashboard keeps the read-only one.
     // One without its env vars never stops the web: it is logged once (push_disabled) and its path answers 503.
     const pushes = pushConnectors(config).map((k) => {
@@ -188,8 +187,9 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     const reviewUrl = reviewEnv ? env[reviewEnv]?.trim() : undefined;
     if (reviewEnv && !reviewUrl) jsonLog({ event: "reviews_disabled", reason: `env var ${reviewEnv} is not set` });
     else if (reviewUrl && !auth) jsonLog({ event: "reviews_disabled", reason: "no web.auth: reviews need a signed-in admin" });
-    const reviewDb = reviewUrl && auth ? connect(reviewUrl, jsonLog) : null;
-    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb });
+    else if (reviewUrl && local) jsonLog({ event: "reviews_disabled", reason: "local mode: reviews record who decided, and the local user is nobody in particular" });
+    const reviewDb = reviewUrl && auth && !local ? connect(reviewUrl, jsonLog) : null;
+    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local });
     return new Promise<number>(() => undefined);
   }
   console.error(USAGE);

@@ -10,6 +10,9 @@ export interface Identity {
   domain: string | null;
 }
 
+/** Who may use the site and who is an admin: web.auth's two lists, or local mode's fixed ones (auth/local.ts). */
+export type AccessLists = Pick<WebAuthConfig, "authorized_users" | "authorized_admins">;
+
 export type Denial = "unverified_email" | "wrong_domain";
 
 /**
@@ -28,7 +31,7 @@ export function denialFor(id: Pick<Identity, "emailVerified" | "domain">, auth: 
  * authorized_admins does not authorize anyone: an admin must be in authorized_users too. Exact match on the
  * normalized email; checked on every request.
  */
-export function isAuthorized(email: string, auth: WebAuthConfig): boolean {
+export function isAuthorized(email: string, auth: AccessLists): boolean {
   const e = normalizeEmail(email);
   return e !== "" && auth.authorized_users.includes(e);
 }
@@ -37,7 +40,7 @@ export function isAuthorized(email: string, auth: WebAuthConfig): boolean {
  * An admin: authorized (isAuthorized) and in web.auth.authorized_admins, so they also see the admin-only parts of the
  * dashboard. Exact match on the normalized email.
  */
-export function isAdmin(email: string, auth: WebAuthConfig): boolean {
+export function isAdmin(email: string, auth: AccessLists): boolean {
   const e = normalizeEmail(email);
   return isAuthorized(e, auth) && auth.authorized_admins.includes(e);
 }

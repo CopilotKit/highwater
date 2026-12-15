@@ -84,10 +84,11 @@ A deployment has three parts: one image that runs two roles, and a database (`RE
 
 `compose.yaml` runs Postgres, the migrations, the collector and the dashboard on one machine (`README.md` "Run with Docker Compose"). It does not run the AI key runway monitor: run it with `docker compose run --rm --no-deps web runway`, on a host cron schedule if the person wants one.
 
-1. `cp .env.example .env` and fill in the connectors' credentials. Set `HIGHWATER_CONFIG=./config/highwater.yaml`.
-2. `cp config/highwater.example.yaml config/highwater.yaml`, enable the connectors, and delete the `web:` block (local mode refuses a `web.public_url` that is not localhost).
-3. `docker compose up -d`, then open `http://localhost:8080`. The dashboard is in local mode (below): no sign-in.
-4. For a shared or hosted install: `HIGHWATER_LOCAL=0` in `.env`, a `web.auth` block, and a Google OAuth client with redirect URI `<public_url>/auth/callback` (`README.md` "For a shared or hosted install", `docs/deploy.md`).
+1. `cp .env.example .env`
+2. `cp config/highwater.example.yaml config/highwater.yaml`
+3. `docker compose up -d`, then open `http://localhost:8080`. The dashboard is in local mode (below): no sign-in. These three steps need no edits: `.env.example` names `./config/highwater.yaml`, and the example config's `web:` block is commented out (local mode refuses a `web.public_url` that is not localhost).
+4. To read spend: enable the connectors in `config/highwater.yaml`, put their credentials in `.env`, and run `docker compose up -d` again.
+5. For a shared or hosted install: `HIGHWATER_LOCAL=0` in `.env`, a `web.auth` block, and a Google OAuth client with redirect URI `<public_url>/auth/callback` (`README.md` "For a shared or hosted install", `docs/deploy.md`).
 
 | Service | What it runs |
 |---|---|

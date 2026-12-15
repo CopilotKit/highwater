@@ -1,8 +1,10 @@
 # highwater on one machine: Postgres, migrations, the hourly collector and the dashboard.
 #
-#   cp .env.example .env                                         # fill in your connectors' credentials
-#   cp config/highwater.example.yaml config/highwater.yaml       # then edit it (README "Run with Docker Compose")
+#   cp .env.example .env
+#   cp config/highwater.example.yaml config/highwater.yaml
 #   docker compose up -d                                         # then open http://localhost:8080
+#
+# That runs as is. To read your spend, enable connectors in config/highwater.yaml and put their credentials in .env.
 #
 # The dashboard starts in local mode (HIGHWATER_LOCAL=1): no sign-in, this machine only. Set HIGHWATER_LOCAL=0 in .env to
 # use the config's Google sign-in (web.auth) instead. The AI key runway monitor is not run here (README).

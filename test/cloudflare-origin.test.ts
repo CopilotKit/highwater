@@ -172,6 +172,9 @@ describe("HIGHWATER_CLOUDFLARE: the real web process", () => {
     ];
     for (const [method, path] of near) assert.equal(await raw(w, method, path), 403, `${method} ${path}`);
     assert.equal(await raw(w, "GET", "/livez?x=1"), LIVEZ, "a query string is still /livez");
+    // A target that is no URL is 400 before the lock looks at it, and the process lives on.
+    for (const t of ["//", "//[", "http://["]) assert.equal(await raw(w, "GET", t), 400, t);
+    assert.equal(await raw(w, "GET", "/livez"), LIVEZ, "still serving after the bad targets");
     assert.equal((await call(w, "/livez")).status, LIVEZ, "/livez needs no header");
     const h = await call(w, "/healthz");
     assert.notEqual(h.status, 403, "/healthz needs no header");
@@ -214,6 +217,7 @@ describe("HIGHWATER_CLOUDFLARE: the real web process", () => {
     assert.equal(push.log?.ip, "127.0.0.1", "a request that did not pass never sets the client address");
     const passed = await call(w, OTLP, { ...json, ...ORIGIN, ...SPOOF }, "POST", "push_request");
     assert.equal(passed.log?.ip, "203.0.113.9");
+    for (const t of ["//", "//["]) assert.equal(await raw(w, "GET", t), 400, `log mode: ${t}`);
     const before = w.logs.filter((l) => l.event === "web_origin_refused").length;
     await call(w, "/", ORIGIN);
     await call(w, "/livez");

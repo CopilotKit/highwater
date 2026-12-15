@@ -434,7 +434,8 @@ const NAV: { id: NavV2; href: string; label: string }[] = [
  */
 export function pageV2(f: FrameInput<NavV2>): string {
   return `<!doctype html>${html`<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${f.title} · ${PRODUCT}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}"><meta property="og:title" content="${PRODUCT}"><meta property="og:image" content="${OG_IMAGE}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="${OG_IMAGE}"><style>${new Html(f.admin ? CSS + ADMIN_CSS : CSS)}</style><script src="${CLIENT_SRC}" defer></script></head>
-<body><div class="top"><div class="in"><a class="brand" href="/">${LOGO}</a><nav class="nav">${NAV.map((n) => html`<a href="${n.href}"${n.id === f.nav ? html` class="on" aria-current="page"` : ""}>${n.label}</a>`)}</nav><span class="who">${f.email} · <a href="/auth/logout">Sign out</a></span></div></div>
+<body><div class="top"><div class="in"><a class="brand" href="/">${LOGO}</a><nav class="nav">${NAV.map((n) => html`<a href="${n.href}"${n.id === f.nav ? html` class="on" aria-current="page"` : ""}>${n.label}</a>`)}</nav><span class="who">${f.local ? f.email : html`${f.email} · <a href="/auth/logout">Sign out</a>`}</span></div></div>
+${f.local ? html`<div class="localmode" role="note"><div class="in"><b>Local mode: no sign-in.</b> Anyone who can reach this port on this machine sees everything, the [admin] parts included. Never expose it. HIGHWATER_LOCAL=0 turns it off and uses the configured sign-in.</div></div>` : ""}
 <div class="wrap"><div id="hw-live" class="sr" role="status" aria-live="polite"></div><main id="main">${f.body}</main>
 <div class="foot">Amounts are net US dollars. Dates and times are in ${localZoneName(f.now, f.timeZone)}. Hover or focus any bar for its total and breakdown; every chart has a table view. Page rendered ${fmtLocal(f.now, f.timeZone)}.</div>
 </div></body></html>`.value}`;
@@ -484,6 +485,7 @@ a { color:var(--link); text-decoration:none; } a:hover { text-decoration:underli
 .nav a { color:var(--ink2); padding:6px 10px; border-radius:6px; }
 .nav a.on { color:var(--ink); background:var(--nav-on); font-weight:600; }
 .who { margin-left:auto; color:var(--ink2); font-size:12px; white-space:nowrap; }
+.localmode { background:var(--meter-warn); color:var(--ink); border-bottom:1px solid var(--warn); font-size:13px; } .localmode .in { max-width:1440px; margin:0 auto; padding:8px 24px; }
 .wrap { max-width:1440px; margin:0 auto; padding:22px 24px 60px; }
 h1 { font-size:22px; margin:0 0 2px; letter-spacing:-.01em; } h2 { font-size:15px; margin:0 0 2px; } .sub { color:var(--ink2); font-size:13px; margin:0 0 12px; }
 .crumb { color:var(--ink2); font-size:13px; margin-bottom:6px; }

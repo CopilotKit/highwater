@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.9.4 (2026-12-14)
 
 - **Fixed: one malformed request stopped the web server.** A request target that is no URL, such as `GET //` or `GET //[`, made `new URL()` throw before the login gate. Nothing caught it, so the process exited: one request from anyone who could reach the port took the dashboard down. Now such a target gets 400 and is logged as `web_bad_request` (the target, cut to 200 characters, and the peer). A handler that throws now gets 500 for that request only and is logged as `web_request_failed`; before, it also stopped the process. Requests Node itself cannot parse (an overlong request line, bytes that are not HTTP) were already refused by Node with 400 or 431 and stay so. Code: `src/web.ts`, `src/dashboard/serve.ts`; tests: `test/web-malformed.test.ts`.
 - **Docs: Claude Code usage.** A new `docs/claude-code.md` explains how to send each member's Claude Code usage to highwater: the server setup (`claude-code` config block, `HIGHWATER_OTLP_KEY`, `OTLP_DATABASE_URL`, the push database login) and the client setup (the `CLAUDE_CODE_ENABLE_TELEMETRY` and `OTEL_*` variables, as shell exports or a settings `env` block, with `Authorization=Bearer <key>`). It also explains why Docker Compose local mode cannot take teammates' pushes. The README has a short "Claude Code usage" section, `.env.example` lists the two env vars (commented), and the example config has a commented `claude-code:` block.

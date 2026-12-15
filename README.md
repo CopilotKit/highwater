@@ -62,6 +62,10 @@ Seat plans that no vendor API reports, such as a Claude Team plan (the Anthropic
 
 Every connector is read-only. The credentials each one needs and their minimum scope are in [docs/reference.md](docs/reference.md#credentials-and-minimum-scopes).
 
+## Claude Code usage
+
+Each member's Claude Code can push its own usage (cost and tokens, by person and model) to highwater over OpenTelemetry. The Claude Team service page then shows it by person and model (per-person rows for admins only), next to the billed Team extra usage. It is reported usage and never adds to spend totals. You need a hosted install that members can reach, an ingest key, a push database login, and five Claude Code env vars on each machine (or in managed settings). Setup for the server and each client: [docs/claude-code.md](docs/claude-code.md).
+
 ## Adding a source: Connector and SpendSource
 
 Every source is one `Connector` (`src/connectors/types.ts`), registered in `src/connectors/registry.ts`. A connector supplies:

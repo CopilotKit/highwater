@@ -43,7 +43,7 @@ Keep a pull request to one change. Describe what changed and how you tested it. 
 
 A maintainer releases by pull request:
 
-1. Change `version` in `package.json` (semver) and add a `## <version> (<date>)` section at the top of `CHANGELOG.md` that says what changed.
+1. Change `version` in `package.json` (semver), set the default image tag in `compose.yaml` (`${HIGHWATER_VERSION:-<version>}`) to it, and add a `## <version> (<date>)` section at the top of `CHANGELOG.md` that says what changed.
 2. Merge it. The `release` workflow creates the tag `v<version>` and a GitHub release with that section as its notes, then the `docker` workflow publishes `ghcr.io/copilotkit/highwater:<version>`, `:<major>.<minor>` and `:latest` for linux/amd64 and linux/arm64.
 
 Every push to `main` also publishes `:main` and `:sha-<short sha>`. Pin a release by digest in production (`ghcr.io/copilotkit/highwater:<version>@sha256:...`).

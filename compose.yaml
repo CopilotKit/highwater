@@ -2,14 +2,18 @@
 #
 #   cp .env.example .env                                         # fill in your connectors' credentials
 #   cp config/highwater.example.yaml config/highwater.yaml       # then edit it (README "Run with Docker Compose")
-#   docker compose up -d
+#   docker compose up -d                                         # then open http://localhost:8080
+#
+# The dashboard starts in local mode (HIGHWATER_LOCAL=1): no sign-in, this machine only. Set HIGHWATER_LOCAL=0 in .env to
+# use the config's Google sign-in (web.auth) instead. The AI key runway monitor is not run here (README).
 #
 # No secret goes in this file: every value comes from .env. To build the image from this checkout instead of pulling
 # the published one: docker compose -f compose.yaml -f compose.build.yaml up -d --build
 name: highwater
 
 x-app: &app
-  image: ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.1}
+  # The tip of main until the next release (0.9.1 has no local mode); the release pull request pins it (CONTRIBUTING.md).
+  image: ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-main}
   env_file: .env
   # ./config is mounted at /app/config (the image's working directory is /app), so the relative HIGHWATER_CONFIG in
   # .env (./config/...) names the same file inside the container as on the host.
@@ -79,16 +83,23 @@ services:
       start_interval: 5s
     restart: unless-stopped
 
-  # The dashboard, /livez and /healthz. It needs web.auth in the config (README "Run with Docker Compose"): without it,
-  # web listens on 127.0.0.1 inside the container only, so the port below reaches nothing.
+  # The dashboard, /livez and /healthz. Local mode by default (src/auth/local.ts): no sign-in, and only this machine.
   web:
     <<: *app
     command: ["web"]
     environment:
       <<: *env
       PORT: "8080"
+      # Local mode is on only for exactly 1. HIGHWATER_LOCAL=0 in .env: the config's web.auth sign-in instead.
+      HIGHWATER_LOCAL: ${HIGHWATER_LOCAL:-1}
+      # True by construction: the port below is published on the host's 127.0.0.1 only. Inside the container, published
+      # traffic comes from the bridge, so local mode binds 0.0.0.0 here and serves loopback and private (bridge) peers.
+      # Change the ports line to anything but 127.0.0.1 and this is no longer true: remove it, or set HIGHWATER_LOCAL=0.
+      HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1"
+      # The image sets production, and local mode refuses to start under it.
+      NODE_ENV: development
     ports:
-      # The host's loopback only.
+      # The host's loopback only. Local mode depends on it (HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK above).
       - "127.0.0.1:${HIGHWATER_PORT:-8080}:8080"
     depends_on:
       migrate:

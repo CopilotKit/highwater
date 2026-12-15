@@ -109,6 +109,8 @@ With `web.auth`, every other route is behind one login gate:
 - **Admins:** `web.auth.authorized_admins` (each also an authorized user) see the admin-only parts: the Excluded row, personal-looking charges, and charge review. Everyone else never sees them. Admin does not imply access.
 - **Session:** an encrypted, HttpOnly, Secure, host-only cookie, 12 hours by default.
 
+**Local mode** (`HIGHWATER_LOCAL=1`, exactly `1`) replaces the sign-in for one person on their own machine: every request is `local@localhost`, an admin, and every page says so in a banner. It serves only requests whose socket peer is loopback (`src/auth/local.ts`), binds 127.0.0.1, and refuses to start under `NODE_ENV=production`, on a hosting platform, or with a `web.public_url` that is not localhost. Docker Compose uses it by default ("Run with Docker Compose" below).
+
 ## Quick start
 
 ### Run with Docker Compose
@@ -119,10 +121,38 @@ One command runs Postgres, the migrations, the hourly collector and the dashboar
 git clone https://github.com/CopilotKit/highwater && cd highwater
 cp .env.example .env                                     # fill in your connectors' credentials
 cp config/highwater.example.yaml config/highwater.yaml   # then edit it (see below)
-docker compose up -d
+docker compose up -d                                     # then open http://localhost:8080
 ```
 
-Set `HIGHWATER_CONFIG=./config/highwater.yaml` in `.env` (the example names the example config). In `config/highwater.yaml`, enable your connectors and set up the dashboard sign-in for this machine:
+Before you start:
+
+- In `.env`, set `HIGHWATER_CONFIG=./config/highwater.yaml` (the example names the example config).
+- In `config/highwater.yaml`, enable your connectors and delete the `web:` block at the end. The example's `web.public_url` is a hosted address, and local mode refuses to start with one.
+
+The dashboard runs in **local mode**: no sign-in, for you on this machine only. Every page shows a "Local mode: no sign-in" banner. You are `local@localhost`, an admin, so you see the `[admin]` parts too (personal-looking charges, the Excluded row). Local mode is safe by construction:
+
+- It is on only when `HIGHWATER_LOCAL` is exactly `1`. `compose.yaml` sets it; any other value, or none, uses the config's sign-in (`web.auth`).
+- It serves only requests whose network peer is this machine. It never trusts `X-Forwarded-For` or `Host`. Inside the container, requests come from the Docker bridge, so compose publishes the port on the host's `127.0.0.1` only and sets `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1` to say so. Do not change the `ports:` line of `web` to another address.
+- It refuses to start under `NODE_ENV=production`, on a hosting platform (Railway, Kubernetes, Fly, Render, Heroku, Cloud Run, ECS, Vercel), or with a `web.public_url` that is not `localhost`. It logs `web_local_mode` with a warning when it starts.
+- "Mark as company" (charge reviews) is off in local mode: a review records who decided.
+
+| Service | What it does |
+|---|---|
+| `postgres` | Postgres 18, data in the `pgdata` volume. Not published on the host |
+| `migrate` | `migrate` once, then exits. The collector and the dashboard start after it succeeds |
+| `collector` | `collect` every hour (`HIGHWATER_COLLECT_INTERVAL` seconds). A failed run is logged and tried again at the next interval |
+| `web` | The dashboard, `/livez` and `/healthz`, on `127.0.0.1:8080` only (`HIGHWATER_PORT`) |
+
+- Not included: the AI key runway monitor. Run it once with `docker compose run --rm --no-deps web runway`, and schedule that line with cron if you use it.
+- Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. To change the local database password, set `POSTGRES_PASSWORD` in `.env` before the first start. It goes into a URL, so use only letters, digits and `- . _ ~` (`openssl rand -hex 24`).
+- The image is `ghcr.io/copilotkit/highwater:main` until the next release, which pins its version (`HIGHWATER_VERSION` picks another tag; 0.9.1 has no local mode). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
+- Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm --no-deps web config check`.
+- Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.
+
+#### For a shared or hosted install: Google sign-in
+
+To sign in with Google instead, set `HIGHWATER_LOCAL=0` in `.env`, and add a `web` block to the config:
 
 ```yaml
 web:
@@ -135,22 +165,7 @@ web:
     cookie: { name: highwater_session, secure: false }   # plain http on localhost
 ```
 
-Create a Google OAuth client (type "Web application") with the redirect URI `http://localhost:8080/auth/callback`, and put its id and secret in `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` in `.env`. Set `WEB_SESSION_SECRET` to at least 32 random characters (`openssl rand -base64 48`). Then open <http://localhost:8080>.
-
-| Service | What it does |
-|---|---|
-| `postgres` | Postgres 18, data in the `pgdata` volume. Not published on the host |
-| `migrate` | `migrate` once, then exits. The collector and the dashboard start after it succeeds |
-| `collector` | `collect` every hour (`HIGHWATER_COLLECT_INTERVAL` seconds). A failed run is logged and tried again at the next interval |
-| `web` | The dashboard, `/livez` and `/healthz`, on `127.0.0.1:8080` only (`HIGHWATER_PORT`) |
-
-- Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. Set `POSTGRES_PASSWORD` in `.env` before the first start to change the local database password.
-- The image is `ghcr.io/copilotkit/highwater:0.9.1` (`HIGHWATER_VERSION` picks another tag). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
-- There is no local sign-in mode. The dashboard always needs `web.auth`. Without it, `web` listens on 127.0.0.1 inside its container and serves only the health checks, so nothing on the host reaches it.
-- `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
-- Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm web config check`.
-- Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.
-- One database login serves every role here. For a shared deployment, follow [docs/deploy.md](docs/deploy.md).
+Create a Google OAuth client (type "Web application") with the redirect URI `<public_url>/auth/callback`, and put its id and secret in `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` in `.env`. Set `WEB_SESSION_SECRET` to at least 32 random characters (`openssl rand -base64 48`). On a real host, use its https address as `public_url`, drop the `cookie` line, and follow [docs/deploy.md](docs/deploy.md): one database login per role, backups, going live.
 
 ### Run from a clone
 

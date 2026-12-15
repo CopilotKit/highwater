@@ -1,0 +1,189 @@
+/**
+ * Local mode (HIGHWATER_LOCAL=1, auth/local.ts): the dashboard with no sign-in, for one person on their own machine.
+ * On only for exactly "1"; refused on a non-loopback bind and wherever a production marker is set; loopback peers only.
+ * The real web server over HTTP, no mocks.
+ */
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { describe, it } from "node:test";
+import { createLocalAuth, isLoopbackAddress, isPrivateAddress, LOCAL_EMAIL, localBindProblem, localModeOn, localPeerAllowed, PRODUCTION_MARKERS, webLogin } from "../src/auth/local.ts";
+import { isAdmin, isAuthorized } from "../src/auth/policy.ts";
+import { ConfigError, type SpendConfig } from "../src/config/index.ts";
+import { connect } from "../src/db.ts";
+import { pageV2 } from "../src/dashboard/v2/html.ts";
+import { html } from "../src/dashboard/html.ts";
+import { startWeb, type WebOptions } from "../src/web.ts";
+import { accessLists, configWith, ENV, FIXTURE, get, WEB } from "./web-helpers.ts";
+import { parseConfig } from "../src/config/index.ts";
+
+const LOCAL = { HIGHWATER_LOCAL: "1" };
+const OUTSIDE = { inContainer: false };
+const noWeb = (): SpendConfig => parseConfig(FIXTURE);
+const google = (publicUrl = "https://spend.example.com"): SpendConfig => configWith(WEB(publicUrl, accessLists(["alex@example.com"], ["alex@example.com"])));
+
+const refusals = (config: SpendConfig, env: Record<string, string>, o = OUTSIDE): string[] => {
+  try {
+    webLogin(config, env, () => {}, o);
+    return [];
+  } catch (e) {
+    if (e instanceof ConfigError) return e.issues.map((i) => `${i.path}: ${i.message}`);
+    throw e;
+  }
+};
+
+async function serve(o: Omit<WebOptions, "port" | "db" | "log">) {
+  const logs: Record<string, unknown>[] = [];
+  const server = startWeb({ ...o, port: 0, db: connect("postgres://127.0.0.1:1/none_test"), log: (m) => logs.push(m) });
+  await new Promise((r) => server.once("listening", r));
+  const a = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${a.port}`, address: a.address, logs, close: () => new Promise((r) => server.close(r)) };
+}
+
+describe("local mode: the switch", () => {
+  it("L1: only HIGHWATER_LOCAL=1 turns it on; true, yes, 0, empty, ' 1' and unset do not", () => {
+    assert.equal(localModeOn({ HIGHWATER_LOCAL: "1" }), true);
+    for (const v of ["true", "yes", "0", "", " 1", "1 ", "TRUE", "on"]) assert.equal(localModeOn({ HIGHWATER_LOCAL: v }), false, v);
+    assert.equal(localModeOn({}), false);
+  });
+
+  it("L2: HIGHWATER_LOCAL=true, =yes and =0 keep the Google login: a page request is sent to /auth/login", async () => {
+    for (const v of ["true", "yes", "0"]) {
+      const config = google("http://localhost:8080");
+      const { auth, local } = webLogin(config, { ...ENV, HIGHWATER_LOCAL: v }, () => {}, OUTSIDE);
+      assert.equal(local, null, v);
+      const s = await serve({ config, auth });
+      const res = await get(`${s.url}/`);
+      assert.equal(res.status, 302, v);
+      assert.equal(res.headers.get("location"), "/auth/login?return_to=%2F", v);
+      await s.close();
+    }
+  });
+
+  it("L3: without HIGHWATER_LOCAL=1 and without web.auth there is no login at all: health only, 404 elsewhere", async () => {
+    const config = noWeb();
+    const { auth, local } = webLogin(config, { HIGHWATER_LOCAL: "yes" }, () => {}, OUTSIDE);
+    assert.equal(auth, null);
+    assert.equal(local, null);
+    const s = await serve({ config, auth });
+    assert.equal((await get(`${s.url}/`)).status, 404);
+    await s.close();
+  });
+
+  it("L4: without local mode the Google login still needs its env vars", () => {
+    assert.deepEqual(refusals(google(), {}), [
+      "web.auth.client_id_env: env var TEST_OIDC_CLIENT_ID is not set",
+      "web.auth.client_secret_env: env var TEST_OIDC_CLIENT_SECRET is not set",
+      "web.auth.session_secret_env: env var TEST_SESSION_SECRET is not set",
+    ]);
+  });
+});
+
+describe("local mode: refusals", () => {
+  it("L5: refuses to start under NODE_ENV=production", () => {
+    assert.deepEqual(refusals(noWeb(), { ...LOCAL, NODE_ENV: "production" }), ["HIGHWATER_LOCAL: local mode refused: NODE_ENV is production"]);
+  });
+
+  it("L6: refuses to start when any hosting platform marker is set", () => {
+    for (const k of PRODUCTION_MARKERS) assert.deepEqual(refusals(noWeb(), { ...LOCAL, [k]: "x" }), [`HIGHWATER_LOCAL: local mode refused: ${k} is set (a hosting platform)`], k);
+  });
+
+  it("L7: refuses to start when web.public_url is not this machine", () => {
+    assert.deepEqual(refusals(google(), LOCAL), ["HIGHWATER_LOCAL: local mode refused: web.public_url is not on this machine (spend.example.com)"]);
+    assert.deepEqual(refusals(google("http://localhost:8080"), LOCAL), []);
+  });
+
+  it("L8: refuses the container setting outside a container", () => {
+    assert.deepEqual(refusals(noWeb(), { ...LOCAL, HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1" }), [
+      "HIGHWATER_LOCAL: local mode refused: HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK=1 is only for a container whose port the host publishes on 127.0.0.1",
+    ]);
+    const inside = webLogin(noWeb(), { ...LOCAL, HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1" }, () => {}, { inContainer: true });
+    assert.deepEqual(inside.local, { host: "0.0.0.0", containerPublished: true });
+  });
+
+  it("L9: refuses to start on a non-loopback bind", () => {
+    const config = noWeb();
+    const auth = createLocalAuth();
+    // The error, or null when it listened (then closed at once, so a regression fails instead of hanging).
+    const refusal = (local: { host: string; containerPublished: boolean }): string | null => {
+      try {
+        startWeb({ config, auth, port: 0, db: connect("postgres://127.0.0.1:1/none_test"), log: () => {}, local }).close();
+        return null;
+      } catch (e) {
+        return (e as Error).message;
+      }
+    };
+    assert.equal(refusal({ host: "0.0.0.0", containerPublished: false }), "local mode binds loopback only; refusing to listen on 0.0.0.0");
+    assert.equal(refusal({ host: "192.168.1.5", containerPublished: true }), "local mode binds loopback only; refusing to listen on 192.168.1.5");
+    assert.equal(localBindProblem("127.0.0.1", { host: "127.0.0.1", containerPublished: false }), null);
+    assert.equal(localBindProblem("0.0.0.0", { host: "0.0.0.0", containerPublished: true }), null);
+  });
+
+  it("L10: logs a loud warning when it starts", () => {
+    const logs: Record<string, unknown>[] = [];
+    webLogin(noWeb(), LOCAL, (m) => logs.push(m), OUTSIDE);
+    const w = logs.find((l) => l.event === "web_local_mode");
+    assert.match(String(w?.warning), /^LOCAL MODE: NO SIGN-IN\./);
+  });
+});
+
+describe("local mode: who is served", () => {
+  it("L11: loopback peers only; in a loopback-published container, private (bridge) peers too; never a public address", () => {
+    const plain = { host: "127.0.0.1", containerPublished: false };
+    const box = { host: "0.0.0.0", containerPublished: true };
+    for (const a of ["127.0.0.1", "127.8.9.1", "::1", "::ffff:127.0.0.1"]) assert.equal(localPeerAllowed(a, plain), true, a);
+    for (const a of ["172.17.0.1", "192.168.65.1", "10.0.0.2", "fd00::1", "203.0.113.5", "::ffff:8.8.8.8", undefined]) assert.equal(localPeerAllowed(a, plain), false, String(a));
+    for (const a of ["172.17.0.1", "192.168.65.1", "10.0.0.2", "fd00::1", "fe80::1"]) assert.equal(localPeerAllowed(a, box), true, a);
+    for (const a of ["203.0.113.5", "::ffff:8.8.8.8", "2001:db8::1", "172.32.0.1", "192.169.0.1"]) assert.equal(localPeerAllowed(a, box), false, a);
+    assert.equal(isLoopbackAddress("128.0.0.1"), false);
+    assert.equal(isPrivateAddress("172.15.0.1"), false);
+  });
+
+  it("L12: the local identity is an admin by the same check as a signed-in user, and only in local mode", async () => {
+    const user = await createLocalAuth().gate(undefined as never, undefined as never, new URL("http://x/"));
+    assert.deepEqual(user, { email: LOCAL_EMAIL, domain: "localhost", admin: true, local: true });
+    // Without local mode the identity does not exist: no configured login lists it, and none can be admin.
+    const g = google("http://localhost:8080").web.auth!;
+    assert.equal(isAuthorized(LOCAL_EMAIL, g), false);
+    assert.equal(isAdmin(LOCAL_EMAIL, g), false);
+    for (const v of ["true", "yes", "0"]) assert.deepEqual(webLogin(noWeb(), { HIGHWATER_LOCAL: v }, () => {}, OUTSIDE), { auth: null, local: null }, v);
+  });
+
+  it("L13: binds 127.0.0.1, serves the dashboard with no cookie, ignores X-Forwarded-For, and says so on the page", async () => {
+    const config = noWeb();
+    const { auth, local } = webLogin(config, LOCAL, () => {}, OUTSIDE);
+    const s = await serve({ config, auth, local });
+    assert.equal(s.address, "127.0.0.1");
+    const res = await fetch(`${s.url}/`, { redirect: "manual", headers: { "X-Forwarded-For": "203.0.113.5", Host: "spend.example.com" } });
+    // No database in this test, so the page is the "unavailable" body, but inside the real frame: no login redirect.
+    assert.notEqual(res.status, 302);
+    const body = await res.text();
+    assert.match(body, /Local mode: no sign-in\./);
+    assert.match(body, /local@localhost/);
+    assert.doesNotMatch(body, /Sign out/);
+    assert.equal(s.logs.find((l) => l.event === "web_listening")?.auth, "local");
+    await s.close();
+  });
+
+  it("L14: the frame draws the banner and drops Sign out only for local mode", () => {
+    const f = { title: "t", nav: "overview" as const, email: "alex@example.com", admin: true, timeZone: "UTC", now: new Date(0), body: html`` };
+    assert.doesNotMatch(pageV2(f), /Local mode/);
+    assert.match(pageV2(f), /Sign out/);
+    assert.match(pageV2({ ...f, local: true }), /Local mode: no sign-in\./);
+  });
+
+  it("L15: the server answers 403 to a peer local mode does not serve, before any route (health checks included)", async () => {
+    const config = noWeb();
+    const { auth, local } = webLogin(config, LOCAL, () => {}, OUTSIDE);
+    const s = startWeb({ config, auth, local, port: 0, db: connect("postgres://127.0.0.1:1/none_test"), log: () => {} });
+    await new Promise((r) => s.once("listening", r));
+    const handler = s.listeners("request")[0] as (req: unknown, res: unknown) => Promise<void>;
+    for (const path of ["/", "/livez"]) {
+      let status = 0;
+      const res = { headersSent: false, writeHead: (c: number) => ((status = c), res), end: () => res };
+      // A forged X-Forwarded-For and Host of loopback change nothing: the socket peer decides.
+      await handler({ url: path, method: "GET", headers: { "x-forwarded-for": "127.0.0.1", host: "localhost" }, socket: { remoteAddress: "203.0.113.5" } }, res);
+      assert.equal(status, 403, path);
+    }
+    await new Promise((r) => s.close(r));
+  });
+});

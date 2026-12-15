@@ -39,6 +39,8 @@ export interface FrameInput<N extends string> {
   email: string;
   /** The viewer is an admin: the frame carries the admin-only parts' styles only then. */
   admin: boolean;
+  /** Local mode (auth/local.ts): the page carries the "local mode, no sign-in" banner in place of "Sign out". */
+  local?: boolean;
   timeZone: string;
   now: Date;
   body: Html;
@@ -88,7 +90,7 @@ export function pageServer<N extends string>(o: ServeOptions<N>) {
         log({ event: "web_page_failed", path, ms: Date.now() - t0, error: safeError(e), ...(code != null ? { code } : {}), ...(stack != null ? { stack } : {}) });
         r = { ...o.unavailable, status: 503, rows: 0 };
       }
-      const out = frame({ title: r.title, nav: r.nav, email: user.email, admin: user.admin, timeZone, now, body: r.body });
+      const out = frame({ title: r.title, nav: r.nav, email: user.email, admin: user.admin, local: user.local === true, timeZone, now, body: r.body });
       res.writeHead(r.status, HEADERS).end(method === "HEAD" ? undefined : out);
       // The query names the service, tab, sort and expansion asked for (ids only, never personal data).
       const query = new URL(req.url ?? path, "http://local").search;

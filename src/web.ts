@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { WebAuth } from "./auth/index.ts";
+import { localBindProblem, localPeerAllowed, type LocalMode } from "./auth/local.ts";
 import type { SpendConfig } from "./config/index.ts";
 import { lastRuns, type Db } from "./db.ts";
 import { dashboardPages, movedPath, type Page } from "./dashboard/index.ts";
@@ -23,6 +24,11 @@ export interface WebOptions {
    * (POST /api/charges/:id/review, dashboard/review.ts) and the overview draws the [X]. Without it, neither exists.
    */
   reviewDb?: Db | null;
+  /**
+   * Local mode (auth/local.ts, HIGHWATER_LOCAL=1): `auth` is the local gate, the server binds local.host (loopback, or
+   * 0.0.0.0 in a loopback-published container) and answers 403 to any request whose socket peer local mode does not serve.
+   */
+  local?: LocalMode | null;
 }
 
 /** Without a login, the server listens here only: nothing outside the machine can reach it. */
@@ -77,10 +83,22 @@ export function startWeb(o: WebOptions): Server {
   const pages: Record<string, Page> = dashboardPages({ config, db, log, reviews: reviewCharge != null });
   const notFound = (res: ServerResponse) => res.writeHead(404, { "Content-Type": "text/plain" }).end(`${PRODUCT}\n`);
 
-  const host = auth ? undefined : LOCAL_ONLY_HOST;
+  const local = o.local ?? null;
+  if (local) {
+    if (!auth) throw new Error("local mode needs its login gate: refusing to serve without it");
+    // The last check before listening: local mode never binds a non-loopback address (but a loopback-published container's).
+    const problem = localBindProblem(local.host, local);
+    if (problem) throw new Error(problem);
+  }
+  const host = local ? local.host : auth ? undefined : LOCAL_ONLY_HOST;
   if (!auth) log({ event: "web_auth_disabled", host: LOCAL_ONLY_HOST, reason: "no web.auth in the config: listening on 127.0.0.1 only and serving /livez and /healthz only" });
 
   return createServer(async (req, res) => {
+    // Local mode serves this machine only: the socket peer decides, never X-Forwarded-For or Host.
+    if (local && !localPeerAllowed(req.socket.remoteAddress, local)) {
+      log({ event: "web_local_refused", peer: req.socket.remoteAddress ?? null });
+      return res.writeHead(403, { "Content-Type": "text/plain" }).end("local mode: this machine only\n");
+    }
     const url = new URL(req.url ?? "/", "http://local");
     const health = open[url.pathname];
     if (health) return health(res);
@@ -109,5 +127,5 @@ export function startWeb(o: WebOptions): Server {
       return notFound(res);
     }
     return page(req, res, user);
-  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
+  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
 }

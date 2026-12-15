@@ -17,6 +17,8 @@ export interface WebUser {
   email: string;
   domain: string;
   admin: boolean;
+  /** Local mode's user (auth/local.ts): no sign-in, so the page shows the local-mode banner and no "Sign out". */
+  local?: boolean;
 }
 
 /**

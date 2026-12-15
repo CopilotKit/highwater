@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { awsCostExplorer } from "../src/connectors/aws-cost-explorer/index.ts";
+import { brex } from "../src/connectors/brex/index.ts";
+import { openai } from "../src/connectors/openai/index.ts";
+import type { HistoryLimit } from "../src/connectors/types.ts";
 import { mergeRanges } from "../src/raw-store.ts";
 import { chunkRanges, clipToHistory, initialFrom, lookbackFrom, missingRanges, planFetch } from "../src/spend/windows.ts";
 
@@ -39,6 +43,23 @@ describe("fetch windows", () => {
     assert.equal(initialFrom({ backfill_from: "max", backfill_days: 90 }, cap, "2026-12-12"), "2024-12-12");
     assert.equal(initialFrom({ backfill_from: null, backfill_days: 90 }, cap, "2026-12-12"), "2026-09-13");
     assert.equal(initialFrom({ backfill_from: "2025-11-01", backfill_days: 90 }, cap, "2026-12-12"), "2025-11-01");
+  });
+
+  it("the declared limits of real connectors: a vendor limit clips even an explicit date; a cap starts max at 730 days", () => {
+    const today = "2026-12-12";
+    const plan = (history: HistoryLimit, collect: { backfill_from: string | null; backfill_days: number | null }) =>
+      planFetch({ lookback: { days: 2 }, coverage: [], today, initialFrom: initialFrom(collect, history, today), history });
+    const none = { backfill_from: null, backfill_days: null };
+    // OpenAI: vendor 364 days. max starts there; an explicit older date is clipped to it.
+    assert.equal(plan(openai.describe.history, none).ranges[0].from, "2025-12-13");
+    const clipped = plan(openai.describe.history, { backfill_from: "2024-01-01", backfill_days: null });
+    assert.equal(clipped.ranges[0].from, "2025-12-13");
+    assert.deepEqual(clipped.clipped, { from: "2024-01-01", historyFrom: "2025-12-13" });
+    // AWS Cost Explorer: vendor 420 days.
+    assert.equal(plan(awsCostExplorer.describe.history, { backfill_from: "2020-01-01", backfill_days: null }).ranges[0].from, "2025-10-18");
+    // Brex: cap 730 days. max starts there; an explicit older date is not clipped.
+    assert.equal(plan(brex.describe.history, none).ranges[0].from, "2024-12-12");
+    assert.equal(plan(brex.describe.history, { backfill_from: "2020-01-01", backfill_days: null }).ranges[0].from, "2020-01-01");
   });
 
   it("a long read is cut into chunks of three calendar months, oldest first; a short one is left whole", () => {

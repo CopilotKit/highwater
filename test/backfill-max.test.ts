@@ -62,8 +62,11 @@ function usage(year: number, month: number): UsageItem[] {
   return out;
 }
 
-/** Vendors that answer from the fixtures and record every request; `failMonth` (YYYY-M) answers GitHub with HTTP 500. */
-function vendors(calls: string[], o: { failMonth?: string } = {}): FetchLike {
+/**
+ * Vendors that answer from the fixtures and record every request; `failMonth` (YYYY-M) answers GitHub with HTTP 500;
+ * `brexRunaway`: Brex card transactions page on without end (a next_cursor on every page).
+ */
+function vendors(calls: string[], o: { failMonth?: string; brexRunaway?: boolean } = {}): FetchLike {
   return async (url) => {
     calls.push(url);
     const u = new URL(url);
@@ -71,6 +74,10 @@ function vendors(calls: string[], o: { failMonth?: string } = {}): FetchLike {
     if (u.host === "api.brex.com" && u.pathname === "/v2/cards") return ok({ items: CARDS, next_cursor: null });
     if (u.host === "api.brex.com" && u.pathname === "/v2/users") return ok({ items: [], next_cursor: null });
     if (u.host === "api.brex.com" && u.pathname === "/v1/expenses") return ok({ items: [], next_cursor: null });
+    if (u.host === "api.brex.com" && o.brexRunaway) {
+      const n = Number(u.searchParams.get("cursor") ?? "0");
+      return ok({ items: [tx(`t-run-${n}`, "2026-12-01", 100)], next_cursor: String(n + 1) });
+    }
     if (u.host === "api.brex.com") {
       const start = (u.searchParams.get("posted_at_start") ?? "").slice(0, 10);
       return ok({ items: TXS.filter((t) => String(t.posted_at_date) >= start), next_cursor: null });
@@ -88,8 +95,8 @@ describe("first run backfill: all available history (collect.backfill_from: max)
   let db: Db;
   const calls: string[] = [];
   const logs: Record<string, unknown>[] = [];
-  const collect = (collectYaml: string, extra: { force?: boolean; failMonth?: string; now?: Date } = {}) =>
-    collectOnce({ config: parseConfig(configText(collectYaml)), db, env, now: extra.now ?? NOW, fetchImpl: vendors(calls, { failMonth: extra.failMonth }), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, force: extra.force });
+  const collect = (collectYaml: string, extra: { force?: boolean; failMonth?: string; brexRunaway?: boolean; now?: Date } = {}) =>
+    collectOnce({ config: parseConfig(configText(collectYaml)), db, env, now: extra.now ?? NOW, fetchImpl: vendors(calls, { failMonth: extra.failMonth, brexRunaway: extra.brexRunaway }), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, force: extra.force });
   const span = async (connector: string) =>
     (await db.query<{ first: string | null; last: string | null; n: number; net: number }>(
       "select min(day)::text as first, max(day)::text as last, count(*)::int as n, coalesce(sum(net_amount), 0)::float8 as net from spend_fact where connector = $1 and net_amount <> 0",
@@ -170,5 +177,47 @@ describe("first run backfill: all available history (collect.backfill_from: max)
     await collect("", { force: true, now: new Date("2026-12-10T23:00:00Z") });
     assert.equal((await db.query<{ n: number }>("select count(*)::int as n from spend_fact")).rows[0].n, rows);
     assert.deepEqual(await span("ci"), whole);
+  });
+
+  it("an existing install (stored coverage, a high-water mark) does not re-backfill to max on upgrade", async () => {
+    // Installed before max existed: the first read went back 90 days.
+    await collect("collect: { backfill_days: 90 }");
+    const before = await span("ci");
+    assert.equal(before.first, "2026-09-01");
+    logs.length = 0;
+    calls.length = 0;
+    // Upgraded: no collect settings now means max, but the source has a high-water mark, so the read is incremental.
+    await collect("", { force: true, now: new Date("2026-12-10T22:00:00Z") });
+    const planned = logs.find((l) => l.event === "fetch_planned" && l.connector === "ci") as { mode: string; hwm: string; ranges: { from: string; to: string }[] };
+    console.log(`upgrade: ci planned ${planned.mode} from ${planned.ranges[0]?.from} (high-water mark ${planned.hwm})`);
+    assert.equal(planned.mode, "incremental");
+    assert.equal(planned.hwm, "2026-12-10");
+    // GitHub's lookback is 2 days: the read starts 2 days before the high-water mark, nowhere near max.
+    assert.deepEqual(planned.ranges, [{ from: "2026-12-08", to: "2026-12-10" }]);
+    assert.deepEqual(githubMonths(), ["2026-12"]);
+    assert.equal((await span("ci")).first, before.first);
+  });
+
+  it("a capped connector's first read starts exactly at its 730-day cap", async () => {
+    await collect("");
+    const planned = logs.find((l) => l.event === "fetch_planned" && l.connector === "ci") as { ranges: { from: string }[] };
+    // 2026-12-10 less 730 days.
+    assert.equal(planned.ranges[0].from, "2024-12-10");
+  });
+
+  // Intended behaviour: a read that passes its page cap stores nothing of the chunk being read (page_cap_hit, the source
+  // fails); chunks of the same read finished before it stay stored and derived (see the interrupted-read test).
+  it("after page_cap_hit nothing partial of that read is stored", async () => {
+    const run = await collect("collect: { backfill_days: 30 }", { brexRunaway: true });
+    const cards = run.sources.find((x) => x.connector === "cards");
+    assert.equal(cards?.state, "failed");
+    assert.ok(logs.some((l) => l.event === "page_cap_hit" && l.source === "brex"));
+    const raw = (await db.query<{ n: number }>("select count(*)::int as n from raw_record where connector = 'cards'")).rows[0].n;
+    const facts = (await db.query<{ n: number }>("select count(*)::int as n from spend_fact where connector = 'cards'")).rows[0].n;
+    console.log(`page cap: cards ${cards?.state}, raw records stored ${raw}, facts ${facts}`);
+    assert.equal(raw, 0);
+    assert.equal(facts, 0);
+    // The other source's read is not affected.
+    assert.equal(run.sources.find((x) => x.connector === "ci")?.state, "ok");
   });
 });

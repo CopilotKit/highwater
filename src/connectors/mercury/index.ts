@@ -35,8 +35,9 @@ const PAGE_SIZE = 1000;
 /** Pages of the card and user lists, and the least the transactions read may read. */
 const MAX_PAGES = 100;
 /**
- * Pages (1000 rows each) per day of the window the transactions read may read: its page cap is this times the days,
- * so a long backfill gets room in proportion instead of failing at a fixed cap. Past the cap the read fails loudly
+ * Pages (1000 rows each) per day of the window the transactions read may read: its page cap is this times the days
+ * in the window, both ends included (daysBetween + 1), and at least MAX_PAGES, so a long backfill gets room in
+ * proportion instead of failing at a fixed cap. Past the cap the read fails loudly
  * (`page_cap_hit`), never storing part of it.
  */
 const PAGES_PER_DAY = 1;

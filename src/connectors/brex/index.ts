@@ -19,8 +19,9 @@ const SOURCE = "brex";
 const MAX_PAGES = 100;
 /**
  * Pages (100 rows each) per day a transactions or declines read spans. Brex takes no end date for card transactions
- * (posted_at_start only), so that read spans from the window start to today: its page cap is this times those days, so
- * a long backfill gets room in proportion instead of failing at a fixed cap. Past the cap the read fails loudly
+ * (posted_at_start only), so that read spans from the window start to today: its page cap is this times those days,
+ * both ends included (daysBetween + 1), and at least MAX_PAGES, so a long backfill gets room in proportion instead of
+ * failing at a fixed cap. Past the cap the read fails loudly
  * (`page_cap_hit`), never storing part of it.
  */
 const PAGES_PER_DAY = 10;

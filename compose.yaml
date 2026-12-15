@@ -15,7 +15,7 @@ name: highwater
 
 x-app: &app
   # Pinned to this release; each release pull request moves it (CONTRIBUTING.md). HIGHWATER_VERSION picks another tag.
-  image: ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.5}
+  image: ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.10.0}
   env_file: .env
   # ./config is mounted at /app/config (the image's working directory is /app), so the relative HIGHWATER_CONFIG in
   # .env (./config/...) names the same file inside the container as on the host.

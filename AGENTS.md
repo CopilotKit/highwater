@@ -100,7 +100,7 @@ A deployment has three parts: one image that runs two roles, and a database (`RE
 | `web` | `web` on `127.0.0.1:${HIGHWATER_PORT:-8080}`; its container health check is `/livez` |
 
 - Compose sets `DATABASE_URL` to its own Postgres (`POSTGRES_PASSWORD`, default `highwater`, URL-safe characters only); the `.env` value is ignored. `./config` is mounted read-only at `/app/config`, so the relative `HIGHWATER_CONFIG` resolves the same inside the container.
-- Image: `ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.5}`: pinned to the current release, and each release pull request moves it (`CONTRIBUTING.md` "Releasing"); local mode needs 0.9.2 or later. Build from the checkout instead: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- Image: `ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.10.0}`: pinned to the current release, and each release pull request moves it (`CONTRIBUTING.md` "Releasing"); local mode needs 0.9.2 or later. Build from the checkout instead: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 - `web` runs in local mode: `HIGHWATER_LOCAL: ${HIGHWATER_LOCAL:-1}`, `HIGHWATER_LOCAL_PUBLISHED_ON_LOOPBACK: "1"` (true because `ports:` publishes on `127.0.0.1` only) and `NODE_ENV: development` (the image sets `production`, which local mode refuses). See "Local mode" in section 4.
 - `/healthz` is 503 until each enabled source has a good read. One database login serves every role; for a shared deployment use `docs/deploy.md` "Database logins".
 - Stop: `docker compose down`. Delete the database too: `docker compose down -v`.

@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Docs: Claude Code usage.** A new `docs/claude-code.md` explains how to send each member's Claude Code usage to highwater: the server setup (`claude-code` config block, `HIGHWATER_OTLP_KEY`, `OTLP_DATABASE_URL`, the push database login) and the client setup (the `CLAUDE_CODE_ENABLE_TELEMETRY` and `OTEL_*` variables, as shell exports or a settings `env` block, with `Authorization=Bearer <key>`). It also explains why Docker Compose local mode cannot take teammates' pushes. The README has a short "Claude Code usage" section, `.env.example` lists the two env vars (commented), and the example config has a commented `claude-code:` block.
+
 ## 0.9.3 (2026-12-14)
 
 - **Docker Compose runs with no edits.** `cp .env.example .env`, `cp config/highwater.example.yaml config/highwater.yaml` and `docker compose up -d` now start the dashboard in local mode as they are. `.env.example` sets `HIGHWATER_CONFIG=./config/highwater.yaml`, the file compose mounts, instead of the example config. The example config's `web:` block (Google sign-in for a shared or hosted install) is commented out: its `public_url` is a hosted address, and local mode refused to start with it. The README and AGENTS.md quick starts drop the two manual edits. Local mode's checks are unchanged.

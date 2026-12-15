@@ -1,10 +1,11 @@
-import type { ConnectorDescription } from "../connectors/types.ts";
+import type { ConnectorDescription, HistoryLimit } from "../connectors/types.ts";
 import { mergeRanges, type DayRange } from "../raw-store.ts";
-import { addDays, monthStart } from "../time.ts";
+import { addDays, addMonths, monthStart } from "../time.ts";
 
 /**
  * Which days a collect reads from a vendor. Pure: the raw store's coverage in, day ranges out.
- *   initial      nothing stored yet: from collect.backfill_from (or backfill_days ago) to today;
+ *   initial      nothing stored yet: from collect.backfill_from (a date, or max: the connector's history limit, the
+ *                default) or backfill_days ago, to today;
  *   incremental  from the high-water mark (newest day read) less the connector's settlement lookback, to today;
  *   backfill     (--backfill-from) also the days from that day that no read has covered: missing ranges only;
  *   refetch      (--refetch-from, one named source) everything from that day again: closed history, on request.
@@ -57,14 +58,14 @@ export interface PlanInput {
   lookback: Lookback;
   coverage: DayRange[];
   today: string;
-  /** Where the first read starts (collect.backfill_from, or backfill_days ago). */
+  /** Where the first read starts (initialFrom: a date, or max for the connector's history limit). */
   initialFrom: string;
   /** --backfill-from: fill the days from here that no read covered. */
   backfillFrom?: string;
   /** --refetch-from: read again from here, covered or not. */
   refetchFrom?: string;
-  /** The vendor serves this many days back at most (ConnectorDescription.historyDays). */
-  historyDays?: number;
+  /** The connector's history limit (ConnectorDescription.history): a vendor limit clips every read. */
+  history?: HistoryLimit;
 }
 
 /** Ranges cut to the vendor's history: nothing before `floor` (a range wholly before it is dropped). */
@@ -75,7 +76,7 @@ export function clipToHistory(ranges: DayRange[], floor: string | null): DayRang
 
 export function planFetch(p: PlanInput): FetchPlan {
   const plan = planRanges(p);
-  const floor = p.historyDays != null ? addDays(p.today, -p.historyDays) : null;
+  const floor = p.history?.by === "vendor" ? addDays(p.today, -p.history.days) : null;
   const from = plan.ranges[0]?.from;
   const clipped = floor && from && from < floor ? { from, historyFrom: floor } : null;
   return { ...plan, ranges: clipToHistory(plan.ranges, floor), ...(clipped ? { clipped } : {}) };
@@ -89,4 +90,35 @@ function planRanges(p: PlanInput): FetchPlan {
   const recent = { from: lookbackFrom(p.lookback, hwm, p.today), to: p.today };
   const missing = p.backfillFrom ? missingRanges(covered, p.backfillFrom, p.today) : [];
   return { mode: missing.some((m) => m.to < recent.from) ? "backfill" : "incremental", ranges: mergeRanges([...missing, recent]), hwm };
+}
+
+/**
+ * The first day of a first read: collect.backfill_from when it is a date; with `max` (the default when neither
+ * backfill_from nor backfill_days is set) the connector's history limit; else backfill_days ago.
+ */
+export function initialFrom(collect: { backfill_from: string | null; backfill_days: number | null }, history: HistoryLimit, today: string): string {
+  if (collect.backfill_from && collect.backfill_from !== "max") return collect.backfill_from;
+  if (collect.backfill_from !== "max" && collect.backfill_days != null) return addDays(today, -collect.backfill_days);
+  return addDays(today, -history.days);
+}
+
+/** Calendar months per chunk of a long read (chunkRanges). */
+export const CHUNK_MONTHS = 3;
+
+/**
+ * Ranges cut into chunks of at most CHUNK_MONTHS calendar months, oldest first, so a long first read is stored chunk by
+ * chunk: an interrupted read keeps what it stored, and the next run reads on from its high-water mark. A range that
+ * fits in one chunk is left whole.
+ */
+export function chunkRanges(ranges: DayRange[], months = CHUNK_MONTHS): DayRange[] {
+  const out: DayRange[] = [];
+  for (const r of ranges) {
+    for (let from = r.from; from <= r.to; ) {
+      const end = addDays(addMonths(from, months), -1);
+      const to = end < r.to ? end : r.to;
+      out.push({ from, to });
+      from = addDays(to, 1);
+    }
+  }
+  return out;
 }

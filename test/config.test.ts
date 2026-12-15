@@ -36,6 +36,15 @@ describe("config", () => {
     assert.ok(c.categories.some((k) => k.id === "uncategorized"));
   });
 
+  it("collect.backfill_from takes a date or max; neither it nor backfill_days set means max", () => {
+    assert.deepEqual([parseConfig(MIN).collect.backfill_from, parseConfig(MIN).collect.backfill_days], [null, null]);
+    assert.equal(parseConfig(`${MIN}collect: { backfill_from: max }\n`).collect.backfill_from, "max");
+    assert.equal(parseConfig(`${MIN}collect: { backfill_from: 2025-11-01 }\n`).collect.backfill_from, "2025-11-01");
+    assert.equal(parseConfig(`${MIN}collect: { backfill_days: 90 }\n`).collect.backfill_days, 90);
+    assert.ok(issues(`${MIN}collect: { backfill_from: all }\n`).some((m) => m.startsWith("collect.backfill_from:")));
+    assert.ok(issues(`${MIN}collect: { backfill_days: 0 }\n`).some((m) => m.startsWith("collect.backfill_days:")));
+  });
+
   it("rejects unknown keys and reports every problem at once, with paths", () => {
     const found = issues("version: 1\norg: { name: X, timezone: UTC }\nconnectors:\n  gh: { type: gitlab }\nchecks: { spike: { factr: 3 } }\n");
     assert.ok(found.some((m) => m.startsWith("org.timezone: unknown key")), found.join("\n"));

@@ -3,6 +3,7 @@ import type { Connector } from "../types.ts";
 import { aiOptions, type AiLimits } from "../ai-limits.ts";
 import { collectOpenRouter } from "./monitor.ts";
 import { collectOpenRouterSpend, deriveOpenRouterSpend, fetchOpenRouterSpend } from "./spend.ts";
+import { historyCap } from "../history.ts";
 
 const DEFAULT_SERVICE = "openrouter";
 
@@ -31,6 +32,8 @@ export const openrouter: Connector<OpenRouterOptions> = {
     everyHours: 1,
     settleDays: 1,
     rereadDays: 7,
+    // https://openrouter.ai/docs/api/api-reference/analytics/query-analytics-data : no documented history limit.
+    history: historyCap("OpenRouter documents no history limit for analytics"),
     lookback: { days: 2 },
     onePerType: true,
     // Prepaid credits: a card top-up is the credits bought plus OpenRouter's fee (5.5%, at least $0.80).

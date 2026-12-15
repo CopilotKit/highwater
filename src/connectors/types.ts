@@ -47,8 +47,15 @@ export interface ConnectorDescription {
    * Omitted: `rereadDays`.
    */
   lookback?: { days: number; monthClose?: number };
-  /** How far back the vendor's API serves data, in days before today: a read never starts earlier. Omitted: no limit known. */
-  historyDays?: number;
+  /**
+   * How far back a first read may go (collect.backfill_from: max, the default). Every connector declares it, with the
+   * vendor doc it rests on in a comment:
+   *   vendor  the vendor's API serves no older days: no read ever starts earlier, an explicit date included (logged as
+   *           fetch_history_clipped).
+   *   cap     the vendor documents no limit (or none that applies): `days` is a safe first-read depth, and `why` says
+   *           why. An explicit backfill_from or --backfill-from date may go further.
+   */
+  history: HistoryLimit;
   /**
    * How the vendor account this connector reads is paid, when the connector can see its payments: the "paying an
    * account we can't see" check (spend/unseen.ts) matches card charges against it. Omitted: the check cannot run.
@@ -66,6 +73,9 @@ export interface ConnectorDescription {
    */
   experimental?: string;
 }
+
+/** A connector's history limit (ConnectorDescription.history). */
+export type HistoryLimit = { by: "vendor"; days: number } | { by: "cap"; days: number; why: string };
 
 /**
  * How a vendor account is paid. `monthly`: one bill per month in arrears, the month's spend as read (tax included),

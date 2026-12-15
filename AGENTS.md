@@ -41,9 +41,10 @@ Do not tell the person to run `npx highwater` from a clone. The package is priva
 
 ### Backfill and history
 
-- On a fresh database, the first read starts at `collect.backfill_from` (a `YYYY-MM-DD` date) or, if that is not set, `collect.backfill_days` ago. The default is 90 days (`src/config/index.ts`, `src/spend/run.ts`, `src/spend/windows.ts`).
+- The first read of a connector (nothing of it stored yet) starts at `collect.backfill_from`: a `YYYY-MM-DD` date, or `max`, which reads back to that connector's history limit (`describe.history`). With `collect.backfill_days` and no `backfill_from`, it starts that many days ago. With neither set, the default is `max` (`src/config/index.ts`, `src/spend/run.ts`, `src/spend/windows.ts` `initialFrom`). Later runs stay incremental.
+- A long read goes in chunks of 3 calendar months, oldest first (`chunkRanges`). Each chunk is stored as it is read. If the read fails, the chunks already stored are derived (`source_read_partial`), and the next run reads on from their high-water mark: it does not start again. Raw records and facts are upserts by key, so a re-run adds no rows.
 - `collect --backfill-from YYYY-MM-DD` later fills only the days from that date that no read has covered (`src/cli.ts`).
-- Some vendors serve only limited history (`describe.historyDays`): `aws-cost-explorer` 420 days, `openai` 364, `anthropic` 364, `neon` 365, `expo` 365. An older start is clipped to that limit and logged as `fetch_history_clipped` (`src/spend/run.ts`).
+- Every connector declares `describe.history` (`src/connectors/types.ts`), with the vendor doc it rests on in a comment. `vendor`: the API serves no older days, so every read is clipped to it, an explicit date too, and logged as `fetch_history_clipped`: `aws-cost-explorer` 420 days, `datadog` 420, `azure-cost` 390, `openai` 364, `anthropic` 364, `neon` 365, `expo` 365, `plaid` 730. `cap`: no documented limit, so `max` reads `HISTORY_CAP_DAYS` (730 days, `src/connectors/history.ts`) and an explicit date may go further: `brex`, `mercury`, `ramp`, `cloudflare`, `depot`, `gcp-billing`, `github`, `langsmith`, `openrouter`, `posthog`, `railway`, `vercel`. `billing-mail` is capped at 30 days (its mail query decides what is read) and `claude-code` at 0 (a push source).
 
 ### Deploy
 

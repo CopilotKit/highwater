@@ -3,6 +3,7 @@ import type { Connector } from "../types.ts";
 import { aiOptions, type AiLimits } from "../ai-limits.ts";
 import { collectAnthropic } from "./monitor.ts";
 import { collectAnthropicSpend, deriveAnthropicSpend, fetchAnthropicSpend } from "./spend.ts";
+import { vendorHistory } from "../history.ts";
 
 const DEFAULT_SERVICE = "anthropic";
 
@@ -33,8 +34,9 @@ export const anthropic: Connector<AnthropicOptions> = {
     settleDays: 2,
     rereadDays: 7,
     lookback: { days: 2 },
-    // The analytics API serves starting_at on or after 2026-01-01 and within the last 365 days (usage-cost-analytics-api).
-    historyDays: 364,
+    // https://docs.anthropic.com/en/api/usage-cost-api : the analytics API serves starting_at on or after 2026-01-01 and
+    // within the last 365 days.
+    history: vendorHistory(364),
     onePerType: true,
   },
   options: optionsSchema as Connector<AnthropicOptions>["options"],

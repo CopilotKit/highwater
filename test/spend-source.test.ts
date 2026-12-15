@@ -19,7 +19,7 @@ const read: LedgerRead = {
 };
 
 const acme = spendSource<SpendSourceOptions & { auth: Record<string, never> }>({
-  describe: { type: "acme-card", vendor: "acme", name: "Acme card", defaultCategory: "payments-billing", costType: "card", kinds: ["sku", "other"], credentials: [], everyHours: 1, settleDays: 3, rereadDays: 10 },
+  describe: { type: "acme-card", vendor: "acme", name: "Acme card", defaultCategory: "payments-billing", costType: "card", kinds: ["sku", "other"], credentials: [], everyHours: 1, settleDays: 3, rereadDays: 10, history: { by: "cap", days: 730, why: "test fixture" } },
   options: spendSourceOptions(/^\d{4}$/, object({})),
   fetch: async () => ({ records: [{ kind: "acme.ledger", key: "all", day: null, payload: read }], complete: [], unreadable: 0 }),
   normalize: (records: RawRecord[]) => records[0].payload as LedgerRead,

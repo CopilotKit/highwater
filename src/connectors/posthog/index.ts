@@ -7,6 +7,7 @@ import { parseAmount } from "../money.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 /**
  * PostHog spend per day, product and project, from the organization billing API (posthog.com/docs/api/billing), read only:
@@ -150,6 +151,8 @@ export const posthog: Connector<PosthogOptions> = {
         everyHours: 6,
         settleDays: 2,
         rereadDays: 3,
+    // https://posthog.com/docs/api : at most a year per request (read in spans), no documented history limit.
+    history: historyCap("PostHog documents no history limit for billing spend"),
         // Usage is reported through the previous day ("usage_reported_through"); a day can still move a day later.
         lookback: { days: 3 },
         onePerType: true,

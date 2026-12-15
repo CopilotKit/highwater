@@ -4,6 +4,7 @@ import { firstAmount, parseAmount } from "../money.ts";
 import { entityRecords, payloads, viaRaw } from "../raw.ts";
 import { readSpans } from "../read-loop.ts";
 import { emptyOutput, type CollectContext, type CollectOutput, type Connector, type DeriveContext, type FetchOutput, type PaymentEventInput, type PaymentEventType, type RawRecord } from "../types.ts";
+import { historyCap } from "../history.ts";
 
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -230,6 +231,9 @@ export const billingMail: Connector<MailOptions> = {
     everyHours: 1,
     settleDays: 0,
     rereadDays: 3,
+    // https://developers.google.com/gmail/api/reference/rest/v1/users.messages/list : the `query` option (default
+    // newer_than:3d), not the window, sets what is read.
+    history: historyCap("the mail query sets what is read; payment alerts look back a few days only", 30),
   },
   options: optionsSchema,
   fetch: fetchMail,

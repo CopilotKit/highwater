@@ -119,15 +119,12 @@ One command runs Postgres, the migrations, the hourly collector and the dashboar
 
 ```sh
 git clone https://github.com/CopilotKit/highwater && cd highwater
-cp .env.example .env                                     # fill in your connectors' credentials
-cp config/highwater.example.yaml config/highwater.yaml   # then edit it (see below)
-docker compose up -d                                     # then open http://localhost:8080
+cp .env.example .env
+cp config/highwater.example.yaml config/highwater.yaml
+docker compose up -d
 ```
 
-Before you start:
-
-- In `.env`, set `HIGHWATER_CONFIG=./config/highwater.yaml` (the example names the example config).
-- In `config/highwater.yaml`, enable your connectors and delete the `web:` block at the end. The example's `web.public_url` is a hosted address, and local mode refuses to start with one.
+Then open http://localhost:8080. It runs as is, with no edits. To read your spend, enable your connectors in `config/highwater.yaml`, put their credentials in `.env`, and run `docker compose up -d` again.
 
 The dashboard runs in **local mode**: no sign-in, for you on this machine only. Every page shows a "Local mode: no sign-in" banner. You are `local@localhost`, an admin, so you see the `[admin]` parts too (personal-looking charges, the Excluded row). Local mode is safe by construction:
 
@@ -152,7 +149,7 @@ The dashboard runs in **local mode**: no sign-in, for you on this machine only. 
 
 #### For a shared or hosted install: Google sign-in
 
-To sign in with Google instead, set `HIGHWATER_LOCAL=0` in `.env`, and add a `web` block to the config:
+To sign in with Google instead, set `HIGHWATER_LOCAL=0` in `.env`, and add a `web` block to the config (the example config has one, commented out, at the end):
 
 ```yaml
 web:

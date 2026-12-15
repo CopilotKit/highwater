@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Docker Compose runs with no edits.** `cp .env.example .env`, `cp config/highwater.example.yaml config/highwater.yaml` and `docker compose up -d` now start the dashboard in local mode as they are. `.env.example` sets `HIGHWATER_CONFIG=./config/highwater.yaml`, the file compose mounts, instead of the example config. The example config's `web:` block (Google sign-in for a shared or hosted install) is commented out: its `public_url` is a hosted address, and local mode refused to start with it. The README and AGENTS.md quick starts drop the two manual edits. Local mode's checks are unchanged.
+
 ## 0.9.2 (2026-12-14)
 
 - **Docker Compose: one command.** `docker compose up -d` runs Postgres 18, the migrations, the collector (a `collect` run each hour) and the dashboard on one machine. `compose.yaml` uses the published image `ghcr.io/copilotkit/highwater:0.9.2` (`HIGHWATER_VERSION` picks another tag; the release steps in `CONTRIBUTING.md` now move it); `compose.build.yaml` builds it from the checkout. Every value comes from `.env`, compose points `DATABASE_URL` at its own Postgres, and only the dashboard port is published, on 127.0.0.1. `.env.example` lists the new optional variables: `POSTGRES_PASSWORD`, `HIGHWATER_VERSION`, `HIGHWATER_PORT` and `HIGHWATER_COLLECT_INTERVAL`. The AI key runway monitor is not a service: `docker compose run --rm --no-deps web runway` runs it. `POSTGRES_PASSWORD` goes into a URL, so it takes letters, digits and `- . _ ~` only.

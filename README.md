@@ -111,6 +111,49 @@ With `web.auth`, every other route is behind one login gate:
 
 ## Quick start
 
+### Run with Docker Compose
+
+One command runs Postgres, the migrations, the hourly collector and the dashboard. You need Docker with Compose v2.
+
+```sh
+git clone https://github.com/CopilotKit/highwater && cd highwater
+cp .env.example .env                                     # fill in your connectors' credentials
+cp config/highwater.example.yaml config/highwater.yaml   # then edit it (see below)
+docker compose up -d
+```
+
+Set `HIGHWATER_CONFIG=./config/highwater.yaml` in `.env` (the example names the example config). In `config/highwater.yaml`, enable your connectors and set up the dashboard sign-in for this machine:
+
+```yaml
+web:
+  public_url: http://localhost:8080
+  auth:
+    provider: google
+    allowed_domains: [example.com]               # your Google Workspace domain
+    authorized_users: [you@example.com]          # who may sign in
+    authorized_admins: [you@example.com]         # who also sees the admin-only parts
+    cookie: { name: highwater_session, secure: false }   # plain http on localhost
+```
+
+Create a Google OAuth client (type "Web application") with the redirect URI `http://localhost:8080/auth/callback`, and put its id and secret in `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` in `.env`. Set `WEB_SESSION_SECRET` to at least 32 random characters (`openssl rand -base64 48`). Then open <http://localhost:8080>.
+
+| Service | What it does |
+|---|---|
+| `postgres` | Postgres 18, data in the `pgdata` volume. Not published on the host |
+| `migrate` | `migrate` once, then exits. The collector and the dashboard start after it succeeds |
+| `collector` | `collect` every hour (`HIGHWATER_COLLECT_INTERVAL` seconds). A failed run is logged and tried again at the next interval |
+| `web` | The dashboard, `/livez` and `/healthz`, on `127.0.0.1:8080` only (`HIGHWATER_PORT`) |
+
+- Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. Set `POSTGRES_PASSWORD` in `.env` before the first start to change the local database password.
+- The image is `ghcr.io/copilotkit/highwater:0.9.1` (`HIGHWATER_VERSION` picks another tag). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- There is no local sign-in mode. The dashboard always needs `web.auth`. Without it, `web` listens on 127.0.0.1 inside its container and serves only the health checks, so nothing on the host reaches it.
+- `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
+- Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm web config check`.
+- Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.
+- One database login serves every role here. For a shared deployment, follow [docs/deploy.md](docs/deploy.md).
+
+### Run from a clone
+
 You need Node.js 22.18 or later and Postgres 16 or later.
 
 ```sh

@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Docker Compose: one command.** `docker compose up -d` runs Postgres 18, the migrations, the collector (a `collect` run each hour) and the dashboard on one machine. `compose.yaml` uses the published image `ghcr.io/copilotkit/highwater:0.9.1` (`HIGHWATER_VERSION` picks another tag); `compose.build.yaml` builds it from the checkout. Every value comes from `.env`, compose points `DATABASE_URL` at its own Postgres, and only the dashboard port is published, on 127.0.0.1. `.env.example` lists the new optional variables: `POSTGRES_PASSWORD`, `HIGHWATER_VERSION`, `HIGHWATER_PORT` and `HIGHWATER_COLLECT_INTERVAL`. The dashboard still needs Google sign-in (`web.auth`) on a local machine: the README "Run with Docker Compose" shows the local `web` block and redirect URI.
+
 ## 0.9.1 (2026-12-14)
 
 - **New logo, in light and dark.** The mark is the original dashed high-water line, broken by one wave crest. It is drawn on a 32px grid with round-cap strokes, in `#ffd23f` on dark backgrounds and `#a37800` on light ones (4.0:1 on white). The wordmark is JetBrains Mono Bold as outlined paths, so it needs no font. The masters are in `site/brand/`. `node scripts/brand-assets.ts` renders `favicon.ico` (16, 32, 48), `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, `og.png` and `og-light.png` from them with `rsvg-convert`. `site/favicon.svg` switches between day and night itself. The site adds a web manifest and the new og:image. The dashboard's top bar shows the logo in the page's light or dark colors. Its head has the favicon and the site's og:image and twitter:image. The README shows the logo with a `<picture>` for light and dark. `site/favicon-32.png` is removed: `favicon.ico` replaces it.

@@ -80,6 +80,29 @@ A deployment has three parts: one image that runs two roles, and a database (`RE
 
 ## 3. Run
 
+### One command: Docker Compose
+
+`compose.yaml` runs everything on one machine (`README.md` "Run with Docker Compose"):
+
+1. `cp .env.example .env` and fill in the connectors' credentials. Set `HIGHWATER_CONFIG=./config/highwater.yaml`.
+2. `cp config/highwater.example.yaml config/highwater.yaml` and edit it. For the dashboard, `web.public_url: http://localhost:8080` and a `web.auth` block (with `cookie: { name: highwater_session, secure: false }` for plain http). The person registers `http://localhost:8080/auth/callback` with a Google OAuth client and sets `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and `WEB_SESSION_SECRET` in `.env`.
+3. `docker compose up -d`.
+
+| Service | What it runs |
+|---|---|
+| `postgres` | `postgres:18`, volume `pgdata`, not published on the host |
+| `migrate` | `migrate` once; `collector` and `web` wait until it exits 0 (`service_completed_successfully`) |
+| `collector` | `collect` in a loop, every `HIGHWATER_COLLECT_INTERVAL` seconds (default 3600) |
+| `web` | `web` on `127.0.0.1:${HIGHWATER_PORT:-8080}`; its container health check is `/livez` |
+
+- Compose sets `DATABASE_URL` to its own Postgres (`POSTGRES_PASSWORD`, default `highwater`); the `.env` value is ignored. `./config` is mounted read-only at `/app/config`, so the relative `HIGHWATER_CONFIG` resolves the same inside the container.
+- Image: `ghcr.io/copilotkit/highwater:${HIGHWATER_VERSION:-0.9.1}`. Build from the checkout instead: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- There is no local or development sign-in mode (`src/web.ts`, `src/auth/`). Without `web.auth`, `web` binds 127.0.0.1 inside its container, so the published port reaches nothing; the dashboard needs Google sign-in even locally. Do not suggest a bypass.
+- `/healthz` is 503 until each enabled source has a good read. One database login serves every role; for a shared deployment use `docs/deploy.md` "Database logins".
+- Stop: `docker compose down`. Delete the database too: `docker compose down -v`.
+
+### Commands
+
 | Task | Command (`src/cli.ts`) |
 |---|---|
 | Apply migrations | `node src/cli.ts migrate` (`collect`, `rederive` and `runway` also apply them first) |

@@ -93,14 +93,19 @@ export function startWeb(o: WebOptions): Server {
   const host = local ? local.host : auth ? undefined : LOCAL_ONLY_HOST;
   if (!auth) log({ event: "web_auth_disabled", host: LOCAL_ONLY_HOST, reason: "no web.auth in the config: listening on 127.0.0.1 only and serving /livez and /healthz only" });
 
-  return createServer(async (req, res) => {
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
     // Local mode serves this machine only: a local socket peer, a local Host (no DNS rebinding) and no proxy header.
     const refused = local ? localRequestRefusal(req, local) : null;
     if (refused) {
       log({ event: "web_local_refused", reason: refused, peer: req.socket.remoteAddress ?? null });
       return res.writeHead(403, { "Content-Type": "text/plain" }).end("local mode: this machine only\n");
     }
-    const url = new URL(req.url ?? "/", "http://local");
+    // A request target that is no URL (`//`, `//[`, `http://[`) is answered 400 and logged: it never reaches a handler.
+    const url = URL.parse(req.url ?? "/", "http://local");
+    if (!url) {
+      log({ event: "web_bad_request", target: (req.url ?? "").slice(0, 200), peer: req.socket.remoteAddress ?? null });
+      return res.writeHead(400, { "Content-Type": "text/plain" }).end("bad request\n");
+    }
     const health = open[url.pathname];
     if (health) return health(res);
     // Push sources: authorized by their own ingest key (never a login). With none configured, a plain 404 below.
@@ -128,5 +133,14 @@ export function startWeb(o: WebOptions): Server {
       return notFound(res);
     }
     return page(req, res, user);
+  };
+
+  return createServer((req, res) => {
+    // The safety net: a handler that throws answers 500 for its own request; it never stops the server.
+    handle(req, res).catch((e: unknown) => {
+      log({ event: "web_request_failed", path: URL.parse(req.url ?? "/", "http://local")?.pathname ?? null, error: safeError(e), ...errorDetail(e) });
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end("server error\n");
+      else res.destroy();
+    });
   }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
 }

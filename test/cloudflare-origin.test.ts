@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -94,6 +95,19 @@ async function call(w: Web, path: string, headers: Record<string, string> = {}, 
   return { status: r.status, body, log };
 }
 
+/** A request with its path sent exactly as given (fetch would normalize it): the status only. */
+function raw(w: Web, method: string, path: string): Promise<number> {
+  const u = new URL(w.url);
+  return new Promise((resolve, reject) => {
+    const r = request({ host: u.hostname, port: u.port, method, path, headers: { "content-type": "application/json" } }, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    r.on("error", reject);
+    r.end(method === "POST" ? "{}" : undefined);
+  });
+}
+
 const OTLP = "/otlp/v1/metrics";
 const json = { "content-type": "application/json" };
 const ORIGIN = { "x-origin-auth": SECRET };
@@ -143,6 +157,21 @@ describe("HIGHWATER_CLOUDFLARE: the real web process", () => {
         assert.equal(JSON.stringify(r.log).includes("wrong"), r.log?.reason === "wrong_header", "nor the header sent (only the reason)");
       }
     }
+    // Only the exact health paths are exempt: no spelling of them reaches past the lock.
+    const near: [string, string][] = [
+      ["GET", "//livez"],
+      ["GET", "/livez/../api/x"],
+      ["GET", "/LIVEZ"],
+      ["GET", "/%6civez"],
+      ["GET", "/livez/"],
+      ["GET", "/livez%2f..%2fapi"],
+      ["GET", "/\\livez"],
+      ["HEAD", "/"],
+      ["OPTIONS", OTLP],
+      ["POST", `//x${OTLP}`],
+    ];
+    for (const [method, path] of near) assert.equal(await raw(w, method, path), 403, `${method} ${path}`);
+    assert.equal(await raw(w, "GET", "/livez?x=1"), LIVEZ, "a query string is still /livez");
     assert.equal((await call(w, "/livez")).status, LIVEZ, "/livez needs no header");
     const h = await call(w, "/healthz");
     assert.notEqual(h.status, 403, "/healthz needs no header");

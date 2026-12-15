@@ -19,6 +19,7 @@ import { pgKv } from "./state.ts";
 import { localParts } from "./time.ts";
 import { pushDisabled, pushEndpoint } from "./receive.ts";
 import { startWeb } from "./web.ts";
+import { CLOUDFLARE_ENV, cloudflareLock } from "./cloudflare.ts";
 
 export const jsonLog = (m: Record<string, unknown>) => console.log(JSON.stringify(m));
 
@@ -174,6 +175,10 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     // Fail closed: a configured login with a missing secret, or local mode (HIGHWATER_LOCAL=1) where it is refused,
     // stops here, before anything listens.
     const { auth, local } = webLogin(config, env, jsonLog);
+    // The origin lock (HIGHWATER_CLOUDFLARE): on without its secret, or an unknown value, stops here too. Local mode
+    // serves this machine only and never runs behind Cloudflare, so it does not read the flag.
+    const cloudflare = local ? null : cloudflareLock(env);
+    if (local && env[CLOUDFLARE_ENV]?.trim()) jsonLog({ event: "cloudflare_ignored", reason: "local mode serves this machine only" });
     // Push sources (Connector.receive) write through their own ingest login; the dashboard keeps the read-only one.
     // One without its env vars never stops the web: it is logged once (push_disabled) and its path answers 503.
     const pushes = pushConnectors(config).map((k) => {
@@ -189,7 +194,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     else if (reviewUrl && !auth) jsonLog({ event: "reviews_disabled", reason: "no web.auth: reviews need a signed-in admin" });
     else if (reviewUrl && local) jsonLog({ event: "reviews_disabled", reason: "local mode: reviews record who decided, and the local user is nobody in particular" });
     const reviewDb = reviewUrl && auth && !local ? connect(reviewUrl, jsonLog) : null;
-    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local });
+    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local, cloudflare });
     return new Promise<number>(() => undefined);
   }
   console.error(USAGE);

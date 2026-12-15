@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
 import type { ConnectorConfig } from "./config/index.ts";
 import { ReceiveError, type ReceiveContext, type Receiver } from "./connectors/types.ts";
+import { clientIp } from "./cloudflare.ts";
 import { addReported, inTransaction, type Db } from "./db.ts";
 import { errorDetail, safeError } from "./errors.ts";
 import { pushState, rawExists, writePushed } from "./raw-store.ts";
@@ -102,7 +103,9 @@ export function pushEndpoint(o: PushEndpointOptions): (req: IncomingMessage, res
       // Close the connection on a refusal: an unread body must not be taken for the next request.
       const close = status >= 400 && !req.complete ? { Connection: "close" } : {};
       res.writeHead(status, { "Content-Type": "application/json", ...headers, ...close }).end(body ?? (status < 400 ? "" : JSON.stringify({ code: status, message: outcome })));
-      log({ event: "push_request", connector: k.id, path: url.pathname, method, status, outcome, ms: Date.now() - t0, ...extra });
+      // A refusal names the client address when the origin lock is on (cloudflare.ts): an accepted push never does.
+      const ip = status >= 400 ? clientIp(req) : undefined;
+      log({ event: "push_request", connector: k.id, path: url.pathname, method, status, outcome, ms: Date.now() - t0, ...(ip !== undefined ? { ip } : {}), ...extra });
       return true;
     };
 

@@ -115,6 +115,21 @@ With `web.auth`, every other route is behind one login gate:
 
 **Local mode** (`HIGHWATER_LOCAL=1`, exactly `1`) replaces the sign-in for one person on their own machine: every request is `local@localhost`, an admin, and every page says so in a banner. It serves only requests whose socket peer is loopback, whose `Host` names this machine and that carry no proxy header (`src/auth/local.ts`), binds 127.0.0.1, and refuses to start under `NODE_ENV=production`, on a hosting platform, or with a `web.public_url` that is not localhost. Docker Compose uses it by default ("Run with Docker Compose" below).
 
+**Behind Cloudflare** (`HIGHWATER_CLOUDFLARE`, off by default). A host such as Railway also answers anyone who connects to it directly, so the web service can refuse every request that did not come through Cloudflare. Cloudflare adds the header `X-Origin-Auth: <secret>` to each request it forwards (a request header transform rule), and the web service checks it in constant time (`src/cloudflare.ts`):
+
+| `HIGHWATER_CLOUDFLARE` | What the web service does |
+|---|---|
+| unset, empty or `0` | Nothing: exactly as without it. `CF-Connecting-IP` is never read |
+| `1` | A request without the right `X-Origin-Auth` gets 403 `forbidden` |
+| `log` | Watch only: such a request is served as usual and logged as it would be refused (`would_block`). Use it to check the Cloudflare setup before `1` |
+
+- `HIGHWATER_CLOUDFLARE_SECRET` holds the secret. With `1` or `log` and no secret (or any other value of the flag), `web` refuses to start: it never runs unprotected by mistake. Generate it with `openssl rand -hex 32`.
+- `/livez` and `/healthz` need no header: the host's health checks do not pass through Cloudflare.
+- Each refused request is logged as `web_origin_refused` with `mode`, `reason` (`no_header` or `wrong_header`), method, path, client address and user agent. The secret and the header sent are never logged.
+- `CF-Connecting-IP` is the client address in the logs only on a request that carried the right header; on any other request it is ignored (anyone can send it) and the socket peer is logged. With the flag on, a refused push (`push_request` with a 4xx status) logs that address too. The push rate limit is one bucket for all senders, not per address, so the address changes no limit.
+- Cloudflare config, not code: the Claude Code push path (`/otlp/v1/metrics`, under `/otlp/*`) is sent by machines, which cannot answer a bot challenge, so their usage never arrives if Cloudflare challenges them. On a Pro or higher zone, use Super Bot Fight Mode and add a WAF custom rule with the Skip action that skips Super Bot Fight Mode for `starts_with(http.request.uri.path, "/otlp/")`. On a Free zone, Bot Fight Mode cannot be skipped or bypassed by any WAF custom rule: turn Bot Fight Mode off, or the pushes are challenged.
+- Local mode does not read `HIGHWATER_CLOUDFLARE`: it serves this machine only.
+
 ## Quick start
 
 ### Run with Docker Compose
@@ -146,7 +161,7 @@ The dashboard runs in **local mode**: no sign-in, for you on this machine only. 
 
 - Not included: the AI key runway monitor. Run it once with `docker compose run --rm --no-deps web runway`, and schedule that line with cron if you use it.
 - Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. To change the local database password, set `POSTGRES_PASSWORD` in `.env` before the first start. It goes into a URL, so use only letters, digits and `- . _ ~` (`openssl rand -hex 24`).
-- The image is `ghcr.io/copilotkit/highwater:0.9.4`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- The image is `ghcr.io/copilotkit/highwater:0.9.5`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 - `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
 - Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm --no-deps web config check`.
 - Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.

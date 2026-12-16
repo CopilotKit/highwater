@@ -156,7 +156,12 @@ const alertsSchema = object({
 });
 
 const outputsSchema = object({
-  slack: object({ channels: record(object({ webhook_env: envName() }), { keyPattern: ID }) }),
+  slack: object({
+    // A bot token for the digest chart (outputs.digest.chart): files:write to upload, channels:read and groups:read to find
+    // each channel by its name here. Webhooks cannot upload files. The bot must be a member of the channel.
+    bot_token_env: optional(envName()),
+    channels: record(object({ webhook_env: envName() }), { keyPattern: ID }),
+  }),
   notion: object({
     token_env: envName("NOTION_TOKEN"),
     spend_page_id: optional(string()),
@@ -166,7 +171,11 @@ const outputsSchema = object({
     // The AI key monitor's daily history database.
     history_database_id: optional(string()),
   }),
-  digest: object({ time: string({ default: "08:00", pattern: TIME, hint: "HH:MM" }), weekly_on: string({ default: "monday", enum: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] }) }),
+  digest: object({ time: string({ default: "08:00", pattern: TIME, hint: "HH:MM" }), weekly_on: string({ default: "monday", enum: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] }),
+    // Post the digest as the dashboard's daily spend chart (a PNG uploaded with the bot token), not text. Without the
+    // bot token's value at run time the digest falls back to text.
+    chart: boolean(false),
+  }),
   heartbeat: object({ url_env: optional(envName()) }),
   // The dashboard base URL for links in alerts (<url>/alerts). Empty = web.public_url; neither = no link.
   dashboard_url: optional(string()),
@@ -446,6 +455,10 @@ for (const s of services) {
     if (!channels.has(ch)) issues.push({ path, message: `no Slack channel "${ch}" under outputs.slack.channels` });
   };
   if (root.alerts.default_route) channelRef(root.alerts.default_route, "alerts.default_route");
+  if (root.outputs.digest.chart) {
+    // The digest goes to the default route; the chart is uploaded there with the bot token, to the channel of that name.
+    if (!root.outputs.slack.bot_token_env) issues.push({ path: "outputs.slack.bot_token_env", message: "is required when outputs.digest.chart is true" });
+  }
   root.alerts.routes.forEach((r, i) => {
     r.to.forEach((ch, j) => channelRef(ch, `alerts.routes[${i}].to[${j}]`));
     r.mention.forEach((p, j) => personRef(p, `alerts.routes[${i}].mention[${j}]`));
@@ -560,6 +573,8 @@ export function requiredEnv(c: SpendConfig, env: Record<string, string | undefin
     for (const [ch, v] of Object.entries(c.outputs.slack.channels)) out.push({ name: v.webhook_env, path: `outputs.slack.channels.${ch}.webhook_env`, required: true });
     if (usesNotion(c)) out.push({ name: c.outputs.notion.token_env, path: "outputs.notion.token_env", required: true });
     if (c.outputs.heartbeat.url_env) out.push({ name: c.outputs.heartbeat.url_env, path: "outputs.heartbeat.url_env", required: true });
+    // Optional: without it the digest is posted as text.
+    if (c.outputs.digest.chart && c.outputs.slack.bot_token_env) out.push({ name: c.outputs.slack.bot_token_env, path: "outputs.slack.bot_token_env", required: false });
   }
   return out;
 }

@@ -1,12 +1,13 @@
 import type { SpendConfig } from "../config/index.ts";
 import type { RunInfo } from "../db.ts";
 import { localDayLabels, localDays, localToday } from "../local-day.ts";
-import { addDays, fmtLocal } from "../time.ts";
+import { addDays, DAY_MS, fmtLocal } from "../time.ts";
 import { Level, LEVEL_NAMES, type LevelValue } from "../types.ts";
-import { isOpen, UNSEEN_CHECK, type AlertRow, type PlannedAlert } from "./alerts.ts";
+import { isOpen, QUIET_CLOSES, UNSEEN_CHECK, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { DayEval } from "./checks.ts";
 import { cardLimitText, cardScopeLabel, declineAmount, outboundVendor, paymentText } from "./evaluate.ts";
-import { lastMonthTotal, monthProjection, monthToDate, scopeBilling, sumWindow, topOnDay, type SeriesSet } from "./series.ts";
+import { monthProjection, monthToDate, scopeBilling, sumWindow, topOnDay, type SeriesSet } from "./series.ts";
+import { DIGEST_ONLY_CHECKS } from "./notices.ts";
 import { unseenAlertText, unseenAlertTitle } from "./unseen.ts";
 
 /** Money in words: whole dollars from $1,000 up, cents below. `cents`: always to the cent (an amount people look up). */
@@ -100,7 +101,7 @@ export const alertSummary = (r: Outbound & Pick<AlertRow, "level">): string => `
  * The base is `outputs.dashboard_url`, else `web.public_url`; null when neither is set.
  */
 export function alertLink(config: SpendConfig, r: Pick<AlertRow, "check">): string | null {
-  const base = (config.outputs.dashboard_url || config.web.public_url)?.replace(/\/+$/, "");
+  const base = dashboardLink(config);
   if (!base) return null;
   const section = r.check === UNSEEN_CHECK ? "#unseen" : CARD_CHECKS.has(r.check) || r.check === "stale_source" ? "" : "#al";
   return `${base}/alerts${section}`;
@@ -267,15 +268,18 @@ export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route =
   return lines.join("\n");
 }
 
-function pad(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n - 1)}~` : s.padEnd(n);
-}
-
 export interface DigestInput {
   ctx: MessageContext;
   alerts: AlertRow[];
   runs: Map<string, RunInfo>;
   localDate: string;
+  /** Short lines from outside the collector (the AI keys line), one each, shown after the digest's notice lines and before the dashboard link. */
+  extra?: string[];
+  /**
+   * When the previous digest was built (run.ts: its marker's time): the notices the collector noticed after it are this
+   * digest's (digestNoticeLines). Left out, a day before ctx.now.
+   */
+  since?: Date | null;
 }
 
 /** Open alerts, worst and most recently flagged first, one line each: the first `max`, then how many more. */
@@ -308,25 +312,73 @@ export function formatGoLive(ctx: MessageContext, open: AlertRow[]): string {
   return lines.join("\n");
 }
 
-/** The morning digest: yesterday, 7 days and month to date by service; open alerts; source health. */
-export function formatDigest(d: DigestInput): string {
+/**
+ * The dashboard's base URL, for the digest's link and each alert's (alertLink): outputs.dashboard_url, else (unset or
+ * empty) the web service's public URL, without a trailing slash; null when neither is set.
+ */
+export function dashboardLink(config: SpendConfig): string | null {
+  return (config.outputs.dashboard_url || config.web.public_url)?.replace(/\/+$/, "") || null;
+}
+
+/**
+ * The digest's first line: the company's spend yesterday, over 7 days and month to date (net), and how many alerts are
+ * open. Spend by service is on the dashboard, behind its sign-in: never in the digest.
+ */
+export function digestHeadline(d: DigestInput): string {
   const { config, set, todayVendor } = d.ctx;
-  const fmtDay = shownDays(d.ctx).label;
   const cur = config.org.currency;
   const yesterday = addDays(todayVendor, -1);
-  const lines: string[] = [`*Spend digest* for ${d.localDate}. Money is net.`, "```"];
-  lines.push(`${pad("Service", 34)} ${"Yesterday".padStart(11)} ${"7 days".padStart(11)} ${"Month".padStart(11)} ${"Last month".padStart(11)}`);
-  const services = [...set.all.values()].filter((x) => x.scope.level === "service").sort((a, b) => monthToDate(b.series, todayVendor) - monthToDate(a.series, todayVendor));
-  for (const x of services) {
-    const s = x.series;
-    const y = sumWindow(s, s.net, yesterday, 1);
-    lines.push(`${pad(x.scope.label, 34)} ${money(y, cur).padStart(11)} ${money(sumWindow(s, s.net, yesterday, 7), cur).padStart(11)} ${money(monthToDate(s, todayVendor), cur).padStart(11)} ${money(lastMonthTotal(s, todayVendor), cur).padStart(11)}`);
-  }
+  const open = d.alerts.filter((a) => isOpen(a.state)).length;
   const co = set.all.get("company")?.series;
-  if (co) lines.push(`${pad("Total", 34)} ${money(sumWindow(co, co.net, yesterday, 1), cur).padStart(11)} ${money(sumWindow(co, co.net, yesterday, 7), cur).padStart(11)} ${money(monthToDate(co, todayVendor), cur).padStart(11)} ${money(lastMonthTotal(co, todayVendor), cur).padStart(11)}`);
-  lines.push("```");
+  const spend = co ? ` Yesterday ${money(sumWindow(co, co.net, yesterday, 1), cur)}, 7 days ${money(sumWindow(co, co.net, yesterday, 7), cur)}, month to date ${money(monthToDate(co, todayVendor), cur)} (net).` : "";
+  return `*Spend digest* for ${d.localDate}.${spend} Open alerts: ${open}.`;
+}
+
+/** At most this many names on one digest line; the rest are counted. */
+const DIGEST_LINE_NAMES = 5;
+
+/**
+ * An alert as the digest names it: its type and what it is about, never a card or its holder. A card's part of a
+ * title (" · card ••1234") is cut off, and a title that still names a card is left as its type alone.
+ */
+export function digestName(a: Outbound): string {
+  const title = alertTitle(a).split(" · ")[0];
+  return /••|\bcard\b/i.test(title) ? checkName(a.check) : title;
+}
+
+/** "a; b; c and 2 more". */
+const nameList = (names: string[]) => `${names.slice(0, DIGEST_LINE_NAMES).join("; ")}${names.length > DIGEST_LINE_NAMES ? ` and ${names.length - DIGEST_LINE_NAMES} more` : ""}`;
+
+/**
+ * The notices the digest carries, one short line each: the alerts whose digest notice a run noticed after the previous
+ * digest (`since`, else a day before ctx.now) and up to ctx.now (AlertRow.noticedAt, stamped by that run), so each
+ * change is listed by one digest, whatever its data day. What closed: an announced alert's CLOSED notice (alerts.ts:
+ * a close that posted nothing, never announced or in QUIET_CLOSES, is not listed). What opened: the rest, on the
+ * digest-only checks (notices.ts DIGEST_ONLY_CHECKS: week over week, new spender). Empty lines are left out.
+ */
+export function digestNoticeLines(d: Pick<DigestInput, "ctx" | "alerts" | "since">): string[] {
+  const now = d.ctx.now.getTime();
+  const since = d.since?.getTime() ?? now - DAY_MS;
+  const noticed = d.alerts.filter((a) => a.noticedAt != null && a.noticedAt.getTime() > since && a.noticedAt.getTime() <= now);
+  const closed = noticed.filter((a) => a.state === "closed" && a.sentLevel > Level.OK && !QUIET_CLOSES.has(a.closeReason ?? ""));
+  const opened = noticed.filter((a) => DIGEST_ONLY_CHECKS.has(a.check) && !closed.includes(a));
+  const out: string[] = [];
+  if (opened.length) out.push(`New since yesterday: ${nameList(opened.map(digestName))}`);
+  if (closed.length) out.push(`Closed since yesterday: ${nameList(closed.map(digestName))}`);
+  return out;
+}
+
+/**
+ * The morning digest, as text or as the comment of the dashboard's daily spend chart (outputs/chart.ts): the headline,
+ * open alerts, source health, the notices it carries, DigestInput.extra and the dashboard link. No spend by service:
+ * that stays on the dashboard.
+ */
+export function formatDigest(d: DigestInput): string {
+  const { config } = d.ctx;
+  const fmtDay = shownDays(d.ctx).label;
+  const lines: string[] = [digestHeadline(d)];
   const open = d.alerts.filter((a) => isOpen(a.state));
-  lines.push(`*Open alerts: ${open.length}*`, ...openAlertLines(open, fmtDay));
+  if (open.length) lines.push(...openAlertLines(open, fmtDay));
   // Runway-only connectors (no collect) are read by the runway command, not here.
   const src = config.connectors.filter((k) => k.connector.collect).map((k) => {
     if (!k.enabled) return `${k.id} off`;
@@ -337,5 +389,8 @@ export function formatDigest(d: DigestInput): string {
   lines.push(`Sources: ${src.join("; ")}`);
   const unparsed = [...d.runs.values()].reduce((s, r) => s + (r.unparsed ?? 0), 0);
   if (unparsed) lines.push(`Billing mail not understood in the last read: ${unparsed}. Add a rule if it matters.`);
+  lines.push(...digestNoticeLines(d), ...(d.extra ?? []).filter((l) => l.trim()));
+  const url = dashboardLink(config);
+  if (url) lines.push(`Dashboard: ${url}`);
   return lines.join("\n");
 }

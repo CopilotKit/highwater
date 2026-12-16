@@ -22,21 +22,23 @@ import {
 } from "../db.ts";
 import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
 import { rawPair } from "../connectors/raw.ts";
-import { errorFields, safeError } from "../errors.ts";
+import { errorDetail, errorFields, safeError } from "../errors.ts";
 import { loadCoverage, writeRaw } from "../raw-store.ts";
 import type { NotionApi } from "../notion-http.ts";
 import { rewritePage, updateServiceRow, upsertAlerts } from "../outputs/notion.ts";
-import type { Outputs, PostResult } from "../outputs/sinks.ts";
+import { digestChartSvg, readDigestChart, renderPng } from "../outputs/chart.ts";
+import type { Outputs, PostResult, UploadFile } from "../outputs/sinks.ts";
+import { dayRange } from "../dashboard/v2/html.ts";
 import { localDays } from "../local-day.ts";
 import { KvState, pgKv } from "../state.ts";
 import { addDays, DAY_MS, HOUR_MS, isoDay, localParts, reachedLocal } from "../time.ts";
 import { Level, LEVEL_NAMES, type FetchLike } from "../types.ts";
-import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
+import { loadAlerts, markNoticed, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
 import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { Scope } from "./checks.ts";
 import { noticePosting } from "./notices.ts";
 import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, staleConditions, trendScope, type Condition } from "./evaluate.ts";
-import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
+import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type DigestInput, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rederive } from "./derive.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
@@ -61,6 +63,12 @@ export interface CollectOptions {
   /** Read again from this day, stored or not (closed history): only for the connector ids in `refetch`. */
   refetchFrom?: string;
   refetch?: string[];
+  /**
+   * More short lines for the daily digest, from outside the collector: the AI keys line (the runway monitors' key-limit
+   * status). Called only when the digest is due. A failure is logged (`digest_lines_failed`) and the digest goes without
+   * them.
+   */
+  digestLines?: () => Promise<string[]>;
 }
 
 export interface SourceResult {
@@ -74,7 +82,10 @@ export interface SourceResult {
 }
 
 export interface CollectSummary {
-  /** No due source failed, one has a good read (this run or before), and every message that had a channel went out. */
+  /**
+   * No due source failed, one has a good read (this run or before), and every message that had a channel went out as
+   * configured: a digest that went as text because its chart could not be drawn or uploaded counts as a failed post.
+   */
   good: boolean;
   sources: SourceResult[];
   /** unrouted: notices with no channel (live): logged, not sent, not marked sent. */
@@ -178,15 +189,31 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
 }
 
 /**
- * What one notice is, for remembering which channels already got it: opened and raised share the level
- * (a retried "opened" may come back as "raised"), closed once.
+ * What one posted notice is, for remembering which channels already got it. Only "opened" and "raised" are posted
+ * (notices.ts: "closed" goes to the digest), and they share the level: a retried "opened" may come back as "raised".
  */
-function deliveryKey(p: PlannedAlert, localDate: string): string {
-  const what = p.notice === "closed" ? "closed" : `level-${p.row.peakLevel}`;
-  return `${deliveryPrefix(p.row.alertKey)}${what}`;
+function deliveryKey(p: PlannedAlert): string {
+  return `${deliveryPrefix(p.row.alertKey)}level-${p.row.peakLevel}`;
 }
 
 const deliveryPrefix = (alertKey: string) => `posted#${alertKey}#`;
+
+/** One per local day a digest went out (`dry-` before it for a dry run's): `digest#<local date>`. */
+const DIGEST_PREFIX = "digest#";
+
+/**
+ * A day's digest is out (or the go-live summary stood in for it). The marker keeps the run's time, the `since` of the
+ * next digest (lastDigestAt), on the same clock as each alert's noticed time (alert-store.ts markNoticed). `at` is
+ * the run's time unless the caller says otherwise.
+ */
+async function putDigestMarker(o: CollectOptions, name: string, at: Date = o.now): Promise<void> {
+  await o.db.query("insert into marker (name, created_at) values ($1, $2) on conflict do nothing", [name, at]);
+}
+
+/** When the previous digest (live, or dry: by `prefix`) went out, or null before the first. */
+async function lastDigestAt(o: CollectOptions, prefix: string): Promise<Date | null> {
+  return (await o.db.query<{ at: Date | null }>("select max(created_at) as at from marker where starts_with(name, $1)", [prefix])).rows[0]?.at ?? null;
+}
 
 /** Set once the first live run has posted its go-live summary. */
 const LIVE_MARKER = "live#started";
@@ -214,7 +241,7 @@ async function newSourceScopes(o: CollectOptions, sources: SourceResult[], goLiv
 
 /**
  * An alert's close is stored: forget which channels got its notices. A condition that comes back on the
- * same local day reuses the key, and old markers would swallow its OPENED and CLOSED as "already sent".
+ * same local day reuses the key, and old markers would swallow its OPENED or RAISED as "already sent".
  */
 async function forgetDeliveries(o: CollectOptions, row: AlertRow): Promise<void> {
   const n = (await deleteMarkers(o.db, deliveryPrefix(row.alertKey))) + (await deleteMarkers(o.db, goLiveMarker(row.alertKey))) + (await deleteMarkers(o.db, newSourceMarker(row.alertKey)));
@@ -280,6 +307,41 @@ async function unseenConditions(o: CollectOptions, today: string): Promise<Condi
   for (const x of r.results) o.log({ event: "unseen_account_checked", ...x });
   o.log({ event: "unseen_account_evaluated", services: connected.length, checked: r.results.filter((x) => x.state === "checked").length, open: r.conditions.length, scopes: r.conditions.map((c) => c.scope.key) });
   return r.conditions;
+}
+
+/** The digest lines from the digestLines hook; none when it is not set or fails (logged as `digest_lines_failed`). */
+async function extraDigestLines(o: CollectOptions): Promise<string[]> {
+  if (!o.digestLines) return [];
+  try {
+    return await o.digestLines();
+  } catch (e) {
+    o.log({ event: "digest_lines_failed", error: safeError(e), ...errorDetail(e) });
+    return [];
+  }
+}
+
+/**
+ * The digest's chart for `channel`, as a PNG to upload: the dashboard's daily spend chart (outputs/chart.ts), when
+ * outputs.digest.chart is on and the outputs can upload (a bot token is set; the channel is found when uploading).
+ * Otherwise no file: the digest goes as text. `failed`: the chart is on and could be sent, but it could not be drawn.
+ * Logs `digest_chart`, or `digest_chart_skipped` with the reason (and the error, when it failed).
+ */
+async function digestChart(o: CollectOptions, channel: string, localDate: string): Promise<{ file: UploadFile | null; failed: boolean }> {
+  if (!o.config.outputs.digest.chart) return { file: null, failed: false };
+  if (!o.outputs.canUpload(channel)) {
+    o.log({ event: "digest_chart_skipped", channel, reason: "no bot token: posted as text" });
+    return { file: null, failed: false };
+  }
+  const t0 = Date.now();
+  try {
+    const c = await readDigestChart(o.config, o.db, o.now);
+    const bytes = await renderPng(digestChartSvg(c));
+    o.log({ event: "digest_chart", channel, from: c.from, to: c.to, series: c.chart.keys.length, bytes: bytes.length, ms: Date.now() - t0 });
+    return { file: { name: `spend-${localDate}.png`, title: `Daily spend by service, ${dayRange(c.from, c.to)}`, bytes }, failed: false };
+  } catch (e) {
+    o.log({ event: "digest_chart_skipped", channel, reason: "chart failed: posted as text", ...errorFields(e), ...errorDetail(e) });
+    return { file: null, failed: true };
+  }
 }
 
 /** One collector run: read due sources, store facts, run the checks, tell people, keep Notion current. */
@@ -348,8 +410,10 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
       log({ event: "go_live_post_failed", open: open.length, error: res.failed[0].error });
     } else {
       for (const r of open) await putMarker(db, goLiveMarker(r.alertKey));
-      // The summary is the day's one message: the digest starts the next day.
-      await putMarker(db, `digest#${local.date}`);
+      // The summary is the day's one message: the digest starts the next day. The summary lists only the alerts already
+      // open, so its marker is just before this run: what this run notices for the digest (markNoticed below, at `now`)
+      // is listed by the next digest.
+      await putDigestMarker(o, `${DIGEST_PREFIX}${local.date}`, new Date(now.getTime() - 1));
       await putMarker(db, LIVE_MARKER);
       goLivePending = false;
       if (channels.length) log({ event: "go_live_posted", channels: res.delivered, open: open.length });
@@ -361,19 +425,17 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
     // A notice that goes to the digest only has no route: it is not posted, and a close is stored now.
     const posting = p.notice ? noticePosting(p) : null;
     const route = p.notice && posting === "post" ? alertRoute(config, p, set) : null;
-    // A close with a CLOSED notice is stored only once a live post delivered it; until then the row stays open
-    // and is retried. Dry runs hold it too, so they never consume a notice a live run promised. A close with
-    // no channel cannot be delivered: it is stored (and logged as not sent) instead of held forever.
-    const holdClose = p.notice === "closed" && prev != null && isOpen(prev.state) && route != null && route.channels.length > 0;
-    const row = holdClose ? { ...p.row, state: prev.state, closedOn: prev.closedOn, closeReason: prev.closeReason } : p.row;
-    p.row.id = await saveAlert(db, row);
-    row.id = p.row.id;
+    // Every row is stored as planned, a close too: its CLOSED notice is digest-only (notices.ts), never held for a post.
+    const id = await saveAlert(db, p.row);
+    p.row.id = id;
     if (p.quietNewSource) await putMarker(db, newSourceMarker(p.row.alertKey));
-    stored.set(p.row.alertKey, row);
-    if (p.from !== row.state || p.notice) {
-      log({ event: "alert_transition", id: p.row.id, key: p.row.alertKey, from: p.from, to: row.state, notice: p.notice, reason: p.reason, held: holdClose || undefined });
+    // The digest after this run lists it (messages.ts digestNoticeLines).
+    if (posting === "digest") await markNoticed(db, id, now);
+    stored.set(p.row.alertKey, p.row);
+    if (p.from !== p.row.state || p.notice) {
+      log({ event: "alert_transition", id, key: p.row.alertKey, from: p.from, to: p.row.state, notice: p.notice, reason: p.reason });
     }
-    if (prev && isOpen(prev.state) && !isOpen(row.state)) await forgetDeliveries(o, row);
+    if (prev && isOpen(prev.state) && !isOpen(p.row.state)) await forgetDeliveries(o, p.row);
     if (p.notice && posting !== "post") log({ event: "alert_not_posted", alert: p.row.alertKey, notice: p.notice, reason: "digest only" });
     if (!p.notice || !route) continue;
     notices++;
@@ -387,19 +449,13 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
       log({ event: "alert_not_sent", alert: p.row.alertKey, notice: p.notice, reason: "no channel" });
       continue;
     }
-    const res = await deliver(o, deliveryKey(p, local.date), route.channels, text);
+    const res = await deliver(o, deliveryKey(p), route.channels, text);
     if (res.failed.length) {
       failedPosts++;
       log({ event: "alert_post_failed", alert: p.row.alertKey, notice: p.notice, delivered: res.delivered, failed: res.failed.map((f) => f.channel), error: res.failed[0].error });
       continue;
     }
-    await markSent(db, p.row.id, p.row.peakLevel, local.date, now);
-    if (holdClose) {
-      await saveAlert(db, p.row);
-      stored.set(p.row.alertKey, p.row);
-      log({ event: "alert_transition", id: p.row.id, key: p.row.alertKey, from: prev.state, to: p.row.state, notice: p.notice, reason: p.reason, held: false });
-      await forgetDeliveries(o, p.row);
-    }
+    await markSent(db, id, p.row.peakLevel, local.date, now);
     log({ event: "alert_sent", alert: p.row.alertKey, notice: p.notice, channels: res.delivered });
   }
   const open = [...stored.values()].filter((r) => isOpen(r.state)).length;
@@ -407,26 +463,57 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
 
   // Morning digest, once per local day.
   let digest = false;
-  const digestMarker = `${o.outputs.live ? "" : "dry-"}digest#${local.date}`;
+  const digestMarker = `${o.outputs.live ? "" : "dry-"}${DIGEST_PREFIX}${local.date}`;
   let digestText: string | null = null;
   const anyRead = sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt);
   if (anyRead && !goLivePending && reachedLocal(now, tz, config.outputs.digest.time) && !(await getMarker(db, digestMarker))) {
-    digestText = formatDigest({ ctx, alerts: await loadAlerts(db), runs, localDate: local.date });
+    const since = await lastDigestAt(o, `${o.outputs.live ? "" : "dry-"}${DIGEST_PREFIX}`);
+    const input: DigestInput = { ctx, alerts: await loadAlerts(db), runs, localDate: local.date, extra: await extraDigestLines(o), since };
+    const text = formatDigest(input);
+    digestText = text;
     const channels = config.alerts.default_route ? [config.alerts.default_route] : [];
+    const drawn = channels.length ? await digestChart(o, channels[0], local.date) : { file: null, failed: false };
+    // With the chart: one upload, the chart and a short text. If Slack refused the upload, the text digest goes
+    // instead. If the upload failed with no answer, Slack may have posted it: nothing more goes, so the channel never
+    // gets the digest twice.
+    let sentChart = false;
+    let chartFailed = drawn.failed;
+    let unsure: string | null = null;
+    const send = async (): Promise<PostResult> => {
+      if (!drawn.file) return o.outputs.post(channels, text);
+      const up = await o.outputs.upload(channels[0], drawn.file, text);
+      sentChart = up.failed.length === 0;
+      if (sentChart) return up;
+      chartFailed = true;
+      if (up.failed.some((f) => f.maybeDelivered)) {
+        unsure = up.failed[0].error;
+        log({ event: "digest_chart_failed", error: unsure, fallback: "none", reason: "Slack may have posted it: the text digest is not sent as well" });
+        return up;
+      }
+      log({ event: "digest_chart_failed", error: up.failed[0].error, fallback: "text" });
+      return o.outputs.post(channels, text);
+    };
     if (!o.outputs.live) {
-      await o.outputs.post(channels, digestText);
-      await putMarker(db, digestMarker);
+      await send();
+      await putDigestMarker(o, digestMarker);
     } else if (!channels.length) {
       log({ event: "digest_not_sent", reason: "no default route" });
     } else {
-      const res = await o.outputs.post(channels, digestText);
-      if (res.failed.length) {
+      const res = await send();
+      if (unsure) {
+        // Marked, so later runs today do not post it again; a failed post, so the heartbeat shows the run degraded.
+        failedPosts++;
+        await putDigestMarker(o, digestMarker);
+        log({ event: "digest_post_unsure", channels, error: unsure });
+      } else if (res.failed.length) {
         failedPosts++;
         log({ event: "digest_post_failed", error: res.failed[0].error });
       } else {
-        await putMarker(db, digestMarker);
+        await putDigestMarker(o, digestMarker);
         digest = true;
-        log({ event: "digest_posted", channels: res.delivered });
+        // The text went in the chart's place: the digest is out, but not as configured.
+        if (chartFailed) failedPosts++;
+        log({ event: "digest_posted", channels: res.delivered, chart: sentChart, ...(chartFailed ? { chart_failed: true } : {}) });
       }
     }
   }
@@ -467,9 +554,8 @@ async function writeNotion(
   const shown = localDays(o.config.org.time_zone, localDate);
   try {
     if (n.alerts_database_id) {
-      // Open alerts, any alert that had a notice in this run, and any alert this run closed, as stored. A quiet close
-      // (no new attempt for 7 days, merged into the one alert for its card and merchant) has no notice, but its row
-      // must say Closed too.
+      // Open alerts, any alert that had a notice in this run, and any alert this run closed, as stored. A close with no
+      // notice (a quiet close: alerts.ts QUIET_CLOSES, one never announced, or a person's decision) must say Closed too.
       const rows = plan
         .map((p) => ({ p, row: stored.get(p.row.alertKey) ?? p.row }))
         .filter(({ p, row }) => isOpen(row.state) || p.notice || (p.from != null && isOpen(p.from)))

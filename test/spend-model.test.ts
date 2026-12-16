@@ -203,7 +203,7 @@ describe("alert text", () => {
   it("A11: the digest's Yesterday is yesterday even when the data starts today", () => {
     const one = buildSeries(CONFIG, services, [c(1, "web")], [f(1, "2026-12-12", 50)], "2026-12-12");
     const text = formatDigest({ ctx: { ...ctx, set: one }, alerts: [], runs: new Map(), localDate: "2026-12-12" });
-    assert.match(text, /Total\s+\$0\.00\s+\$0\.00\s+\$50\.00/);
+    assert.match(text, /Yesterday \$0\.00, 7 days \$0\.00, month to date \$50\.00 \(net\)/);
   });
 
   it("A12: the digest's Sources line lists every spend source (runway-only connectors are left out)", () => {

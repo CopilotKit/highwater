@@ -28,6 +28,12 @@ export interface AlertRow {
   owner: string | null;
   notionPageId: string | null;
   lastSentDay: string | null;
+  /**
+   * When the run that planned this alert's digest notice ran (notices.ts: "opened" on a digest-only check, "closed" on
+   * any other), else null: the digest lists what runs noticed since the last digest (messages.ts digestNoticeLines).
+   * Loaded from the store and written only by alert-store.ts markNoticed: never planned here, never saved by saveAlert.
+   */
+  noticedAt?: Date | null;
 }
 
 /** A CRITICAL alert posts (and cc's) when it opens or its level rises: there is no nightly "still critical" repeat. */

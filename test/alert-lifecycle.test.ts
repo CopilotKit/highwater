@@ -298,6 +298,115 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
   });
 
+  /** The digests posted, in order. */
+  const digestsOf = (posted: string[]) => posted.filter((t) => /^\*Spend digest\*/.test(t));
+
+  it("a close a run noticed after midnight UTC is listed by that night's digest only, not by the next one too", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    // Dec 12, 10 PM PST (Dec 13 in UTC, the vendor day): the card is paid down.
+    await card(900);
+    await run(new Date("2026-12-13T06:00:00Z"), slack(posted));
+    // The Dec 12 digest (11:59:30 PM PST), then the Dec 13 one.
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /Closed since yesterday: Card near limit/.test(d)), [true, false], digests.join("\n---\n"));
+  });
+
+  it("a close a run noticed after one digest is listed by the next one, once", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    // Dec 13: near its limit again (a new alert), then paid down again.
+    await card(40);
+    await run(new Date("2026-12-13T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-13T21:00:00Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const closedLines = digestsOf(posted).map((d) => d.split("\n").filter((l) => l.startsWith("Closed since yesterday")));
+    assert.deepEqual(closedLines, [["Closed since yesterday: Card near limit"], ["Closed since yesterday: Card near limit"]], posted.join("\n---\n"));
+  });
+
+  it("a close that posted nothing (the alert was never announced) is not listed by the digest as closed", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    await card(40);
+    // A dry run records the alert: never announced.
+    await run(new Date("2026-12-12T20:00:00Z"), new LogOutputs(() => {}));
+    const posted: string[] = [];
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    assert.deepEqual((await db.query<{ state: string }>("select state from alert where check_name = 'card_limit'")).rows.map((r) => r.state), ["closed"]);
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 1, posted.join("\n---\n"));
+    assert.doesNotMatch(digests[0], /Card near limit/);
+  });
+
+  it("a week over week alert whose episode opened days before is listed once as new: by the next digest, not the one after", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    // Two weeks at $100 a day, then a week at $200, read late: the episode opened days before the run that noticed it.
+    await upsertFacts(db, "ci", "metered", daily("web", "2026-11-21", "2026-12-11", (d) => (d >= "2026-12-05" ? 200 : 100)), 2, "2026-12-11");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-11", null);
+    const posted: string[] = [];
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    const wow = (await loadAlerts(db)).filter((r) => r.check === "week_over_week");
+    assert.ok(wow.length > 0 && wow.every((r) => r.openedOn < "2026-12-12"), `control: opened before Dec 12: ${wow.map((r) => r.openedOn)}`);
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /New since yesterday: .*Week over week/.test(d)), [true, false], digests.join("\n---\n"));
+  });
+
+  it("a digest-only alert that opens in the go-live run is listed once as new: by the next digest", async () => {
+    // No dry run before: the week over week alert is new at go-live, so the summary (alerts already open) leaves it out.
+    await upsertFacts(db, "ci", "metered", daily("web", "2026-11-21", "2026-12-11", (d) => (d >= "2026-12-05" ? 200 : 100)), 2, "2026-12-11");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-11", null);
+    const posted: string[] = [];
+    // The go-live run (Dec 12, noon PST): it posts the summary, which stands in for the Dec 12 digest.
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    assert.match(posted[0] ?? "", /^\*highwater is live\*/, posted.join("\n---\n"));
+    assert.doesNotMatch(posted[0], /Week over week/);
+    const wow = (await loadAlerts(db)).filter((r) => r.check === "week_over_week");
+    assert.ok(wow.length > 0 && wow.every((r) => r.noticedAt != null), `control: go-live noticed the week over week alert: ${wow.map((r) => r.noticedAt)}`);
+    // The Dec 13 digest, then the Dec 14 one.
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    await run(new Date("2026-12-15T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /New since yesterday: .*Week over week/.test(d)), [true, false], digests.join("\n---\n"));
+    assert.equal(posted.filter((t) => /Week over week/.test(t) && !/^\*Spend digest\*/.test(t)).length, 0, posted.join("\n---\n"));
+  });
+
+  it("a digest that failed to post is retried with the same new and closed lines: nothing noticed meanwhile is dropped", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    // The Dec 12 digest fails; the next run that day (11:59:50 PM PST) posts it.
+    const down = new SlackOutputs(new Map([["alerts", HOOK]]), async () => ({ ok: false, status: 500, json: async () => ({}) }), () => {}, async () => {});
+    await run(new Date("2026-12-13T07:59:30Z"), down);
+    await run(new Date("2026-12-13T07:59:50Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /Closed since yesterday: Card near limit/.test(d)), [true, false], digests.join("\n---\n"));
+  });
+
   it("a week over week alert (digest only) plans one 'opened' for its episode, not one each run", async () => {
     await db.query("insert into marker (name) values ('live#started')");
     // Two weeks at $100 a day, then a week at $200: week over week (1.5x, over $500), under the spike factor.

@@ -298,6 +298,6 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     // Only the go-live summary (no alert open) and the digest, whose totals are the card charges alone.
     assert.deepEqual(outputs.messages.map((p) => p.text.split(/[.\n]/)[0]), ["*highwater is live*", "*Spend digest* for 2026-12-12"]);
     assert.match(outputs.messages[0].text, /No alerts were open at go-live/);
-    assert.match(outputs.messages[1].text, /Vercel +\$0\.00 +\$0\.00 +\$861\.27/);
+    assert.match(outputs.messages[1].text, /month to date \$2,046 \(net\)/); // Vercel $861.27 + Neon $1,184.62, by card
   });
 });

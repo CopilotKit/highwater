@@ -17,7 +17,7 @@ import { isoDay } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
 import { Level } from "../src/types.ts";
 import { DASH_YAML, seedDashboard } from "./dashboard-seed.ts";
-import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
+import { fixture, keysFrom, refuseUnlessTestDatabase } from "./helpers.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
 
 type Json = Record<string, unknown>;
@@ -49,7 +49,7 @@ function fake(txs: Json[]): FetchLike {
   return async (url) => {
     const u = new URL(url);
     let body: unknown = null;
-    if (u.pathname === "/api/v1/keys") body = fixture("openrouter-keys.json");
+    if (u.pathname === "/api/v1/keys") body = keysFrom(u, fixture("openrouter-keys.json"));
     if (u.pathname === "/api/v1/credits") body = { data: { total_credits: 4000, total_usage: 1287.64 } };
     if (u.pathname === "/api/v1/analytics/query") body = { data: { data: [], metadata: { query_time_ms: 1, row_count: 0, truncated: false } } };
     if (u.pathname === "/v2/cards")
@@ -70,6 +70,7 @@ function fake(txs: Json[]): FetchLike {
 /** Our org's two credit buys ($1,500 and $2,500 plus the fee) on card 1111; two buys for another account on card 2222. */
 const TXS = [tx("ours1", "card_ours", 158250, "2026-11-11"), tx("ours2", "card_ours", 263800, "2026-12-02"), tx("other1", "card_other", 31842, "2026-10-30"), tx("other2", "card_other", 120327, "2026-11-12")];
 const WORDS = 'Card ••2222 ("Learning", Pat Example) bought $1,521.69 of OpenRouter credits since Oct 30 that never showed up in the OpenRouter account highwater watches. So those credits went to a different OpenRouter account, such as a personal one. Find out whose account it is, then either connect it to highwater or stop paying for it with this card.';
+const REDACTED = WORDS.replace('Card ••2222 ("Learning", Pat Example)', "A card (card and holder shown to admins only)");
 const TITLE = "Credits bought for an OpenRouter account we don't monitor";
 
 describe("paying an account we can't see, through the collector on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
@@ -88,10 +89,12 @@ describe("paying an account we can't see, through the collector on Postgres", { 
     await collectOnce({ config: CONFIG, db, env: ENV, now: new Date("2026-12-12T21:00:00Z"), fetchImpl: fake(TXS), log: (m) => logs.push(m), outputs: out1, notion: null });
     const unseen = (await loadAlerts(db)).filter((a) => a.check === "unseen_account");
     assert.deepEqual(unseen.map((a) => [a.scopeKey, a.level, a.state]), [["unseen:openrouter:2222", Level.WARN, "open"]], "one alert, for card 2222 only: card 1111's buys are the account's credits");
-    assert.equal(unseen[0].evidence.text, WORDS);
+    // Stored and posted: the redacted words. The card and holder stay in the evidence, for the alerts page's admins.
+    assert.equal(unseen[0].evidence.text, REDACTED);
+    assert.deepEqual([unseen[0].evidence.cardLast4, unseen[0].evidence.cardholder], ["2222", "Pat Example"]);
     const posts = out1.messages.filter((m) => m.text.startsWith(`*WARN* ${TITLE}`));
     assert.equal(posts.length, 1);
-    assert.ok(posts[0].text.startsWith(`*WARN* ${TITLE}\n${WORDS}`), posts[0].text);
+    assert.ok(posts[0].text.startsWith(`*WARN* ${TITLE}\n${REDACTED}`), posts[0].text);
     assert.deepEqual(posts[0].channels, ["a"]);
 
     // A third charge on the same card a day later: the same alert, its total and charges updated, no second post.
@@ -120,13 +123,14 @@ describe("paying an account we can't see on the alerts page", { skip: !URL_ ? "T
     await migrate(db, MIGRATIONS);
     const now = new Date();
     await seedDashboard(db, parseConfig(DASH_YAML), isoDay(now), now);
-    const evidence = { vendor: "OpenRouter", service: "openrouter", card: "Learning", cardLast4: "2222", cardholder: "Pat Example", total: 1521.69, since: "2026-10-30", charges: [] };
+    // As the collector stores it (spend/unseen.ts): the redacted words, the vendor as scope label, the card and holder in the evidence only.
+    const evidence = { vendor: "OpenRouter", service: "openrouter", card: "Learning", cardLast4: "2222", cardholder: "Pat Example", total: 1521.69, since: "2026-10-30", charges: [], paidFor: "credits", title: TITLE };
     await saveAlert(db, {
       id: null,
       alertKey: "unseen_account|unseen:openrouter:2222|2026-10-30",
       check: "unseen_account",
       scopeKey: "unseen:openrouter:2222",
-      scopeLabel: "OpenRouter · card ••2222",
+      scopeLabel: "OpenRouter",
       level: Level.WARN,
       peakLevel: Level.WARN,
       sentLevel: Level.OK,
@@ -137,7 +141,7 @@ describe("paying an account we can't see on the alerts page", { skip: !URL_ ? "T
       closeReason: null,
       actionOn: null,
       actionBy: null,
-      evidence: { text: WORDS, ...evidence },
+      evidence: { text: REDACTED, ...evidence },
       owner: null,
       notionPageId: null,
       lastSentDay: null,

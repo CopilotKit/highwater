@@ -45,7 +45,8 @@ export interface Person {
 export interface OwnersConfig {
   people: Record<string, Person>;
   keys: { platform: Platform; keyId: string; person: string | null; team: string | null; slackId: string | null }[];
-  mentions: { urgent: string[]; critical: string[] };
+  /** Who a CRITICAL runway alert mentions (`alerts.mentions.critical`). Nobody is mentioned below CRITICAL. */
+  mentions: { critical: string[] };
 }
 
 export interface Config {
@@ -54,8 +55,6 @@ export interface Config {
   timeZone: string;
   /** Digest time, local "HH:MM". */
   digestAt: string;
-  /** Day of the weekly leaderboard, e.g. "monday" (`outputs.digest.weekly_on`). */
-  weeklyOn: string;
   runway: ChecksConfig["runway"];
 }
 
@@ -106,10 +105,9 @@ export function aiMonitorConfig(c: SpendConfig): Config {
 
   return {
     limits,
-    owners: { people, keys, mentions: { urgent: c.alerts.mentions.urgent, critical: c.alerts.mentions.critical } },
+    owners: { people, keys, mentions: { critical: c.alerts.mentions.critical } },
     timeZone: c.org.time_zone,
     digestAt: c.outputs.digest.time,
-    weeklyOn: c.outputs.digest.weekly_on,
     runway: c.checks.runway,
   };
 }

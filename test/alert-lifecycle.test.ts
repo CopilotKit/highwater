@@ -8,7 +8,7 @@ import { CARD_CHECK_SQL, connect, finishRun, loadPaymentEventsByScope, migrate, 
 import type { NotionApi } from "../src/notion-http.ts";
 import { LogOutputs, SlackOutputs } from "../src/outputs/sinks.ts";
 import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "../src/spend/alert-store.ts";
-import { PAYMENT_EVENT_MISSING, SCOPE_UNREGISTERED, TREND_SKIPS_BILLED, ZERO_DECLINE_NOT_FAILED, type AlertRow } from "../src/spend/alerts.ts";
+import { PAYMENT_AGED_OUT, PAYMENT_CHECKS_OFF, PAYMENT_EVENT_MISSING, PAYMENT_MERGED, SCOPE_UNREGISTERED, TREND_SKIPS_BILLED, ZERO_DECLINE_NOT_FAILED, type AlertRow } from "../src/spend/alerts.ts";
 import { isZeroDecline } from "../src/spend/evaluate.ts";
 import { collectOnce } from "../src/spend/run.ts";
 import { PAYMENT_EVENT_LIMIT, readPaymentEvents } from "../src/dashboard/queries.ts";
@@ -84,6 +84,10 @@ function fakeNotion() {
     api,
     person(keyPrefix: string, state: string) {
       for (const p of pages.values()) if (p.key.startsWith(keyPrefix)) p.state = state;
+    },
+    /** The State of each page whose Alert ID starts with `keyPrefix`: one entry per page, so a duplicate page shows. */
+    states(keyPrefix: string): (string | null)[] {
+      return [...pages.values()].filter((p) => p.key.startsWith(keyPrefix)).map((p) => p.state);
     },
   };
 }
@@ -170,8 +174,9 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     ]);
     await run(new Date("2026-12-13T21:00:00Z"), slack(posted));
     await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
-    assert.deepEqual(posted.filter((t) => /^\*(WARN|URGENT|CRITICAL)\* (Spike|Month running over|Week over week|Card near limit: card Ops)/.test(t)), [], posted.join("\n---\n"));
-    assert.equal(posted.filter((t) => /^\*URGENT\* Card near limit: card Infra/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.deepEqual(posted.filter((t) => /^\*(WARN|URGENT|CRITICAL)\* (Spike|Month running over|Week over week)/.test(t) || /\$40 left/.test(t)), [], posted.join("\n---\n"));
+    // Slack names neither card (admin only): Infra is the one with $30 left.
+    assert.equal(posted.filter((t) => /^\*URGENT\* Card near limit: a brex card\. .*\(\$30 left\)/.test(t)).length, 1, posted.join("\n---\n"));
     assert.equal(posted.filter((t) => /^\*highwater is live\*/.test(t)).length, 1);
     assert.equal(posted.filter((t) => /^\*Spend digest\*/.test(t)).length, 1);
   });
@@ -211,7 +216,7 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.deepEqual(rows, [{ state: "closed", action_by: "cli" }]);
   });
 
-  it("Notion Acknowledged on an alert the collector closed does not reopen it or repeat CLOSED", async () => {
+  it("Notion Acknowledged on an alert the collector closed does not reopen it, and CLOSED is never posted", async () => {
     const notion = fakeNotion();
     const card = (available: number) => upsertCards(db, "brex", [{ externalId: "c1", name: "Ops", limit: 1000, available, period: null, currency: "USD" }]);
     const posted: string[] = [];
@@ -224,7 +229,7 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     await run(new Date("2026-12-12T22:00:00Z"), slack(posted), notion.api);
     await run(new Date("2026-12-12T23:00:00Z"), slack(posted), notion.api);
     await run(new Date("2026-12-13T00:00:00Z"), slack(posted), notion.api);
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
     assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
   });
 
@@ -239,7 +244,8 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal(await recordAction(db, id, "acknowledged", "2026-12-12", "cli"), true);
     await card(900);
     await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
+    assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
     // A person cannot turn the collector's close into their own decision.
     assert.equal(await recordAction(db, id, "re-baselined", "2026-12-13", "cli"), false);
     await card(40);
@@ -258,18 +264,179 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal(near(posted), 2, posted.join("\n---\n"));
     await card(900);
     await run(new Date("2026-12-12T23:00:00Z"), slack(posted));
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 2, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
+    // The same local day reuses the alert: it reopened, and is closed again.
+    assert.deepEqual((await db.query<{ state: string }>("select state from alert")).rows.map((r) => r.state), ["closed"]);
   });
 
-  it("a dry run does not consume the CLOSED notice of an alert a live run announced", async () => {
+  it("the close of an alert a live run announced is stored by a dry run too: CLOSED goes to the digest, never posted", async () => {
     const posted: string[] = [];
     await card(40);
     await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
     await card(900);
     await run(new Date("2026-12-12T21:00:00Z"), new LogOutputs(() => {}));
-    await run(new Date("2026-12-12T22:00:00Z"), slack(posted));
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 1, posted.join("\n---\n"));
     assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
+    await run(new Date("2026-12-12T22:00:00Z"), slack(posted));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
+    assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
+  });
+
+  it("an announced card alert's close is listed by that night's digest (CLOSED is never posted on its own)", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    assert.deepEqual((await db.query<{ state: string }>("select state from alert where check_name = 'card_limit'")).rows.map((r) => r.state), ["closed"]);
+    // Dec 12, 11:59:30 PM PST: the digest is due.
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    const digests = posted.filter((t) => /^\*Spend digest\*/.test(t));
+    assert.equal(digests.length, 1, posted.join("\n---\n"));
+    assert.match(digests[0], /Closed since yesterday: Card near limit/);
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
+  });
+
+  /** The digests posted, in order. */
+  const digestsOf = (posted: string[]) => posted.filter((t) => /^\*Spend digest\*/.test(t));
+
+  it("a close a run noticed after midnight UTC is listed by that night's digest only, not by the next one too", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    // Dec 12, 10 PM PST (Dec 13 in UTC, the vendor day): the card is paid down.
+    await card(900);
+    await run(new Date("2026-12-13T06:00:00Z"), slack(posted));
+    // The Dec 12 digest (11:59:30 PM PST), then the Dec 13 one.
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /Closed since yesterday: Card near limit/.test(d)), [true, false], digests.join("\n---\n"));
+  });
+
+  it("a close a run noticed after one digest is listed by the next one, once", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    // Dec 13: near its limit again (a new alert), then paid down again.
+    await card(40);
+    await run(new Date("2026-12-13T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-13T21:00:00Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const closedLines = digestsOf(posted).map((d) => d.split("\n").filter((l) => l.startsWith("Closed since yesterday")));
+    assert.deepEqual(closedLines, [["Closed since yesterday: Card near limit"], ["Closed since yesterday: Card near limit"]], posted.join("\n---\n"));
+  });
+
+  it("a close that posted nothing (the alert was never announced) is not listed by the digest as closed", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    await card(40);
+    // A dry run records the alert: never announced.
+    await run(new Date("2026-12-12T20:00:00Z"), new LogOutputs(() => {}));
+    const posted: string[] = [];
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    assert.deepEqual((await db.query<{ state: string }>("select state from alert where check_name = 'card_limit'")).rows.map((r) => r.state), ["closed"]);
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 1, posted.join("\n---\n"));
+    assert.doesNotMatch(digests[0], /Card near limit/);
+  });
+
+  it("a week over week alert whose episode opened days before is listed once as new: by the next digest, not the one after", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    // Two weeks at $100 a day, then a week at $200, read late: the episode opened days before the run that noticed it.
+    await upsertFacts(db, "ci", "metered", daily("web", "2026-11-21", "2026-12-11", (d) => (d >= "2026-12-05" ? 200 : 100)), 2, "2026-12-11");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-11", null);
+    const posted: string[] = [];
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    const wow = (await loadAlerts(db)).filter((r) => r.check === "week_over_week");
+    assert.ok(wow.length > 0 && wow.every((r) => r.openedOn < "2026-12-12"), `control: opened before Dec 12: ${wow.map((r) => r.openedOn)}`);
+    await run(new Date("2026-12-13T07:59:30Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /New since yesterday: .*Week over week/.test(d)), [true, false], digests.join("\n---\n"));
+  });
+
+  it("a digest-only alert that opens in the go-live run is listed once as new: by the next digest", async () => {
+    // No dry run before: the week over week alert is new at go-live, so the summary (alerts already open) leaves it out.
+    await upsertFacts(db, "ci", "metered", daily("web", "2026-11-21", "2026-12-11", (d) => (d >= "2026-12-05" ? 200 : 100)), 2, "2026-12-11");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-11", null);
+    const posted: string[] = [];
+    // The go-live run (Dec 12, noon PST): it posts the summary, which stands in for the Dec 12 digest.
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    assert.match(posted[0] ?? "", /^\*highwater is live\*/, posted.join("\n---\n"));
+    assert.doesNotMatch(posted[0], /Week over week/);
+    const wow = (await loadAlerts(db)).filter((r) => r.check === "week_over_week");
+    assert.ok(wow.length > 0 && wow.every((r) => r.noticedAt != null), `control: go-live noticed the week over week alert: ${wow.map((r) => r.noticedAt)}`);
+    // The Dec 13 digest, then the Dec 14 one.
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    await run(new Date("2026-12-15T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /New since yesterday: .*Week over week/.test(d)), [true, false], digests.join("\n---\n"));
+    assert.equal(posted.filter((t) => /Week over week/.test(t) && !/^\*Spend digest\*/.test(t)).length, 0, posted.join("\n---\n"));
+  });
+
+  it("a digest that failed to post is retried with the same new and closed lines: nothing noticed meanwhile is dropped", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    await finishRun(db, await startRun(db, "ci", new Date("2026-12-12T19:00:00Z")), true, 1, 0, "2026-12-12", null);
+    const posted: string[] = [];
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
+    await card(900);
+    await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
+    // The Dec 12 digest fails; the next run that day (11:59:50 PM PST) posts it.
+    const down = new SlackOutputs(new Map([["alerts", HOOK]]), async () => ({ ok: false, status: 500, json: async () => ({}) }), () => {}, async () => {});
+    await run(new Date("2026-12-13T07:59:30Z"), down);
+    await run(new Date("2026-12-13T07:59:50Z"), slack(posted));
+    await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
+    const digests = digestsOf(posted);
+    assert.equal(digests.length, 2, posted.join("\n---\n"));
+    assert.deepEqual(digests.map((d) => /Closed since yesterday: Card near limit/.test(d)), [true, false], digests.join("\n---\n"));
+  });
+
+  it("a week over week alert (digest only) plans one 'opened' for its episode, not one each run", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    // Two weeks at $100 a day, then a week at $200: week over week (1.5x, over $500), under the spike factor.
+    await upsertFacts(db, "ci", "metered", daily("web", "2026-11-21", "2026-12-11", (d) => (d >= "2026-12-05" ? 200 : 100)), 2, "2026-12-11");
+    const logs: Record<string, unknown>[] = [];
+    const posted: string[] = [];
+    for (const t of ["2026-12-12T20:00:00Z", "2026-12-12T21:00:00Z", "2026-12-12T22:00:00Z"]) {
+      await collectOnce({ config: CONFIG, db, env, now: new Date(t), fetchImpl: noFetch, log: (m) => logs.push(m), outputs: slack(posted), notion: null, only: ["none"] });
+    }
+    const wow = (l: Record<string, unknown>) => String(l.key ?? l.alert).startsWith("week_over_week|");
+    const open = (await loadAlerts(db)).filter((r) => r.check === "week_over_week" && r.state === "open").map((r) => r.alertKey).sort();
+    assert.ok(open.length > 0, "control: week over week opened");
+    // Each alert: one "opened" (the first run), then nothing; one alert_not_posted.
+    const transitions = logs.filter((l) => l.event === "alert_transition" && wow(l));
+    assert.deepEqual(transitions.map((l) => [l.key, l.notice]).sort(), open.map((k) => [k, "opened"]));
+    assert.deepEqual(logs.filter((l) => l.event === "alert_not_posted" && wow(l)).map((l) => l.alert).sort(), open);
+    assert.equal(posted.filter((t) => /week over week/i.test(t)).length, 0, posted.join("\n---\n"));
+  });
+
+  it("a second open card alert on one card is not closed as merged into a payment problem", async () => {
+    await card(40);
+    await run(new Date("2026-12-12T20:00:00Z"), slack([]));
+    const [a] = await loadAlerts(db);
+    // An older open row on the same card (as an earlier release could leave it).
+    await saveAlert(db, { ...a, id: null, alertKey: a.alertKey.replace(/\|[^|]+$/, "|2026-12-10"), openedOn: "2026-12-10", notionPageId: null });
+    await run(new Date("2026-12-12T21:00:00Z"), slack([]));
+    const rows = await loadAlerts(db);
+    assert.equal(rows.length, 2, "control: two rows");
+    assert.deepEqual(rows.filter((r) => r.closeReason === PAYMENT_MERGED).map((r) => r.alertKey), []);
+    assert.equal(rows.find((r) => r.alertKey === a.alertKey)?.state, "open", "the announced alert carries the card");
   });
 
   it("recordAction does not reopen a closed alert as acknowledged", async () => {
@@ -318,6 +485,7 @@ outputs:
 `;
 const BILLED = parseConfig(BILLED_YAML);
 const PAYMENTS_OFF = parseConfig(`${BILLED_YAML}checks: { payment: { enabled: false } }\n`);
+const BILLED_NOTION = parseConfig(BILLED_YAML.replace("  digest:", "  notion: { alerts_database_id: 0123456789abcdef0123456789abcdef }\n  digest:"));
 
 /** The 12:09 AM PST run of Dec 14 (a dry run: nothing is posted). */
 const NOW_14 = new Date("2026-12-14T08:09:00Z");
@@ -425,13 +593,13 @@ describe("trend-skipped alerts close with their reason, on Postgres", { skip: !U
     assert.deepEqual(logs.filter((l) => l.event === "scope_key_unresolved"), [{ event: "scope_key_unresolved", key: "service:gone" }]);
   });
 
-  it("a posted trend-skipped alert produces its CLOSED notice with the reason", async () => {
+  it("a posted trend-skipped alert produces its CLOSED notice with the reason, for the digest (not posted)", async () => {
     await markSent(db, await saveAlert(db, openAlert("spike", "service:railway")), 3, "2026-12-14", new Date("2026-12-14T08:05:00Z"));
     const { logs, messages } = await dryRun(db);
     const t = logs.find((l) => l.event === "alert_transition" && l.key === "spike|service:railway|2026-12-14");
     assert.equal(t?.notice, "closed", JSON.stringify(t));
     assert.equal(t?.reason, `closed: ${TREND_SKIPS_BILLED}`);
-    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(TREND_SKIPS_BILLED)), messages.join("\n"));
+    assert.ok(!messages.some((m) => m.startsWith("*CLOSED*")), messages.join("\n"));
   });
 });
 
@@ -451,9 +619,9 @@ describe("$0.00 decline alerts close with their reason, on Postgres", { skip: !U
   after(async () => db?.end());
 
   /** An alert an earlier release opened on Dec 13 for a decline, with the evidence it recorded then (no `attempted`). */
-  const opened = (connector: string, externalId: string, amount: number | null, state: AlertRow["state"] = "open") => ({
+  const opened = (connector: string, externalId: string, amount: number | null, state: AlertRow["state"] = "open", day = "2026-12-13") => ({
     ...openAlert("payment_failed", `payment:${connector}:${externalId}`, {
-      day: "2026-12-13",
+      day,
       evidence: { text: "APPLE.COM/BILL: declined", vendor: "APPLE.COM/BILL", type: "declined", amount, reason: "invalid expiration date", card: null, cardLast4: null, cardholder: null, declining_since: "2026-12-14T03:40:00.000Z" },
     }),
     state,
@@ -491,34 +659,34 @@ describe("$0.00 decline alerts close with their reason, on Postgres", { skip: !U
     assert.deepEqual(await after_(opened("brex", "decline:expense_a", 0, "acknowledged")), ["closed", ZERO_DECLINE_NOT_FAILED]);
   });
 
-  it("a posted $0 card decline alert produces its CLOSED notice with the reason", async () => {
+  it("a posted $0 card decline alert produces its CLOSED notice with the reason, for the digest (not posted)", async () => {
     await seen("brex", "decline:expense_a", 0, true);
     await markSent(db, await saveAlert(db, opened("brex", "decline:expense_a", 0)), 1, "2026-12-13", new Date("2026-12-14T04:08:00Z"));
     const { logs, messages } = await dryRun(db);
     const t = logs.find((l) => l.event === "alert_transition" && l.key === "payment_failed|payment:brex:decline:expense_a|2026-12-13");
     assert.equal(t?.notice, "closed", JSON.stringify(t));
     assert.equal(t?.reason, `closed: ${ZERO_DECLINE_NOT_FAILED}`);
-    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(ZERO_DECLINE_NOT_FAILED)), messages.join("\n"));
+    assert.ok(!messages.some((m) => m.startsWith("*CLOSED*")), messages.join("\n"));
   });
 
-  it("a decline that tried money, older than the loaded window, closes as resolved (not as a $0 decline)", async () => {
+  it("a decline that tried money, older than the loaded window, closes as aged out (not as resolved, nor as a $0 decline)", async () => {
     await seen("brex", "decline:expense_b", 42, true, "2026-11-01T03:40:00Z");
-    assert.deepEqual(await after_(opened("brex", "decline:expense_b", 42)), ["closed", "resolved"]);
+    assert.deepEqual(await after_(opened("brex", "decline:expense_b", 42, "open", "2026-10-31")), ["closed", PAYMENT_AGED_OUT]);
   });
 
   it("a decline stored before this release with the billed $0 stays open while in the window, and is not closed as a $0 decline after", async () => {
     await seen("brex", "decline:expense_old", 0, undefined);
     assert.deepEqual(await after_(opened("brex", "decline:expense_old", 0)), ["open", null]);
     await seen("brex", "decline:expense_old", 0, undefined, "2026-11-01T03:40:00Z");
-    assert.deepEqual(await after_(opened("brex", "decline:expense_old", 0)), ["closed", "resolved"]);
+    assert.deepEqual(await after_(opened("brex", "decline:expense_old", 0, "open", "2026-10-31")), ["closed", PAYMENT_AGED_OUT]);
   });
 
-  it("a billing-mail decline read as $0.00 stays open while in the window, and closes as resolved once it ages out", async () => {
+  it("a billing-mail decline read as $0.00 stays open while in the window, and closes as aged out (not resolved) once it ages out", async () => {
     await seen("billing-mail", "mail-msg-0001", 0, undefined);
     assert.deepEqual(await after_(opened("billing-mail", "mail-msg-0001", 0)), ["open", null]);
     // The same decline, now older than the loaded window.
     await seen("billing-mail", "mail-msg-0001", 0, undefined, "2026-11-01T03:40:00Z");
-    assert.deepEqual(await after_(opened("billing-mail", "mail-msg-0001", 0)), ["closed", "resolved"]);
+    assert.deepEqual(await after_(opened("billing-mail", "mail-msg-0001", 0, "open", "2026-10-31")), ["closed", PAYMENT_AGED_OUT]);
   });
 
   it("an open decline alert whose event is no longer stored closes as such, not 'resolved', and the run logs it", async () => {
@@ -603,5 +771,165 @@ describe("the card check: one definition in SQL and TypeScript, and what `attemp
     await upsertPaymentEvents(db, "billing-mail", [event("decline:s:1", { attempted: undefined, amount: 9 })]);
     const got = await loadPaymentEventsByScope(db, ["payment:brex:decline:s:1", "payment:billing-mail:decline:s:1", "payment:brex:nope", "service:brex", "payment:brex"]);
     assert.deepEqual(got.map((e) => `${e.connector}|${e.externalId}|${e.amount}`).sort(), ["billing-mail|decline:s:1|9", "brex|decline:s:1|3"]);
+  });
+});
+
+/**
+ * The payment alert life cycle on Postgres, live (posts go to an in-memory Slack): the case recorded on Dec 14, one
+ * merchant declining the same $4,000 on one card four times in three seconds with two reasons. Invented ids and card.
+ */
+describe("one payment problem, one alert, on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+  });
+  beforeEach(async () => freshBilledDb(db));
+  after(async () => db?.end());
+
+  const attempt = (n: number, seenAt: string, reason: string): PaymentEventInput => ({ externalId: `decline:expense_s${n}`, vendor: "EXAMPLE AI", type: "declined", amount: 4000, currency: "USD", card: "card-s", cardLast4: "0000", cardholder: "Example Holder", reason, seenAt: new Date(seenAt), summary: "card declined at EXAMPLE AI", attempted: true });
+  const FOUR = [
+    attempt(1, "2026-12-14T17:06:29Z", "wrong security code (CVV)"),
+    attempt(2, "2026-12-14T17:06:30Z", "card budget limit reached"),
+    attempt(3, "2026-12-14T17:06:31Z", "wrong security code (CVV)"),
+    attempt(4, "2026-12-14T17:06:32Z", "card budget limit reached"),
+  ];
+  /** One live run at `now`: the payment alerts it posted (the test source, never read, goes stale on its own). */
+  const live = async (now: string, notion: NotionApi | null = null) => {
+    const posted: string[] = [];
+    await collectOnce({ config: notion ? BILLED_NOTION : BILLED, db, env: { ...env, TEST_BREX: "placeholder" }, now: new Date(now), fetchImpl: noFetch, log: () => {}, outputs: slack(posted), notion, only: ["none"] });
+    return posted.filter((t) => /Payment problem/.test(t));
+  };
+  const paymentAlerts = async () => (await loadAlerts(db)).filter((r) => r.check === "payment_failed");
+
+  it("posts one alert for the four attempts, no nightly repeat, and closes 7 days on as aged out, quietly, never as resolved", async () => {
+    await live("2026-12-14T16:07:00Z"); // go-live, before the declines
+    await upsertPaymentEvents(db, "brex", FOUR);
+    const first = await live("2026-12-14T17:07:00Z");
+    assert.equal(first.filter((t) => /Payment problem: EXAMPLE AI/.test(t)).length, 1, first.join("\n---\n"));
+    assert.equal((await paymentAlerts()).length, 1);
+    // Every run through the next 6 nights, 12:07 AM PST included: nothing posts.
+    for (const day of ["15", "16", "17", "18", "19", "20"]) assert.deepEqual(await live(`2026-12-${day}T08:07:00Z`), [], `Dec ${day}`);
+    // Dec 21, 9:07 AM PST: the newest attempt is 7 days old and nothing settled it.
+    assert.deepEqual(await live("2026-12-21T17:07:00Z"), []);
+    const [a] = await paymentAlerts();
+    assert.deepEqual([a.state, a.closeReason], ["closed", PAYMENT_AGED_OUT]);
+  });
+
+  it("merges the alerts an earlier release opened per attempt into one, quietly, and keeps the first one's key", async () => {
+    await live("2026-12-14T16:07:00Z");
+    await upsertPaymentEvents(db, "brex", FOUR);
+    // As the earlier release stored them: one announced alert per attempt, its evidence without a problem key.
+    for (const e of FOUR) {
+      const id = await saveAlert(db, {
+        ...openAlert("payment_failed", `payment:brex:${e.externalId}`, { evidence: { text: "EXAMPLE AI: declined", vendor: e.vendor, type: e.type, amount: e.amount, attempted: true, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder } }),
+        scopeLabel: "EXAMPLE AI payment",
+      });
+      await markSent(db, id, 3, "2026-12-14", new Date("2026-12-14T17:07:00Z"));
+    }
+    assert.deepEqual(await live("2026-12-16T20:07:00Z"), []);
+    const rows = await paymentAlerts();
+    assert.deepEqual(rows.map((r) => [r.scopeKey, r.state, r.closeReason]).sort(), [
+      ["payment:brex:decline:expense_s1", "open", null],
+      ["payment:brex:decline:expense_s2", "closed", PAYMENT_MERGED],
+      ["payment:brex:decline:expense_s3", "closed", PAYMENT_MERGED],
+      ["payment:brex:decline:expense_s4", "closed", PAYMENT_MERGED],
+    ]);
+  });
+
+  /** As the earlier release stored an alert per attempt: announced, its evidence without a problem key (nor `attempted`). */
+  const legacyAlert = async (e: PaymentEventInput, day = "2026-12-14") => {
+    const id = await saveAlert(db, {
+      ...openAlert("payment_failed", `payment:brex:${e.externalId}`, { day, evidence: { text: `${e.vendor}: declined`, vendor: e.vendor, type: e.type, amount: e.amount, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder } }),
+      scopeLabel: `${e.vendor} payment`,
+    });
+    await markSent(db, id, 3, day, new Date(`${day}T17:07:00Z`));
+  };
+
+  it("a legacy alert on a $0.00 card check never carries the problem: it closes as a $0 decline, and the problem ages out", async () => {
+    await live("2026-12-14T16:07:00Z");
+    // Dec 13: the merchant checked the card ($0.00 tried); an earlier release opened an alert on it.
+    const check = { ...attempt(0, "2026-12-13T17:00:00Z", "card check"), amount: 0 };
+    await upsertPaymentEvents(db, "brex", [check, ...FOUR]);
+    await legacyAlert(check, "2026-12-13");
+    for (const e of FOUR) await legacyAlert(e);
+    assert.deepEqual(await live("2026-12-16T20:07:00Z"), []);
+    const byScope = async () => Object.fromEntries((await paymentAlerts()).map((r) => [r.scopeKey.replace("payment:brex:decline:", ""), [r.state, r.closeReason]]));
+    assert.deepEqual(await byScope(), {
+      expense_s0: ["closed", ZERO_DECLINE_NOT_FAILED],
+      expense_s1: ["open", null],
+      expense_s2: ["closed", PAYMENT_MERGED],
+      expense_s3: ["closed", PAYMENT_MERGED],
+      expense_s4: ["closed", PAYMENT_MERGED],
+    });
+    assert.deepEqual(await live("2026-12-21T17:07:00Z"), []);
+    assert.deepEqual((await byScope()).expense_s1, ["closed", PAYMENT_AGED_OUT]);
+  });
+
+  it("a problem whose opening event is no longer stored ages out by the problem, not as 'event missing'", async () => {
+    await live("2026-12-14T16:07:00Z");
+    await upsertPaymentEvents(db, "brex", FOUR);
+    await live("2026-12-14T17:07:00Z");
+    const [a] = await paymentAlerts();
+    assert.equal(a.scopeKey, "payment:brex:decline:expense_s4", "control: the alert opened on the newest attempt");
+    await db.query("delete from payment_event where external_id = 'decline:expense_s4'");
+    await live("2026-12-15T17:07:00Z");
+    assert.deepEqual((await paymentAlerts()).map((r) => r.state), ["open"], "the other attempts keep it open");
+    await live("2026-12-21T17:07:00Z");
+    assert.deepEqual((await paymentAlerts()).map((r) => [r.state, r.closeReason]), [["closed", PAYMENT_AGED_OUT]]);
+  });
+
+  it("a problem whose opening event is no longer stored is resolved by a later successful payment, not 'event missing'", async () => {
+    await live("2026-12-14T16:07:00Z");
+    await upsertPaymentEvents(db, "brex", FOUR);
+    await live("2026-12-14T17:07:00Z");
+    assert.equal((await paymentAlerts())[0].scopeKey, "payment:brex:decline:expense_s4", "control: the alert opened on the newest attempt");
+    await db.query("delete from payment_event where external_id = 'decline:expense_s4'");
+    // Dec 15: the vendor is paid, within the 7 days.
+    await upsertPaymentEvents(db, "brex", [{ externalId: "payment:ok_s5", vendor: "EXAMPLE AI", type: "succeeded", amount: 4000, currency: "USD", card: "card-s", seenAt: new Date("2026-12-15T17:00:00Z"), summary: "paid EXAMPLE AI" }]);
+    await live("2026-12-15T17:07:00Z");
+    assert.deepEqual((await paymentAlerts()).map((r) => [r.state, r.closeReason]), [["closed", "resolved"]]);
+  });
+
+  it("with payment checks switched off, an open payment alert closes quietly as such, never as 'resolved'", async () => {
+    await live("2026-12-14T16:07:00Z");
+    await upsertPaymentEvents(db, "brex", FOUR);
+    assert.equal((await live("2026-12-14T17:07:00Z")).length, 1, "control: the problem was posted (announced)");
+    const logs: Record<string, unknown>[] = [];
+    const posted: string[] = [];
+    await collectOnce({ config: PAYMENTS_OFF, db, env: { ...env, TEST_BREX: "placeholder" }, now: new Date("2026-12-15T17:07:00Z"), fetchImpl: noFetch, log: (m) => logs.push(m), outputs: slack(posted), notion: null, only: ["none"] });
+    const [a] = await paymentAlerts();
+    assert.deepEqual([a.state, a.closeReason], ["closed", PAYMENT_CHECKS_OFF]);
+    assert.notEqual(a.closeReason, "resolved");
+    const t = logs.find((l) => l.event === "alert_transition" && l.key === a.alertKey);
+    assert.equal(t?.notice, null, JSON.stringify(t));
+    assert.deepEqual(posted.filter((p) => /Payment problem/.test(p)), []);
+  });
+
+  it("closes the Notion row of a quiet close too: aged out, and merged into the one alert", async () => {
+    const notion = fakeNotion();
+    await live("2026-12-14T16:07:00Z", notion.api);
+    await upsertPaymentEvents(db, "brex", FOUR);
+    // As the earlier release stored them: one announced alert per attempt, each with its Notion row.
+    for (const e of FOUR) {
+      const id = await saveAlert(db, {
+        ...openAlert("payment_failed", `payment:brex:${e.externalId}`, { evidence: { text: "EXAMPLE AI: declined", vendor: e.vendor, type: e.type, amount: e.amount, attempted: true, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder } }),
+        scopeLabel: "EXAMPLE AI payment",
+      });
+      await markSent(db, id, 3, "2026-12-14", new Date("2026-12-14T17:07:00Z"));
+    }
+    for (const r of await paymentAlerts()) {
+      const page = (await notion.api.call("create", "POST", "/pages", { properties: { "Alert ID": { rich_text: [{ text: { content: r.alertKey } }] }, State: { select: { name: "Open" } } } })) as { id: string };
+      await setNotionPageId(db, r.id!, page.id);
+    }
+    assert.deepEqual(notion.states("payment_failed|").sort(), ["Open", "Open", "Open", "Open"]);
+    // Dec 16: the three per-attempt alerts merge into the first, quietly. Their rows close.
+    assert.deepEqual(await live("2026-12-16T20:07:00Z", notion.api), []);
+    assert.deepEqual(notion.states("payment_failed|").sort(), ["Closed", "Closed", "Closed", "Open"]);
+    // Dec 21: no new attempt for 7 days, closed quietly as aged out. Its row closes too.
+    assert.deepEqual(await live("2026-12-21T17:07:00Z", notion.api), []);
+    const [a] = (await paymentAlerts()).filter((r) => r.closeReason === PAYMENT_AGED_OUT);
+    assert.ok(a, "the one alert aged out");
+    assert.deepEqual(notion.states("payment_failed|").sort(), ["Closed", "Closed", "Closed", "Closed"]);
   });
 });

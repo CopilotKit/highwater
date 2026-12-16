@@ -24,6 +24,7 @@ interface DbAlert {
   owner: string | null;
   notion_page_id: string | null;
   last_sent_day: string | null;
+  noticed_at: Date | null;
 }
 
 const toRow = (x: DbAlert): AlertRow => ({
@@ -46,6 +47,7 @@ const toRow = (x: DbAlert): AlertRow => ({
   owner: x.owner,
   notionPageId: x.notion_page_id,
   lastSentDay: x.last_sent_day,
+  noticedAt: x.noticed_at,
 });
 
 export async function loadAlerts(db: Db): Promise<AlertRow[]> {
@@ -68,7 +70,7 @@ export async function loadRecentAlerts(db: Db, closedSince: string, limit: numbe
 
 /**
  * Insert or update one alert. `sent_level` and `last_sent_day` are written only by markSent, so a saved
- * plan can never claim an announcement that did not happen.
+ * plan can never claim an announcement that did not happen; `noticed_at` only by markNoticed.
  */
 export async function saveAlert(db: Db, r: AlertRow): Promise<number> {
   const res = await db.query<{ id: number }>(
@@ -83,6 +85,14 @@ export async function saveAlert(db: Db, r: AlertRow): Promise<number> {
     [r.alertKey, r.check, r.scopeKey, r.scopeLabel, r.level, r.peakLevel, r.state, r.openedOn, r.lastFlaggedOn, r.closedOn, r.closeReason, r.actionOn, r.actionBy, JSON.stringify(r.evidence), r.owner, r.notionPageId],
   );
   return res.rows[0].id;
+}
+
+/**
+ * A run planned a notice for this alert that the daily digest carries (notices.ts noticePosting "digest"): the digest
+ * after that run lists it (messages.ts digestNoticeLines). Only this writes noticed_at; `at` is the run's time.
+ */
+export async function markNoticed(db: Db, id: number, at: Date): Promise<void> {
+  await db.query("update alert set noticed_at = $2 where id = $1", [id, at]);
 }
 
 /** A notice reached people (a live post). Only this marks an alert announced. */

@@ -5,8 +5,7 @@ import { DAY_MS, fmtDay } from "../time.ts";
 import { Level, type LevelValue, type LogFn } from "../types.ts";
 import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
 import { connectorMatches, globMatch, keyService, scopeBilling, topContributors, trendChecked, type ScopedSeries, type SeriesSet } from "./series.ts";
-import type { AlertRow } from "./alerts.ts";
-import { unseenCardLabel } from "./unseen.ts";
+import { PAYMENT_KEEP_DAYS, paymentProblemKey, type AlertRow } from "./alerts.ts";
 
 /**
  * The budget that applies to a scope, if any. `{service}` alone is the service total; `{service}` with a
@@ -97,8 +96,16 @@ export interface Condition {
   /** Plain-words summary for the alert. */
   text: string;
   evidence: Record<string, unknown>;
-  /** Payment events open on the day they were seen; the rest open today. */
+  /**
+   * When the condition began; its alert opens on that local day (alerts.ts planAlerts). A payment problem: its oldest
+   * attempt in the window. A card paying an account we can't see: its first such charge. Anything else: now.
+   */
   since: Date;
+  /**
+   * A payment problem's key (paymentProblemKey): the one alert for it, whatever event first opened it. A new decline
+   * for the same problem updates that alert (alerts.ts planAlerts). Only payment problems have one.
+   */
+  problem?: string;
 }
 
 const pointScope = (key: string, label: string): Scope => ({ key, label, level: "service", service: null, category: null, owner: null, kind: null });
@@ -122,8 +129,8 @@ export interface DeclineRule {
 
 export const DEFAULT_DECLINE_RULE: DeclineRule = { decline_critical_at: 100, decline_repeat_days: 7 };
 
-/** The same merchant on the same card: declines that share this key are one run. */
-const declineRun = (e: PaymentEventRow) => `${e.connector}|${e.vendor}|${e.cardLast4 ?? e.card ?? ""}`;
+/** The same merchant on the same card: declines that share this key are one run, one payment problem (paymentProblemKey). */
+const declineRun = (e: Pick<PaymentEventRow, "connector" | "vendor" | "card" | "cardLast4">) => paymentProblemKey({ ...e, type: "declined" });
 
 /**
  * When the run of declines that `e` belongs to began: the first decline (not a $0.00 card check, isZeroDecline)
@@ -164,16 +171,46 @@ export function paymentLevel(e: PaymentEventRow, events: PaymentEventRow[], rule
 const usd = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /**
- * A decline in plain words: the amount tried, why, the card (last four, name, holder) and, for a run that has gone on
- * past the repeat line, since when. The card and holder are admin only: this text goes to Slack and Notion, never to
- * the dashboard (which shows the event with the card redacted for non-admins).
+ * Free text from a vendor (a merchant descriptor, a billing email, a decline reason) as Slack and Notion may show it: any
+ * word with four or more digits in it is left out, so no card number or part of one ("*7319", "x7319", "ending 7319")
+ * leaves; null when nothing is left. For the inputs only: the amounts this code writes itself are never screened.
  */
-function declineText(e: PaymentEventRow, start: Date | null, rule: DeclineRule): string {
-  const card = e.cardLast4 || e.card ? ` on card ${unseenCardLabel({ card: e.card, cardLast4: e.cardLast4 })} (${e.cardholder ?? "holder unknown"})` : "";
-  const why = e.reason ? ` (${e.reason})` : "";
-  const run = start && e.seenAt.getTime() - start.getTime() > rule.decline_repeat_days * DAY_MS ? `. Declining since ${fmtDay(start.toISOString().slice(0, 10))}` : "";
-  const amount = declineAmount(e);
-  return `${e.vendor}: declined${amount != null ? ` ${usd(amount)}` : ""}${why}${card}${run}. "${e.summary}"`;
+export function outboundWords(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const kept = v.split(/\s+/).filter((w) => (w.match(/\d/g)?.length ?? 0) < 4 && !w.includes("••"));
+  return kept.join(" ").replace(/^[\s*#:,.\-]+|[\s*#:,.\-]+$/g, "").trim() || null;
+}
+
+/** A payment's vendor as Slack and Notion name it (outboundWords), else "a vendor". */
+export const outboundVendor = (v: unknown): string => outboundWords(v) ?? "a vendor";
+
+/** What paymentText says: each field as the evidence holds it. */
+export interface PaymentWords {
+  vendor: unknown;
+  type: string;
+  /** The amount to show (declineAmount for a decline), or null for none. */
+  amount: number | null;
+  reason?: unknown;
+  /** A run of declines past the repeat line: the vendor (UTC) day it began; else null. */
+  decliningSince?: string | null;
+}
+
+/**
+ * A payment problem in plain words, the one renderer for the live text and the text messages.ts alertText rebuilds from a
+ * stored alert's evidence: the vendor, what happened, the amount (for a decline, what the merchant tried), why and, for a
+ * run of declines past the repeat line, since when. It goes to Slack and Notion, so it names no card (last four, name) or
+ * holder and quotes no descriptor or email: the vendor and reason are screened (outboundWords), and the rest is ours.
+ */
+export function paymentText(p: PaymentWords): string {
+  const amount = p.amount != null ? ` ${usd(p.amount)}` : "";
+  const why = outboundWords(p.reason);
+  const run = p.decliningSince ? `. Declining since ${fmtDay(p.decliningSince)}` : "";
+  return `${outboundVendor(p.vendor)}: ${p.type.replaceAll("_", " ")}${amount}${why ? ` (${why})` : ""}${run}`;
+}
+
+/** The vendor day a run of declines began, when it has gone on past the repeat line; else null. */
+function longRunSince(e: PaymentEventRow, start: Date | null, rule: DeclineRule): string | null {
+  return start && e.seenAt.getTime() - start.getTime() > rule.decline_repeat_days * DAY_MS ? start.toISOString().slice(0, 10) : null;
 }
 
 /**
@@ -207,35 +244,66 @@ export function paymentAlertEvent(r: Pick<AlertRow, "check" | "scopeKey">, event
   return isZeroDecline(e) ? "card_check" : "found";
 }
 
-export function paymentConditions(events: PaymentEventRow[], now: Date, rule: DeclineRule = DEFAULT_DECLINE_RULE, keepDays = 7): Condition[] {
+/**
+ * Payment problems and card limit notices seen in the last `keepDays`. One condition per payment problem
+ * (paymentProblemKey), not per attempt: it says what the newest attempt says, at the highest level of its attempts, and
+ * is open from its oldest attempt in the window. A problem whose attempts are all settled or card checks is gone.
+ */
+export function paymentConditions(events: PaymentEventRow[], now: Date, rule: DeclineRule = DEFAULT_DECLINE_RULE, keepDays = PAYMENT_KEEP_DAYS): Condition[] {
   const out: Condition[] = [];
   const bad = new Set(["failed", "declined", "past_due"]);
+  const problems = new Map<string, PaymentEventRow[]>();
   for (const e of events) {
     if (now.getTime() - e.seenAt.getTime() > keepDays * DAY_MS) continue;
     if (isSettled(e, events) || isZeroDecline(e)) continue;
-    const amount = e.amount != null ? ` ${usd(e.amount)}` : "";
     if (bad.has(e.type)) {
-      const start = declineRunStart(e, events);
-      out.push({
-        check: "payment_failed",
-        scope: pointScope(paymentScopeKey(e), `${e.vendor} payment`),
-        level: paymentLevel(e, events, rule),
-        text: e.type === "declined" ? declineText(e, start, rule) : `${e.vendor}: ${e.type.replace("_", " ")}${amount}. "${e.summary}"`,
-        evidence: { vendor: e.vendor, type: e.type, amount: e.amount, ...(e.type === "declined" ? { attempted: e.attempted ?? null, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null } : {}) },
-        since: e.seenAt,
-      });
+      const k = paymentProblemKey(e);
+      problems.set(k, [...(problems.get(k) ?? []), e]);
     } else if (e.type === "limit_warning") {
       out.push({
         check: "card_limit",
-        scope: pointScope(`limit-notice:${e.connector}:${e.externalId}`, `${e.vendor} limit notice`),
+        scope: pointScope(`limit-notice:${e.connector}:${e.externalId}`, `${outboundVendor(e.vendor)} limit notice`),
         level: Level.URGENT,
-        text: `${e.vendor}: card limit notice. "${e.summary}"`,
+        text: `${outboundVendor(e.vendor)}: card limit notice`,
         evidence: { vendor: e.vendor },
         since: e.seenAt,
       });
     }
   }
+  for (const [problem, attempts] of problems) {
+    const byTime = [...attempts].sort((a, b) => a.seenAt.getTime() - b.seenAt.getTime());
+    const e = byTime.at(-1)!;
+    const start = declineRunStart(e, events);
+    const declined = e.type === "declined";
+    const longRun = declined ? longRunSince(e, start, rule) : null;
+    out.push({
+      check: "payment_failed",
+      scope: pointScope(paymentScopeKey(e), `${outboundVendor(e.vendor)} payment`),
+      level: Math.max(...byTime.map((x) => paymentLevel(x, events, rule))) as LevelValue,
+      text: paymentText({ vendor: e.vendor, type: e.type, amount: declined ? declineAmount(e) : e.amount, reason: declined ? e.reason : null, decliningSince: longRun }),
+      evidence: {
+        vendor: e.vendor,
+        type: e.type,
+        amount: e.amount,
+        // declining_long_since: what the text's "Declining since" says (past the repeat line), so a rebuilt text says it too.
+        ...(declined ? { attempted: e.attempted ?? null, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null, declining_long_since: longRun } : {}),
+        problem,
+        attempts: byTime.length,
+        last_seen: e.seenAt.toISOString(),
+      },
+      since: byTime[0].seenAt,
+      problem,
+    });
+  }
   return out;
+}
+
+/** A card near its limit, as Slack and Notion name it: by its connector, never by the card's name (admin only). */
+export const cardScopeLabel = (connector: string) => `a ${connector} card`;
+
+/** A card near its limit in plain words, without the card's name: the dashboard names it, for admins. */
+export function cardLimitText(connector: string, e: { limit: number; available: number; used: number }): string {
+  return `${cardScopeLabel(connector)} has used ${Math.round(e.used * 100)}% of its $${e.limit.toLocaleString("en-US")} limit ($${e.available.toLocaleString("en-US", { maximumFractionDigits: 2 })} left)`;
 }
 
 export function cardConditions(cards: CardRow[], config: SpendConfig, now: Date): Condition[] {
@@ -246,9 +314,9 @@ export function cardConditions(cards: CardRow[], config: SpendConfig, now: Date)
     if (used == null || c.limit == null || c.available == null || used < k.warn_at) continue;
     out.push({
       check: "card_limit",
-      scope: pointScope(`card:${c.connector}:${c.externalId}`, `card ${c.name}`),
+      scope: pointScope(`card:${c.connector}:${c.externalId}`, cardScopeLabel(c.connector)),
       level: used >= k.urgent_at ? Level.URGENT : Level.WARN,
-      text: `card ${c.name} has used ${Math.round(used * 100)}% of its $${c.limit.toLocaleString("en-US")} limit ($${c.available.toLocaleString("en-US", { maximumFractionDigits: 2 })} left)`,
+      text: cardLimitText(c.connector, { limit: c.limit, available: c.available, used }),
       evidence: { limit: c.limit, available: c.available, used },
       since: now,
     });

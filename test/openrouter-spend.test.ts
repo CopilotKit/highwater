@@ -12,7 +12,7 @@ import { collectOnce } from "../src/spend/run.ts";
 import { countsTowardTotal } from "../src/spend/series.ts";
 import { daySpans } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
-import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
+import { fixture, keysFrom, refuseUnlessTestDatabase } from "./helpers.ts";
 
 /**
  * The OpenRouter usage connector, against synthetic fixtures shaped like the management API's responses
@@ -33,7 +33,7 @@ function fakeOpenRouter(calls: Call[], extra?: (u: URL) => Json | null, analytic
     const u = new URL(url);
     calls.push({ url, method: init?.method ?? "GET", headers: init?.headers ?? {}, body: init?.body ? (JSON.parse(init.body) as Json) : null });
     let body: Json | null = extra?.(u) ?? null;
-    if (!body && u.pathname === "/api/v1/keys") body = fixture("openrouter-keys.json") as Json;
+    if (!body && u.pathname === "/api/v1/keys") body = keysFrom(u, fixture("openrouter-keys.json")) as Json;
     if (!body && u.pathname === "/api/v1/credits") body = fixture("openrouter-credits.json") as Json;
     // Only the span that holds the fixture's days answers rows; other spans are empty.
     if (!body && u.pathname === "/api/v1/analytics/query") {

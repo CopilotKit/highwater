@@ -1,8 +1,4 @@
-import { HOUR_MS } from "./time.ts";
 import { Level, type AlertState, type LevelValue, type StateStore } from "./types.ts";
-
-/** Default repeat interval; config `checks.runway.repeat_hours` overrides. */
-export const REPEAT_HOURS = 24;
 
 export interface DedupeDecision {
   send: boolean;
@@ -10,12 +6,12 @@ export interface DedupeDecision {
 }
 
 /**
- * One message per watch per level.
- * - Send when the level goes up from the last level we saw.
- * - While it stays URGENT or CRITICAL, send again every `repeatHours` (config `checks.runway.repeat_hours`).
+ * One message per watch per level, the same rule as the spend alerts (alert review, Dec 16, 2026).
+ * - Send when the level goes up from the last level we saw (or on the first level above OK).
+ * - Never send again while the level stays the same, however long (no repost; `checks.runway.repeat_hours` is unused).
  * - When the level goes down, send nothing but remember it, so the next rise alerts again.
  */
-export function decide(prev: AlertState | null, level: LevelValue, now: Date, repeatHours = REPEAT_HOURS): DedupeDecision {
+export function decide(prev: AlertState | null, level: LevelValue, now: Date): DedupeDecision {
   const nowIso = now.toISOString();
   const keep = (sent: boolean): DedupeDecision => ({
     send: sent,
@@ -27,10 +23,6 @@ export function decide(prev: AlertState | null, level: LevelValue, now: Date, re
   if (level === Level.OK) return keep(false);
   if (prev == null) return keep(true);
   if (level > prev.level) return keep(true);
-  if (level === prev.level && level >= Level.URGENT && prev.sentAt != null) {
-    const age = (now.getTime() - new Date(prev.sentAt).getTime()) / HOUR_MS;
-    if (age >= repeatHours) return keep(true);
-  }
   return keep(false);
 }
 

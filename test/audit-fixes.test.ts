@@ -183,7 +183,7 @@ describe("card declines: the attempted amount, the reason, and a level by amount
     collectOnce({ config: CONFIG, db, env, now, fetchImpl: fakeBrexDeclines(expenses), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["brex"] });
   const declineAlerts = async () => (await loadAlerts(db)).filter((a) => a.check === "payment_failed" && a.state === "open");
 
-  it("a decline Brex billed $0 for shows the $30.94 the merchant tried to charge, the reason in plain words, the card, and is WARN", async () => {
+  it("a decline Brex billed $0 for shows the $30.94 the merchant tried to charge and the reason in plain words, keeps the card in the evidence only, and is WARN", async () => {
     await collect([declineExpense("exp_ws", "2026-12-13T12:00:00Z", 3094)]);
     const [a, ...rest] = await declineAlerts();
     assert.equal(rest.length, 0);
@@ -192,7 +192,8 @@ describe("card declines: the attempted amount, the reason, and a level by amount
     assert.match(text, /declined \$30\.94/);
     assert.doesNotMatch(text, /\$0\.00/);
     assert.match(text, /card budget limit reached/);
-    assert.match(text, /••1111 "Engineering" \(Robin Example\)/);
+    // The card and holder are in the evidence (the dashboard shows them to admins), never in the text Slack and Notion get.
+    for (const s of ["1111", "Engineering", "Robin Example"]) assert.ok(!text.includes(s), `no ${s}: ${text}`);
     assert.equal(a.evidence.amount, 30.94);
     assert.equal(a.evidence.reason, "card budget limit reached");
     assert.deepEqual([a.evidence.card, a.evidence.cardLast4, a.evidence.cardholder], ["Engineering", "1111", "Robin Example"]);

@@ -1,7 +1,7 @@
 import { NotionError, type NotionApi } from "../notion-http.ts";
 import { LEVEL_NAMES } from "../types.ts";
-import type { AlertRow, AlertState } from "../spend/alerts.ts";
-import { alertTitle, checkName } from "../spend/messages.ts";
+import { UNSEEN_CHECK, type AlertRow, type AlertState } from "../spend/alerts.ts";
+import { alertScopeLabel, alertTitle, checkName } from "../spend/messages.ts";
 
 type Log = (m: Record<string, unknown>) => void;
 const noLog: Log = () => {};
@@ -33,20 +33,37 @@ const STATE_FROM_NOTION: Record<string, AlertState> = { Open: "open", Acknowledg
 const STATE_TO_NOTION: Record<AlertState, string> = { open: "Open", acknowledged: "Acknowledged", "re-baselined": "Re-baselined", closed: "Closed" };
 
 const text = (s: string | null) => ({ rich_text: s ? [{ type: "text", text: { content: s.slice(0, 2000) } }] : [] });
+/** The Summary cell: the words, then the alert's dashboard page as a link when there is one. */
+const summaryText = (s: string, link: string | null) =>
+  link ? { rich_text: [...text(s).rich_text, { type: "text", text: { content: s ? "\nDashboard: " : "Dashboard: " } }, { type: "text", text: { content: link.slice(0, 2000), link: { url: link } } }] } : text(s);
 const select = (s: string | null) => ({ select: s ? { name: s.replace(/,/g, " ").slice(0, 100) } : null });
 
-/** `localDay` maps a vendor (UTC) day to the local date it is shown on (local-day.ts). */
-export function alertProperties(a: AlertRow, summary: string, includeState: boolean, localDay: (utcDay: string) => string): Record<string, unknown> {
+/**
+ * The "Alert ID" a row is upserted by: the alert key, except for "paying an account we can't see", whose key names the
+ * card (`unseen_account|unseen:<service>:<last four or card name>|<day>`): its card part is the alert's own database id.
+ */
+export function notionAlertId(a: Pick<AlertRow, "id" | "alertKey" | "check" | "scopeKey" | "openedOn">): string {
+  if (a.check !== UNSEEN_CHECK) return a.alertKey;
+  const service = a.scopeKey.split(":")[1] ?? "";
+  return `${a.check}|unseen:${service}:alert-${a.id ?? "new"}|${a.openedOn}`;
+}
+
+/**
+ * `localDay` maps a vendor (UTC) day to the local date it is shown on (local-day.ts). The title and scope come from
+ * messages.ts (alertTitle, alertScopeLabel: no card or holder); `summary` is messages.ts alertSummary; `link` is the
+ * alert's dashboard page (alertLink), null for none.
+ */
+export function alertProperties(a: AlertRow, summary: string, includeState: boolean, localDay: (utcDay: string) => string, link: string | null = null): Record<string, unknown> {
   return {
     [ALERT_COLUMNS.title]: { title: [{ type: "text", text: { content: alertTitle(a).slice(0, 2000) } }] },
-    [ALERT_COLUMNS.id]: text(a.alertKey),
+    [ALERT_COLUMNS.id]: text(notionAlertId(a)),
     [ALERT_COLUMNS.check]: select(checkName(a.check)),
-    [ALERT_COLUMNS.scope]: text(a.scopeLabel),
+    [ALERT_COLUMNS.scope]: text(alertScopeLabel(a)),
     [ALERT_COLUMNS.level]: select(LEVEL_NAMES[a.level]),
     ...(includeState ? { [ALERT_COLUMNS.state]: select(STATE_TO_NOTION[a.state]) } : {}),
     [ALERT_COLUMNS.opened]: { date: { start: localDay(a.openedOn) } },
     [ALERT_COLUMNS.lastFlagged]: { date: { start: localDay(a.lastFlaggedOn) } },
-    [ALERT_COLUMNS.summary]: text(summary),
+    [ALERT_COLUMNS.summary]: summaryText(summary, link),
   };
 }
 
@@ -71,9 +88,9 @@ const isGone = (e: unknown) => e instanceof NotionError && (e.status === 404 || 
  * so; the State found there is returned for the caller to reconcile. A stored page id that was deleted or
  * archived falls back to the query, then to a new row.
  */
-export async function upsertAlerts(api: NotionApi, databaseId: string, rows: { alert: AlertRow; summary: string }[], writeState: StateWriter, localDay: (utcDay: string) => string, log: Log = noLog): Promise<UpsertAlertsResult> {
+export async function upsertAlerts(api: NotionApi, databaseId: string, rows: { alert: AlertRow; summary: string; link?: string | null }[], writeState: StateWriter, localDay: (utcDay: string) => string, log: Log = noLog): Promise<UpsertAlertsResult> {
   const out: UpsertAlertsResult = { pageIds: new Map(), notionState: new Map(), created: 0, updated: 0 };
-  for (const { alert, summary } of rows) {
+  for (const { alert, summary, link = null } of rows) {
     let pageId: string | null = alert.notionPageId;
     let theirs: AlertState | null = null;
     if (pageId) {
@@ -88,21 +105,90 @@ export async function upsertAlerts(api: NotionApi, databaseId: string, rows: { a
       }
     }
     if (!pageId) {
-      const q = await api.call("query", "POST", `/databases/${databaseId}/query`, { filter: { property: ALERT_COLUMNS.id, rich_text: { equals: alert.alertKey } }, page_size: 1 });
-      const hit = q?.results?.[0];
+      // By its Alert ID, else by the one a release before redaction wrote (legacyRows): that row is found and rewritten
+      // card-free, never left beside a new one.
+      const hit = (await queryById(api, databaseId, notionAlertId(alert), 1))[0] ?? (await legacyRows(api, databaseId, alert))[0];
       pageId = hit?.id ?? null;
       theirs = stateOf(hit?.properties);
     }
     if (pageId) {
       out.notionState.set(alert.alertKey, theirs);
-      await api.call("update", "PATCH", `/pages/${pageId}`, { properties: alertProperties(alert, summary, writeState(alert, theirs), localDay) });
+      await api.call("update", "PATCH", `/pages/${pageId}`, { properties: alertProperties(alert, summary, writeState(alert, theirs), localDay, link) });
       out.updated++;
     } else {
-      const created = await api.call("create", "POST", "/pages", { parent: { database_id: databaseId }, properties: alertProperties(alert, summary, true, localDay) });
+      const created = await api.call("create", "POST", "/pages", { parent: { database_id: databaseId }, properties: alertProperties(alert, summary, true, localDay, link) });
       pageId = created?.id ?? null;
       out.created++;
     }
     if (pageId) out.pageIds.set(alert.alertKey, pageId);
+  }
+  return out;
+}
+
+type Row = { id?: string; properties?: unknown };
+type RichText = { plain_text?: string; text?: { content?: string } }[];
+
+/** Rows of the Alerts database whose Alert ID is `id` (one that names no card), at most `max`. */
+async function queryById(api: NotionApi, databaseId: string, id: string, max: number): Promise<Row[]> {
+  const q = await api.call("query", "POST", `/databases/${databaseId}/query`, { filter: { property: ALERT_COLUMNS.id, rich_text: { equals: id } }, page_size: max });
+  return q?.results ?? [];
+}
+
+/** A row's Alert ID as Notion holds it. */
+const alertIdOf = (r: Row): string => {
+  const cell = (r.properties as Record<string, { rich_text?: RichText } | undefined> | undefined)?.[ALERT_COLUMNS.id];
+  return (cell?.rich_text ?? []).map((t) => t.plain_text ?? t.text?.content ?? "").join("");
+};
+
+/**
+ * Rows a release before redaction wrote for an alert whose Alert ID is not its key ("paying an account we can't see":
+ * the key names the card). The query sends only the key's card-free ends (check and service; day), never the card part,
+ * and the rows are matched to the key here. None for any other alert.
+ */
+async function legacyRows(api: NotionApi, databaseId: string, a: AlertRow): Promise<Row[]> {
+  if (a.alertKey === notionAlertId(a)) return [];
+  const service = a.scopeKey.split(":")[1] ?? "";
+  const filter = { and: [{ property: ALERT_COLUMNS.id, rich_text: { starts_with: `${a.check}|unseen:${service}:` } }, { property: ALERT_COLUMNS.id, rich_text: { ends_with: `|${a.openedOn}` } }] };
+  const q = await api.call("query", "POST", `/databases/${databaseId}/query`, { filter, page_size: 100 });
+  const rows: Row[] = q?.results ?? [];
+  return rows.filter((r) => alertIdOf(r) === a.alertKey);
+}
+
+export interface ScrubResult {
+  rows: number;
+  /** Notion rows found for those alerts. */
+  pages: number;
+  /** Rows rewritten (apply only). */
+  rewritten: number;
+}
+
+/**
+ * One-time scrub of Alerts rows written before redaction (CLI `notion scrub-alerts`), which may still hold a card's last
+ * four, its name or its holder in Alert, Alert ID, Scope or Summary. The collector rewrites only the rows of the alerts
+ * in its run; this covers the rest. For each alert, every row found by its stored page id, its Alert ID and the Alert ID
+ * a release before redaction wrote (duplicates included) is rewritten with alertProperties: card-free, State left as a
+ * person set it. `apply` false (the default in the CLI): find and log only, write nothing. Logs `notion_scrub_row` per
+ * alert by its id (never its key, which can name the card) and returns the counts.
+ */
+export async function scrubAlertRows(api: NotionApi, databaseId: string, rows: { alert: AlertRow; summary: string; link?: string | null }[], apply: boolean, localDay: (utcDay: string) => string, log: Log = noLog): Promise<ScrubResult> {
+  const out: ScrubResult = { rows: rows.length, pages: 0, rewritten: 0 };
+  for (const { alert, summary, link = null } of rows) {
+    const pages = new Set<string>();
+    if (alert.notionPageId) {
+      try {
+        const page = await api.call("read", "GET", `/pages/${alert.notionPageId}`);
+        if (!page?.archived && !page?.in_trash) pages.add(alert.notionPageId);
+      } catch (e) {
+        if (!isGone(e)) throw e;
+      }
+    }
+    for (const hit of [...(await queryById(api, databaseId, notionAlertId(alert), 100)), ...(await legacyRows(api, databaseId, alert))]) if (hit.id) pages.add(hit.id);
+    out.pages += pages.size;
+    if (apply) {
+      for (const page of pages) await api.call("update", "PATCH", `/pages/${page}`, { properties: alertProperties(alert, summary, false, localDay, link) });
+      out.rewritten += pages.size;
+    }
+    log({ event: "notion_scrub_row", id: alert.id, check: alert.check, pages: pages.size, apply });
   }
   return out;
 }

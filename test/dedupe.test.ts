@@ -24,10 +24,11 @@ describe("decide", () => {
     assert.equal(b.send, true);
     assert.equal(b.next.sentLevel, Level.CRITICAL);
   });
-  it("repeats URGENT and CRITICAL every 24 h", () => {
-    const a = decide(null, Level.URGENT, t0).next;
-    assert.equal(decide(a, Level.URGENT, h(23)).send, false);
-    assert.equal(decide(a, Level.URGENT, h(24)).send, true);
+  it("never reposts an unchanged URGENT or CRITICAL, however long it stays (alert review, Dec 16, 2026)", () => {
+    for (const level of [Level.URGENT, Level.CRITICAL]) {
+      const a = decide(null, level, t0).next;
+      for (const n of [23, 24, 48, 24 * 30]) assert.equal(decide(a, level, h(n)).send, false, `level ${level} after ${n} h`);
+    }
   });
   it("is quiet going down, then alerts again on the next rise", () => {
     const a = decide(null, Level.URGENT, t0).next;

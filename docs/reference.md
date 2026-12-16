@@ -18,16 +18,47 @@ It reads each vendor's spend into Postgres at the lowest level the vendor report
 | Stale source | No good read for twice a source's normal interval | |
 | Paying an account we can't see | A card charge to a vendor whose account highwater reads (and that shows its own payments: prepaid credits such as `openrouter`, or a monthly bill such as `datadog`) matches no purchase or bill in that account, allowing for the vendor's fee and rounding: the card is funding another account of that vendor. One alert per vendor and card. Off with `checks.unseen_account.enabled: false` | Cash |
 
-Every number is a default under `checks:` in the config. An alert posts when it opens, again when its level rises, daily while critical (unless acknowledged), and once when it closes if it was ever posted. An alert found in history whose newest flagged day is older than `alerts.notify_window_days` (default 2) is recorded quietly and not posted. The first live run posts one go-live summary instead of a notice for each alert already open (found by dry runs or history), and those alerts stay quiet after it.
+Every number is a default under `checks:` in the config. An alert posts when it opens and again when its level rises. Only a new or raised CRITICAL alert mentions people (`alerts.mentions`). A notice is routed and mentions by the highest level it announces: a rise to a CRITICAL peak reads "(level rose to CRITICAL)" and mentions them. It is not posted again while it stays critical, and its close is not posted: the daily digest carries it (`src/spend/notices.ts`). A close that posts nothing still updates its Notion row. Week over week and new spender alerts are never posted on their own: they are for the digest. An alert found in history whose newest flagged day is older than `alerts.notify_window_days` (default 2) is recorded quietly and not posted. The first live run posts one go-live summary instead of a notice for each alert already open (found by dry runs or history), and those alerts stay quiet after it.
 
 When an alert closes depends on the check:
 
 - Spike, week over week, daily budget line: after three complete days back in range (`close_after_days_in_range`).
 - Month running over, budget: at the end of the month.
 - New spender: when it is no longer new, `within_days` (30) after it was first seen.
-- Payment problem, card near limit, stale source, paying an account we can't see: when the condition clears.
+- Card near limit, stale source, paying an account we can't see: when the condition clears.
+- Payment problem: one alert per problem (a decline by card and merchant; a failed or past-due payment by vendor and type). It closes as "resolved" when it clears within 7 days, as when a later payment succeeds. With no new attempt for 7 days it closes as "no new attempt for 7 days; not known to be fixed". Another open alert of the same problem closes as "merged into the one alert for this payment problem". An alert an earlier release opened on one payment event can also close as "its payment event is no longer stored" or "a $0.00 card decline is not a failed payment".
+- With `checks.payment.enabled: false`, open payment problems and card limit notices close as "payment checks are turned off", never as "resolved".
+
+The aged-out, merged and payment-checks-off closes are quiet: no CLOSED notice and no digest line, even for an alert that was posted.
 
 Any alert also closes when the vendor corrects the data so that it no longer flags, or when a person sets it to Closed or Re-baselined (in Notion or with `npm run highwater -- alert`).
+
+### The daily digest
+
+Once a day, at the first `collect` after `outputs.digest.time`, the digest goes to `alerts.default_route`: the open alert count and the open alerts, source health, what opened on the digest-only checks ("New since yesterday"), what closed ("Closed since yesterday"), the AI keys line and the dashboard link.
+
+- The opened and closed lines list the alerts whose notice a `collect` run noticed after the previous digest went out (`alert.noticed_at`, migration 009). So each change is listed by one digest, whatever its data day. A digest that failed to post is tried again with the same lines.
+- "Closed" lists only alerts that were posted, and no quiet close. A close a person made (in Notion or with `npm run highwater -- alert`) is not listed.
+- The AI keys line comes from the runway monitors: the keys at WARN or above, worst first, by label and short id, and owner when known. A provider that could not be read (its key env var not set, or a failed read) is named at the end, for example `; not read: OpenAI`, or `AI keys: not read: OpenAI` when no key was read. The cause goes to the log only (`ai_keys_provider_failed`).
+- With `outputs.digest.chart: true` (default false), the digest is one message: the dashboard's daily spend chart as a PNG, with the full digest text as its comment. The chart runs through yesterday; on the 1st it shows the whole month before. It needs `outputs.slack.bot_token_env`: a bot token with `files:write`, and `channels:read` and `groups:read` to find the channel by name. The bot must be a member of the channel.
+- If the chart cannot be drawn, or Slack refuses the upload, the same text goes as a plain post. If the upload gets no answer from Slack (a 5xx or a network error), Slack may have posted it, so nothing more goes that day (`digest_post_unsure`). In each of these cases the run counts a failed post: `collect_done` has `good: false` and the heartbeat is not pinged. Without the bot token's value at run time, the digest goes as text and the run stays good.
+
+### Runway alerts
+
+The runway monitor (`runway`) posts its alerts only: no AI spend digest and no leaderboard of its own.
+
+- It posts a key, budget or balance when its level first goes above OK, and again when the level rises. It never posts again while the level stays the same, however long. When the level goes down it posts nothing, so the next rise posts again.
+- Only a CRITICAL runway alert mentions people: `alerts.mentions.critical`. Nobody is mentioned at WARN or URGENT, and a key's owner is never mentioned.
+- `checks.runway.repeat_hours` is not used. The config still accepts it, so a config that sets it still loads.
+- OpenRouter: every page of keys and of organization members is read (members up to the API's `total_count`). Key and member names lose `<`, `>` and control characters. When the member list cannot be read, a key still gets its owner from a config rule or a person named by the key name, else it stays unowned (`openrouter_members_unavailable`, `openrouter_key_owner_unresolved`).
+
+### Card data and Slack text
+
+Slack and Notion never get a card's number or last four, its name or its holder: those stay on the dashboard, for admins.
+
+- A card alert's words (payment problem, card near limit, paying an account we can't see) are rebuilt from its stored evidence each time, never read from stored text. A vendor name or decline reason loses each word with four or more digits or with `••`; when nothing is left, it says "a vendor".
+- Runway alerts and the AI keys line escape names from outside (keys, owners, teams, errors). Every Slack message (and every dry-run message) has `<!channel>`, `<!here>`, `<!everyone>` and `<!subteam^…>` escaped, so no message pings a whole channel or group.
+- Notion Alerts rows written before redaction: `npm run highwater -- notion scrub-alerts` finds the rows of every card alert and counts them. It reads Notion and writes nothing. With `--apply` it rewrites them card-free and leaves State as a person set it. It logs `notion_scrub_row` per alert (by id, never its key) and `notion_scrub_done`.
 
 ## Connectors
 
@@ -80,6 +111,7 @@ npm run highwater -- collect                      # one run: read due sources, c
 npm run highwater -- runway                       # one run of the AI key runway monitor (keys, balances, budgets)
 npm run highwater -- alert 42 acknowledged --by alex   # record a person's decision: acknowledged, re-baselined or closed
 npm run highwater -- backtest --scope service:github-actions
+npm run highwater -- notion scrub-alerts [--apply]   # one time: rewrite pre-redaction Notion alert rows card-free (without --apply: count only)
 npm run highwater -- web                          # GET /livez and /healthz; every other route behind the login
 ```
 

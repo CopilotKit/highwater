@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { aiMonitorConfig } from "../src/ai-config.ts";
 import { runOnce, type ProviderSecrets, type RunDeps } from "../src/run.ts";
 import { CaptureSink } from "../src/slack.ts";
 import { MemoryState } from "../src/state.ts";
 import { Level, LEVEL_NAMES, type FetchLike, type MessageSink, type SlackMessage } from "../src/types.ts";
-import { NOW, fakeFetch, fixtureConfig, noSleep } from "./helpers.ts";
+import { NOW, fakeFetch, fixtureConfig, fixtureSpendConfig, noSleep } from "./helpers.ts";
 
 // Placeholders only. The test checks these never reach Slack or logs.
 const SECRETS: ProviderSecrets = { openrouter: "placeholder-openrouter-SECRET-1", openai: "placeholder-openai-SECRET-2" };
@@ -29,7 +30,7 @@ function deps(over: Partial<RunDeps> = {}) {
 }
 
 describe("runOnce", () => {
-  it("alerts on the fixture story and sends the 9 AM PT digest", async () => {
+  it("alerts on the fixture story, with no digest post of its own", async () => {
     const { d, sink } = deps();
     const r = await runOnce(d);
     const level = (id: string) => LEVEL_NAMES[r.evaluations.find((e) => e.watch.id === id)!.level];
@@ -42,19 +43,34 @@ describe("runOnce", () => {
     assert.equal(level("openai#balance#account"), "URGENT");
     assert.equal(level("openai#org_limit#org"), "OK");
     assert.equal(r.alertsSent, 6);
-    assert.equal(r.digestSent, true);
-    assert.equal(sink.messages.length, 7);
+    assert.equal(sink.messages.length, 6);
     assert.equal(r.good, true);
   });
 
-  it("mentions Alex and Sam on CRITICAL, owner + Alex on URGENT", async () => {
-    const { d, sink } = deps();
+  it("cc's Alex and Sam on a new CRITICAL only: WARN and URGENT post with no cc, even with an owner Slack id (alert review, Dec 16, 2026)", async () => {
+    const c = fixtureSpendConfig();
+    for (const r of c.contributors) if (r.match.id === "or_hash_eval") r.set.slack_id = "U0EVAL"; // a WARN key whose owner has a Slack id
+    const { d, sink } = deps({ config: aiMonitorConfig(c) });
     await runOnce(d);
     const crit = sink.messages.find((m) => m.text.includes("robin-learning-rescore"))!.text;
     assert.match(crit, /^\*CRITICAL\*/);
-    assert.match(crit, /cc <@U0ALEX> <@U0SAM>$/);
-    const urgent = sink.messages.find((m) => m.text.startsWith("*URGENT*: OpenAI key"))!.text;
-    assert.match(urgent, /cc <@U0ROBIN> <@U0ALEX>$/);
+    assert.match(crit, /\ncc <@U0ALEX> <@U0SAM>$/);
+    assert.match(sink.messages.find((m) => m.text.includes("eval-harness"))!.text, /^\*WARN\*/);
+    assert.ok(sink.messages.some((m) => m.text.startsWith("*URGENT*: OpenAI key")));
+    for (const m of sink.messages.filter((m) => !m.text.startsWith("*CRITICAL*"))) assert.doesNotMatch(m.text, /<@|\ncc /, m.text.split("\n")[0]);
+  });
+
+  it("cc's a key raised to CRITICAL, with no repost of its own after", async () => {
+    const { d, sink } = deps();
+    await d.state.putAlert("openrouter#key#or_hash_rescore", { level: Level.URGENT, sentLevel: Level.URGENT, sentAt: hours(-2).toISOString() });
+    await runOnce(d);
+    const raised = sink.messages.filter((m) => m.text.includes("robin-learning-rescore"));
+    assert.equal(raised.length, 1);
+    assert.match(raised[0].text, /^\*CRITICAL\*[^]*\ncc <@U0ALEX> <@U0SAM>$/);
+    const before = sink.messages.length;
+    await runOnce({ ...d, now: hours(24) });
+    assert.equal(sink.messages.filter((m) => m.text.includes("robin-learning-rescore")).length, 1, "no repost 24 h later");
+    assert.ok(sink.messages.length >= before);
   });
 
   it("does not repeat alerts on the next hourly run", async () => {
@@ -63,22 +79,32 @@ describe("runOnce", () => {
     const before = sink.messages.length;
     const r2 = await runOnce({ ...d, now: hours(1) });
     assert.equal(r2.alertsSent, 0);
-    assert.equal(r2.digestSent, false);
     assert.equal(sink.messages.length, before);
   });
 
-  it("repeats CRITICAL and URGENT after repeat_hours but not WARN", async () => {
+  it("never reposts CRITICAL, URGENT or WARN while the level is unchanged, even 24 h or more later (alert review, Dec 16, 2026)", async () => {
     const { d, sink } = deps();
-    // Every watch was alerted at its current level exactly repeat_hours ago.
-    const sentAt = hours(-d.config.runway.repeat_hours).toISOString();
-    for (const [id, level] of [["openrouter#key#or_hash_rescore", Level.CRITICAL], ["openai#key#key_rescore", Level.URGENT], ["openai#project_limit#proj_learning", Level.WARN], ["openrouter#key#or_hash_eval", Level.WARN]] as const) {
-      await d.state.putAlert(id, { level, sentLevel: level, sentAt });
+    // Every watch below was alerted at its current level 24 h ago, and 30 days ago.
+    for (const ago of [24, 24 * 30]) {
+      const sentAt = hours(-ago).toISOString();
+      for (const [id, level] of [["openrouter#key#or_hash_rescore", Level.CRITICAL], ["openai#key#key_rescore", Level.URGENT], ["openai#project_limit#proj_learning", Level.WARN], ["openrouter#key#or_hash_eval", Level.WARN]] as const) {
+        await d.state.putAlert(id, { level, sentLevel: level, sentAt });
+      }
+      const before = sink.messages.length;
+      await runOnce(d);
+      const heads = sink.messages.slice(before).map((m) => m.text.split("\n")[0]);
+      assert.ok(!heads.some((h) => /rescore|eval-harness|Project budget: Learning/.test(h)), `${ago} h: ${heads.join(" | ")}`);
     }
+  });
+
+  it("runs the real two-day story: the URGENT key posts once, on day one only", async () => {
+    const { d, sink } = deps();
     await runOnce(d);
-    const heads = sink.messages.map((m) => m.text.split("\n")[0]);
-    assert.ok(heads.some((h) => h.startsWith("*CRITICAL*: OpenRouter key")));
-    assert.ok(heads.some((h) => h.startsWith("*URGENT*: OpenAI key")));
-    assert.ok(!heads.some((h) => h.startsWith("*WARN*")));
+    await runOnce({ ...d, now: hours(24) });
+    const urgent = sink.messages.filter((m) => m.text.startsWith("*URGENT*: OpenAI key"));
+    assert.equal(urgent.length, 1);
+    const crit = sink.messages.filter((m) => m.text.startsWith("*CRITICAL*"));
+    assert.equal(crit.length, new Set(crit.map((m) => m.text.split("\n")[0].replace(/ runs dry.*/, ""))).size, "each CRITICAL posted once");
   });
 
   it("posts one WARN after 3 failed runs in a row, then resets on success", async () => {
@@ -104,7 +130,6 @@ describe("runOnce", () => {
     f.failPlatform("openrouter.ai", 500);
     const r = await runOnce(d);
     assert.equal(r.good, false);
-    assert.equal(r.digestSent, false);
   });
 
   it("retries 5xx (the vendor client's 3 tries) before counting a failure", async () => {
@@ -122,12 +147,10 @@ describe("runOnce", () => {
     assert.equal(await d.state.getFailures("openai"), 0);
   });
 
-  it("sends the digest once per PT day, on the first run at or after 9 AM", async () => {
-    const { d } = deps({ now: hours(-1) }); // 08:05 PT
-    assert.equal((await runOnce(d)).digestSent, false);
-    assert.equal((await runOnce({ ...d, now: NOW })).digestSent, true);
-    assert.equal((await runOnce({ ...d, now: hours(1) })).digestSent, false);
-    assert.equal((await runOnce({ ...d, now: hours(24) })).digestSent, true);
+  it("never posts the AI spend digest on its own: before, at or after the digest time (alert review, Dec 16, 2026)", async () => {
+    const { d, sink } = deps({ now: hours(-1) }); // 08:05 PT
+    for (const now of [hours(-1), NOW, hours(1), hours(24)]) await runOnce({ ...d, now });
+    assert.equal(sink.messages.filter((m) => m.text.startsWith("*AI spend digest*")).length, 0);
   });
 
   it("runs the Anthropic stub only when a key is configured", async () => {
@@ -173,10 +196,9 @@ describe("runOnce", () => {
     const { d, logs } = deps();
     const sink = new FlakySink((_m, n) => n === 1); // the first post fails
     const r = await runOnce({ ...d, sink });
-    assert.equal(sink.attempts, 7);
-    assert.equal(sink.posted.length, 6);
+    assert.equal(sink.attempts, 6);
+    assert.equal(sink.posted.length, 5);
     assert.equal(r.alertsSent, 5);
-    assert.equal(r.digestSent, true);
     assert.equal(r.good, false); // a lost alert: no heartbeat
     assert.ok([...(d.state as MemoryState).items.keys()].some((k) => k.startsWith("openrouter#key#") && /\|\d{4}-/.test(k)), "snapshots saved");
     assert.equal(logs.filter((l) => l.event === "alert_post_failed").length, 1);

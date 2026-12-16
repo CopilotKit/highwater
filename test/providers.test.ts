@@ -7,7 +7,7 @@ import { ApiError } from "../src/http.ts";
 import { evaluate } from "../src/levels.ts";
 import { MemoryState } from "../src/state.ts";
 import { Level, type FetchLike } from "../src/types.ts";
-import { NOW, fakeFetch, fixtureConfig } from "./helpers.ts";
+import { NOW, fakeFetch, fixtureConfig, keysFrom } from "./helpers.ts";
 
 const near = (a: number | null, b: number, eps = 0.01) => assert.ok(a != null && Math.abs(a - b) < eps, `${a} != ${b}`);
 
@@ -47,10 +47,27 @@ describe("OpenRouter", () => {
     assert.equal(r.watches.find((w) => w.ref === "or_hash_rescore")!.spend24hUsd, 110);
   });
 
-  it("pages keys with offset until a short page", async () => {
+  it("pages keys with offset to an empty page", async () => {
     const f = fakeFetch();
     await collectOpenRouter({ fetchImpl: f.fetch, apiKey: "test", now: NOW, owners: fixtureConfig().owners, state: new MemoryState() });
-    assert.equal(f.calls.filter((c) => c.includes("/keys")).length, 1); // 5 < 100: one page
+    // GET /keys has no page size or total (docs): the 5 keys, then an empty page at offset 5.
+    assert.deepEqual(f.calls.filter((c) => c.includes("/keys")).map((c) => new URL(c).searchParams.get("offset")), ["0", "5"]);
+  });
+
+  it("O6: reads every page of keys when the server pages them smaller than 100", async () => {
+    // 120 keys, served 50 at a time (the server picks the page size; the docs give none).
+    const all = Array.from({ length: 120 }, (_, i) => ({ hash: `pk${String(i).padStart(3, "0")}`, name: `key-${i}`, label: null, disabled: false, limit: null, limit_remaining: null, limit_reset: null, usage: 1, usage_daily: 0, usage_weekly: 0, usage_monthly: 0, created_at: "2026-11-01T00:00:00Z", updated_at: null }));
+    const offsets: string[] = [];
+    const paged: FetchLike = async (url) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/credits")) return { ok: true, status: 200, json: async () => ({ data: { total_credits: 100, total_usage: 10 } }) };
+      const at = Number(u.searchParams.get("offset") ?? 0);
+      offsets.push(String(at));
+      return { ok: true, status: 200, json: async () => ({ data: all.slice(at, at + 50) }) };
+    };
+    const r = await collectOpenRouter({ fetchImpl: paged, apiKey: "test", now: NOW, owners: fixtureConfig().owners, state: new MemoryState() });
+    assert.equal(r.watches.filter((w) => w.kind === "key").length, 120);
+    assert.deepEqual(offsets, ["0", "50", "100", "120"]);
   });
 
   it("scales week-to-date usage to 7 days, or month-to-date while the week holds less than a day", () => {
@@ -107,7 +124,8 @@ describe("OpenAI", () => {
 describe("AI provider fixes (CR round 1)", () => {
   type Logged = Record<string, unknown>;
   const orFetch = (keys: unknown, credits: unknown = { data: { total_credits: 100, total_usage: 10 } }): FetchLike => async (url) => {
-    const body = new URL(url).pathname.endsWith("/credits") ? credits : keys;
+    const u = new URL(url);
+    const body = u.pathname.endsWith("/credits") ? credits : keysFrom(u, keys);
     return { ok: true, status: 200, json: async () => body };
   };
   const key = (over: Record<string, unknown>) => ({ hash: "h1", name: "steady", label: null, disabled: false, limit: null, limit_remaining: null, limit_reset: null, usage: 1000, usage_daily: 0, usage_weekly: 0, usage_monthly: 0, created_at: "2026-11-01T00:00:00Z", updated_at: null, ...over });
@@ -130,6 +148,174 @@ describe("AI provider fixes (CR round 1)", () => {
     const r = await collectOpenRouter({ fetchImpl: fakeFetch().fetch, apiKey: "test", now: NOW, owners: fixtureConfig().owners, state });
     const w = r.watches.find((x) => x.ref === "or_hash_rescore")!;
     assert.ok(w.notes.some((n) => n.includes("usage_daily")), JSON.stringify(w.notes));
+  });
+
+  describe("key owner from the key's creator (no config)", () => {
+    // Shapes from GET /api/v1/keys (`creator_user_id`) and GET /api/v1/organization/members (docs: openrouter.ai/docs/api/api-reference).
+    const creator = "user_2creator";
+    const theKey = key({ hash: "a72c0ffee", name: "TheKey", label: "sk-or-v1-a72...xyz", limit: 1000, limit_remaining: 0, limit_reset: "monthly", created_at: "2026-12-01T19:47:00Z", creator_user_id: creator });
+    const member = { id: creator, first_name: "Pat", last_name: "Evals", email: "p.evals@example.com", role: "org:member", external_id: null };
+    const orgFetch = (members: { status: number; body: unknown }, calls: string[] = []): FetchLike => async (url) => {
+      calls.push(url);
+      const path = new URL(url).pathname;
+      if (path.endsWith("/organization/members")) return { ok: members.status === 200, status: members.status, json: async () => members.body };
+      const body = path.endsWith("/credits") ? { data: { total_credits: 100, total_usage: 10 } } : keysFrom(new URL(url), { data: [theKey, key({ hash: "h9", name: "personal" })] });
+      return { ok: true, status: 200, json: async () => body };
+    };
+
+    it("names the org member who created the key", async () => {
+      const calls: string[] = [];
+      const r = await collectOpenRouter({ fetchImpl: orgFetch({ status: 200, body: { data: [member], total_count: 1 } }, calls), apiKey: "test", now: NOW, owners: fixtureConfig().owners, state: new MemoryState() });
+      assert.equal(r.watches.find((w) => w.name === "TheKey")!.owner, "Pat Evals");
+      assert.equal(r.watches.find((w) => w.name === "personal")!.owner, null); // no creator: still unowned
+      assert.equal(calls.filter((c) => c.includes("/organization/members")).length, 1);
+    });
+
+    it("matches the creator's email to a configured person for the Slack mention", async () => {
+      const config = fixtureConfig();
+      const robin = config.owners.people.robin;
+      const r = await collectOpenRouter({ fetchImpl: orgFetch({ status: 200, body: { data: [{ ...member, email: robin.emails[0].toUpperCase() }], total_count: 1 } }), apiKey: "test", now: NOW, owners: config.owners, state: new MemoryState() });
+      const w = r.watches.find((x) => x.name === "TheKey")!;
+      assert.equal(w.owner, robin.name);
+      assert.equal(w.ownerPersonId, "robin");
+    });
+
+    it("uses the email when the member has no name", async () => {
+      const r = await collectOpenRouter({ fetchImpl: orgFetch({ status: 200, body: { data: [{ ...member, first_name: null, last_name: null }], total_count: 1 } }), apiKey: "test", now: NOW, owners: fixtureConfig().owners, state: new MemoryState() });
+      assert.equal(r.watches.find((w) => w.name === "TheKey")!.owner, "p.evals@example.com");
+    });
+
+    it("a members read that fails leaves the key unowned, logged, and the read goes on", async () => {
+      const logs: Logged[] = [];
+      const r = await collectOpenRouter({ fetchImpl: orgFetch({ status: 403, body: {} }), apiKey: "test", now: NOW, owners: fixtureConfig().owners, state: new MemoryState(), log: (m) => logs.push(m), sleep: async () => {} });
+      assert.equal(r.watches.find((w) => w.name === "TheKey")!.owner, null);
+      const l = logs.find((x) => x.event === "openrouter_members_unavailable")!;
+      assert.ok(l, JSON.stringify(logs));
+      assert.match(String(l.error), /HTTP 403/);
+      assert.equal(l.reason, undefined);
+      assert.equal(l.message, undefined); // an ApiError's message is the safe `error`; nothing else is added
+    });
+
+    /** A members endpoint served by `page(offset, limit)`, with the keys and credits as orgFetch serves them. */
+    const pagedFetch = (page: (offset: number, limit: number) => unknown, calls: string[] = []): FetchLike => async (url) => {
+      calls.push(url);
+      const u = new URL(url);
+      if (u.pathname.endsWith("/organization/members")) {
+        const body = page(Number(u.searchParams.get("offset") ?? 0), Number(u.searchParams.get("limit") ?? 50));
+        return { ok: true, status: 200, json: async () => body };
+      }
+      return orgFetch({ status: 200, body: {} })(url);
+    };
+    const run = (fetchImpl: FetchLike, owners = fixtureConfig().owners, logs: Logged[] = []) =>
+      collectOpenRouter({ fetchImpl, apiKey: "test", now: NOW, owners, state: new MemoryState(), log: (m) => logs.push(m), sleep: async () => {} });
+    const owned = (r: Awaited<ReturnType<typeof collectOpenRouter>>, name: string) => r.watches.find((w) => w.name === name)!;
+
+    it("a member with non-string names or a numeric id does not fail the read", async () => {
+      const r = await run(orgFetch({ status: 200, body: { data: [{ ...member, first_name: 123, last_name: { x: 1 } }], total_count: 1 } }));
+      assert.equal(owned(r, "TheKey").owner, "p.evals@example.com"); // the names are unusable: the email names the creator
+      const numeric = await run(pagedFetch(() => ({ data: [null, "junk", { ...member, id: 42 }], total_count: 3 })), undefined);
+      assert.equal(owned(numeric, "TheKey").owner, null); // creator "user_2creator" is not member 42
+      const keys = { data: [key({ hash: "n1", name: "numeric", creator_user_id: 42 })] };
+      const byNumber: FetchLike = async (url) => {
+        const path = new URL(url).pathname;
+        const body = path.endsWith("/organization/members") ? { data: [{ ...member, id: 42 }], total_count: 1 } : path.endsWith("/credits") ? { data: { total_credits: 100, total_usage: 10 } } : keysFrom(new URL(url), keys);
+        return { ok: true, status: 200, json: async () => body };
+      };
+      assert.equal(owned(await run(byNumber), "numeric").owner, "Pat Evals");
+    });
+
+    it("an unexpected error in the members read logs safeError fields, never the raw message as the reason", async () => {
+      const logs: Logged[] = [];
+      const leak = "https://internal.example/members?sig=abc123";
+      const r = await run(pagedFetch(() => ({ total_count: 1, get data(): unknown { throw new Error(`proxy refused ${leak}`); } })), undefined, logs);
+      assert.equal(owned(r, "TheKey").owner, null);
+      const l = logs.find((x) => x.event === "openrouter_members_unavailable")!;
+      assert.ok(l, JSON.stringify(logs));
+      assert.equal(l.error, "Error"); // safeError: the class name only
+      assert.equal(l.reason, undefined);
+      assert.ok(!String(l.error).includes(leak));
+    });
+
+    it("pages members by what the server returned and its total_count, not by the page size asked for", async () => {
+      const calls: string[] = [];
+      const all = Array.from({ length: 120 }, (_, i) => ({ ...member, id: `u${i}`, first_name: `M${i}` }));
+      // The server caps a page at 50, below the 100 asked for; the creator is on the third page.
+      const keys = { data: [key({ hash: "late", name: "late", creator_user_id: "u110" })] };
+      const late: FetchLike = async (url) => {
+        const u = new URL(url);
+        if (!u.pathname.endsWith("/organization/members")) return u.pathname.endsWith("/credits") ? { ok: true, status: 200, json: async () => ({ data: { total_credits: 100, total_usage: 10 } }) } : { ok: true, status: 200, json: async () => keysFrom(u, keys) };
+        return pagedFetch((offset) => ({ data: all.slice(offset, offset + 50), total_count: all.length }), calls)(url);
+      };
+      assert.equal(owned(await run(late), "late").owner, "M110 Evals");
+      assert.equal(calls.filter((c) => c.includes("/organization/members")).length, 3);
+    });
+
+    it("a member list shorter than total_count is logged as truncated", async () => {
+      const logs: Logged[] = [];
+      await run(pagedFetch((offset) => ({ data: offset === 0 ? [member] : [], total_count: 5 })), undefined, logs);
+      const l = logs.find((x) => x.event === "openrouter_members_truncated")!;
+      assert.ok(l, JSON.stringify(logs));
+      assert.equal(l.members, 1);
+      assert.equal(l.total_count, 5);
+    });
+
+    it("strips Slack control syntax and line breaks from key and member names", async () => {
+      const keys = { data: [key({ hash: "esc1", name: "<!channel> key\nCRITICAL", creator_user_id: creator })] };
+      const f: FetchLike = async (url) => {
+        const path = new URL(url).pathname;
+        const body = path.endsWith("/organization/members") ? { data: [{ ...member, first_name: "<!here>", last_name: "<@U123>" }], total_count: 1 } : path.endsWith("/credits") ? { data: { total_credits: 100, total_usage: 10 } } : keysFrom(new URL(url), keys);
+        return { ok: true, status: 200, json: async () => body };
+      };
+      const w = (await run(f)).watches.find((x) => x.ref === "esc1")!;
+      assert.equal(w.name, "!channel key CRITICAL");
+      assert.equal(w.owner, "!here @U123");
+    });
+
+    it("logs keys whose creator could not be named, and why", async () => {
+      const logs: Logged[] = [];
+      await run(orgFetch({ status: 200, body: { data: [{ ...member, id: "someone_else" }], total_count: 1 } }), undefined, logs);
+      const gone = logs.find((x) => x.event === "openrouter_key_owner_unresolved")!;
+      assert.ok(gone, JSON.stringify(logs));
+      assert.deepEqual([gone.keys, gone.reason, gone.refs], [1, "creator not in the member list", ["a72c0ffee"]]);
+      const failed: Logged[] = [];
+      await run(orgFetch({ status: 403, body: {} }), undefined, failed);
+      assert.equal(failed.find((x) => x.event === "openrouter_key_owner_unresolved")?.reason, "member list unavailable");
+      const named: Logged[] = [];
+      await run(orgFetch({ status: 200, body: { data: [member], total_count: 1 } }), undefined, named);
+      assert.equal(named.find((x) => x.event === "openrouter_key_owner_unresolved"), undefined);
+    });
+
+    // Attribution policy as it stands (an open decision): a config rule or a configured person beats the creator.
+    it("a config rule for the key beats its creator", async () => {
+      const owners = fixtureConfig().owners;
+      owners.keys.push({ platform: "openrouter", keyId: "a72c0ffee", person: null, team: "platform", slackId: null });
+      const w = owned(await run(orgFetch({ status: 200, body: { data: [member], total_count: 1 } }), owners), "TheKey");
+      assert.equal(w.owner, "team platform");
+    });
+
+    it("a person named by the key name prefix beats its creator", async () => {
+      const keys = { data: [key({ hash: "rb1", name: "robin-batch", creator_user_id: creator })] };
+      const f: FetchLike = async (url) => {
+        const path = new URL(url).pathname;
+        const body = path.endsWith("/organization/members") ? { data: [member], total_count: 1 } : path.endsWith("/credits") ? { data: { total_credits: 100, total_usage: 10 } } : keysFrom(new URL(url), keys);
+        return { ok: true, status: 200, json: async () => body };
+      };
+      const w = owned(await run(f), "robin-batch");
+      assert.equal(w.owner, "Robin");
+      assert.equal(w.ownerPersonId, "robin");
+    });
+
+    it("makes no members call when no key has a creator", async () => {
+      const calls: string[] = [];
+      const noCreator: FetchLike = async (url) => {
+        calls.push(url);
+        const path = new URL(url).pathname;
+        const body = path.endsWith("/credits") ? { data: { total_credits: 100, total_usage: 10 } } : path.endsWith("/keys") ? keysFrom(new URL(url), { data: [key({ hash: "h9", name: "personal" })] }) : { data: [member], total_count: 1 };
+        return { ok: true, status: 200, json: async () => body };
+      };
+      await run(noCreator);
+      assert.equal(calls.filter((c) => c.includes("/organization/members")).length, 0);
+    });
   });
 
   it("E21: an unexpected OpenRouter response shape fails the read", async () => {

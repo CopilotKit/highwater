@@ -7,7 +7,7 @@ import { after, before, describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { aiMonitorConfig, resolveOwner, type OwnersConfig } from "../src/ai-config.ts";
-import { runApp, runRunway, runwaySecrets } from "../src/app.ts";
+import { aiKeysDigestLines, runApp, runRunway, runwaySecrets } from "../src/app.ts";
 import { main } from "../src/cli.ts";
 import { parseConfig, type SpendConfig } from "../src/config/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
@@ -15,11 +15,11 @@ import { connect, finishRun, migrate, startRun, syncRegistry, upsertFacts, type 
 import { MemoryHistoryStore, type HistoryStore } from "../src/history.ts";
 import { NotionError } from "../src/notion-http.ts";
 import { runOnce, type ProviderSecrets, type RunDeps } from "../src/run.ts";
-import { CaptureSink, formatDigest, leaderboardDue, mentionsFor, ownerTotals } from "../src/slack.ts";
+import { CaptureSink, formatAiKeysLine, formatDigest, mentionsFor } from "../src/slack.ts";
 import { MemoryState, pgKv, type KvLike } from "../src/state.ts";
-import { Level, type FetchLike } from "../src/types.ts";
+import { Level, type Evaluation, type FetchLike, type LevelValue, type Platform } from "../src/types.ts";
 import { startWeb } from "../src/web.ts";
-import { FIXTURES, NOW, fakeFetch, fixtureConfig, fixtureSpendConfig, noSleep } from "./helpers.ts";
+import { FIXTURES, NOW, fakeFetch, fixtureConfig, fixtureSpendConfig, noSleep, watch } from "./helpers.ts";
 
 const MONDAY = new Date("2026-12-14T17:05:00Z"); // Mon 09:05 PST
 const at = (base: Date, hours: number) => new Date(base.getTime() + hours * 3_600_000);
@@ -34,41 +34,29 @@ function deps(over: Partial<RunDeps> = {}) {
 
 const TZ = "America/Los_Angeles";
 
-describe("leaderboard", () => {
-  it("is due once, on the weekly day from the digest time", () => {
-    assert.equal(leaderboardDue(MONDAY, false, TZ, "09:00"), true);
-    assert.equal(leaderboardDue(at(MONDAY, -1), false, TZ, "09:00"), false); // 08:05 PT
-    assert.equal(leaderboardDue(NOW, false, TZ, "09:00"), false); // Wednesday
-    assert.equal(leaderboardDue(MONDAY, true, TZ, "09:00"), false);
-  });
+describe("no leaderboard and no AI spend digest of its own (alert review, Dec 16, 2026)", () => {
+  const own = (text: string) => text.startsWith("*AI spend leaderboard*") || text.startsWith("*AI spend digest*");
 
-  it("sums 7 day spend by owner across platforms, unowned grouped", async () => {
-    const r = await runOnce(deps().d);
-    const totals = ownerTotals(r.evaluations);
-    assert.equal(totals[0].owner, "Robin");
-    assert.equal(totals[0].keys, 2); // OpenRouter + OpenAI rescore keys
-    assert.ok(Math.abs(totals[0].spend7dUsd - (774.39 + 995.76)) < 0.05);
-    assert.equal(totals[0].topKey, "learning-rescoring (Learning)");
-    const team = totals.find((t) => t.owner === "team platform")!;
-    assert.equal(team.keys, 2); // eval-harness + ci-runner, mapped by team only
-    assert.equal(totals.find((t) => t.owner === "unowned")!.keys, 2);
-  });
-
-  it("posts on Monday and not again that day", async () => {
+  it("posts neither on Monday from the digest time, nor on the next run", async () => {
     const { d, sink } = deps({ now: MONDAY });
-    const r1 = await runOnce(d);
-    assert.equal(r1.leaderboardSent, true);
-    assert.ok(sink.messages.some((m) => m.text.startsWith("*AI spend leaderboard*")));
-    assert.equal((await runOnce({ ...d, now: at(MONDAY, 1) })).leaderboardSent, false);
-    assert.equal((await runOnce(deps().d)).leaderboardSent, false); // Wednesday
+    await runOnce(d);
+    await runOnce({ ...d, now: at(MONDAY, 1) });
+    assert.equal(sink.messages.filter((m) => own(m.text)).length, 0, sink.messages.map((m) => m.text.split("\n")[0]).join(" | "));
+    assert.ok(sink.messages.length > 0, "the run still posts its alerts");
   });
 
-  it("goes out on outputs.digest.weekly_on, not always Monday", async () => {
+  it("posts neither on the outputs.digest.weekly_on day: the key still loads, it is unused", async () => {
     const c = fixtureSpendConfig();
     c.outputs.digest.weekly_on = "wednesday";
-    const r = await runOnce(deps({ config: aiMonitorConfig(c) }).d); // NOW is Wednesday 09:05 PT
-    assert.equal(r.leaderboardSent, true);
-    assert.equal((await runOnce(deps({ config: aiMonitorConfig(c), now: MONDAY }).d)).leaderboardSent, false);
+    const { d, sink } = deps({ config: aiMonitorConfig(c) }); // NOW is Wednesday 09:05 PT
+    await runOnce(d);
+    assert.equal(sink.messages.filter((m) => own(m.text)).length, 0);
+  });
+
+  it("never ranks people by spend in what it posts", async () => {
+    const { d, sink } = deps({ now: MONDAY });
+    await runOnce(d);
+    for (const m of sink.messages) assert.doesNotMatch(m.text, /by owner|Share|leaderboard/i, m.text);
   });
 });
 
@@ -119,25 +107,23 @@ describe("daily history in runOnce", () => {
 });
 
 describe("owner Slack IDs", () => {
-  it("mentions the critical people by Slack ID on CRITICAL", async () => {
+  it("mentions the critical people by Slack ID on CRITICAL, and nobody below it (alert review, Dec 16, 2026)", async () => {
     const cfg = fixtureConfig();
-    assert.deepEqual(mentionsFor(cfg.owners, Level.CRITICAL, { slackId: null, name: null }), ["<@U0ALEX>", "<@U0SAM>"]);
-    assert.deepEqual(mentionsFor(cfg.owners, Level.URGENT, { slackId: "U0OWNER", name: "x" }), ["<@U0OWNER>", "<@U0ALEX>"]);
+    assert.deepEqual(mentionsFor(cfg.owners, Level.CRITICAL), ["<@U0ALEX>", "<@U0SAM>"]);
+    for (const level of [Level.OK, Level.WARN, Level.URGENT]) assert.deepEqual(mentionsFor(cfg.owners, level), [], `level ${level}`);
   });
 
-  it("takes a key-level slack_id from owners.yaml", async () => {
+  it("takes a key-level slack_id from owners.yaml (the owner is named, not mentioned)", async () => {
     const r = await runOnce(deps().d);
     const ci = r.evaluations.find((e) => e.watch.ref === "or_hash_ci")!.watch;
     assert.equal(ci.ownerSlackId, "U0CIOWNER");
     assert.equal(ci.owner, "team platform");
-    assert.deepEqual(mentionsFor(fixtureConfig().owners, Level.WARN, { slackId: ci.ownerSlackId, name: ci.owner }), ["<@U0CIOWNER>"]);
   });
 
-  it("lists unowned keys in the digest", async () => {
-    const { d, sink } = deps();
-    await runOnce(d);
-    const digest = sink.messages.find((m) => m.text.startsWith("*AI spend digest*"))!.text;
-    assert.match(digest, /Unowned keys with spend: 1 \(docs-bot\)/);
+  it("lists unowned keys in the AI spend digest text (not posted on its own)", async () => {
+    const r = await runOnce(deps().d);
+    const digest = formatDigest(r.evaluations, r.status, fixtureConfig(), NOW).text;
+    assert.match(digest, /Unowned keys with spend: 1 \("docs-bot" \(id [^)]+\)\)/);
   });
 });
 
@@ -167,7 +153,7 @@ describe("runApp (the runway monitor)", () => {
     const s = await runApp({ now: NOW, secrets, state: new MemoryState(), config: fixtureSpendConfig(), notionDatabaseId: null, dryRun: false, fetchImpl: h.fetchImpl, sleep: noSleep, log: (m) => logs.push(m) });
     assert.equal(s.heartbeat, "sent");
     assert.equal(h.heartbeats(), 1);
-    assert.equal(h.posted.length, 7);
+    assert.equal(h.posted.length, 6);
     assert.equal(s.historyRows, 0); // Notion not configured: skipped
     assert.ok(!JSON.stringify(logs).includes("SECRET"));
   });
@@ -187,7 +173,7 @@ describe("runApp (the runway monitor)", () => {
     const s = await runApp({ now: NOW, secrets, state: new MemoryState(), config: fixtureSpendConfig(), notionDatabaseId: null, dryRun: true, fetchImpl: h.fetchImpl, sleep: noSleep, log: (m) => logs.push(m) });
     assert.equal(h.posted.length, 0);
     assert.equal(h.heartbeats(), 0);
-    assert.equal(logs.filter((l) => l.event === "dry_run_message").length, 7);
+    assert.equal(logs.filter((l) => l.event === "dry_run_message").length, 6);
     assert.equal(logs.filter((l) => l.event === "dry_run_history_row").length, 12);
     assert.equal(s.historyRows, 12);
   });
@@ -309,7 +295,7 @@ describe("resolveOwner", () => {
       bo_li: { id: "bo_li", name: "Bo Li", slackId: null, emails: [], team: null },
     },
     keys: [],
-    mentions: { urgent: [], critical: [] },
+    mentions: { critical: [] },
   };
   it("matches person ids that contain '-' or '_' from the key name prefix", () => {
     assert.equal(resolveOwner(owners, "openai", "k1", "mary-jane-prod").owner, "Mary Jane");
@@ -444,3 +430,89 @@ function readFixture(): string {
   return readFileSync(FIXTURE_CONFIG, "utf8");
 }
 
+
+/** The AI spend digest folds into the daily spend digest as one line (alert review, Dec 16, 2026). */
+describe("the daily digest's AI keys line", () => {
+  it("names the keys at WARN or above, worst first, by label, short id and owner when known", async () => {
+    const r = await runOnce(deps().d);
+    const line = formatAiKeysLine(r.evaluations)!;
+    assert.match(line, /^AI keys at WARN or above \(\d+ of \d+\): (CRITICAL|URGENT|WARN) /);
+    const hot = r.evaluations.filter((e) => e.watch.kind === "key" && e.level >= Level.WARN);
+    assert.ok(hot.length > 0, "the fixtures have a key at WARN or above");
+    for (const e of hot.slice(0, 5)) assert.ok(line.includes(`"${e.watch.name}"`), e.watch.name);
+    assert.doesNotMatch(line, /SECRET|sk-or-/);
+  });
+
+  it("says none when every key is under WARN, and gives no line when no key is watched", () => {
+    const ok = { watch: { kind: "key", platform: "openrouter", name: "quiet", ref: "quiethash0001", owner: null }, level: Level.OK, hoursLeft: null } as unknown as Parameters<typeof formatAiKeysLine>[0][number];
+    assert.equal(formatAiKeysLine([ok]), "AI keys: none at WARN or above (1 watched)");
+    assert.equal(formatAiKeysLine([]), null);
+  });
+
+  it("orders worst level first, then soonest to run dry, caps at 5 with 'and N more', and names the owner when known", () => {
+    const ev = (name: string, level: LevelValue, hoursLeft: number | null, owner: string | null = null, platform: Platform = "openrouter"): Evaluation => ({
+      watch: watch({ id: `${platform}#key#${name}`, platform, name, ref: `${name}-hash-0123456789`, owner }),
+      level,
+      reasons: [],
+      burnPerDayUsd: null,
+      hoursLeft,
+      pctUsed: null,
+      resetBeforeEmpty: false,
+    });
+    const evals = [
+      ev("w-late", Level.WARN, 90),
+      ev("u-none", Level.URGENT, null),
+      ev("c-late", Level.CRITICAL, 20, "Robin"),
+      ev("ok-key", Level.OK, 1),
+      ev("u-soon", Level.URGENT, 5, null, "openai"),
+      ev("c-soon", Level.CRITICAL, 2),
+      ev("w-soon", Level.WARN, 10, "Sam"),
+      ev("w-none", Level.WARN, null),
+    ];
+    assert.equal(
+      formatAiKeysLine(evals),
+      'AI keys at WARN or above (7 of 8): CRITICAL OpenRouter "c-soon" (id c-soon-hash-); CRITICAL OpenRouter "c-late" (id c-late-hash-), Robin; ' +
+        'URGENT OpenAI "u-soon" (id u-soon-hash-); URGENT OpenRouter "u-none" (id u-none-hash-); WARN OpenRouter "w-soon" (id w-soon-hash-), Sam and 2 more',
+    );
+  });
+
+  it("keeps the keys of the providers that read when one fails, and names the one that did not (no error text)", () => {
+    const hot: Evaluation = { watch: watch({ name: "hot", ref: "hothash01234567" }), level: Level.WARN, reasons: [], burnPerDayUsd: null, hoursLeft: null, pctUsed: null, resetBeforeEmpty: false };
+    assert.equal(formatAiKeysLine([hot], ["openai"]), 'AI keys at WARN or above (1 of 1): WARN OpenRouter "hot" (id hothash01234); not read: OpenAI');
+    assert.equal(formatAiKeysLine([], ["openai", "openrouter"]), "AI keys: not read: OpenAI, OpenRouter");
+    assert.equal(formatAiKeysLine([{ ...hot, level: Level.OK }], ["openai"]), "AI keys: none at WARN or above (1 watched); not read: OpenAI");
+  });
+
+  for (const [what, env, fail] of [
+    ["its key env var is not set", { OPENROUTER_MANAGEMENT_KEY: KEY_ENV.OPENROUTER_MANAGEMENT_KEY }, null],
+    ["its read fails (HTTP 500)", KEY_ENV, "api.openai.com"],
+  ] as const) {
+    it(`one provider failing (OpenAI: ${what}) leaves the other's keys on the line, and the log names the cause`, async () => {
+      const logs: Record<string, unknown>[] = [];
+      const kv: KvLike = { get: async () => null, put: async () => {} };
+      const f = fakeFetch();
+      if (fail) f.failPlatform(fail, 500);
+      const lines = await aiKeysDigestLines({ config: fixtureSpendConfig(), env, kv, now: NOW, fetchImpl: f.fetch, sleep: noSleep, log: (m) => logs.push(m) });
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /^AI keys at WARN or above \(\d+ of \d+\): CRITICAL OpenRouter "robin-learning-rescore"/);
+      assert.match(lines[0], /; not read: OpenAI$/);
+      assert.doesNotMatch(lines[0], /HTTP|env var|OPENAI_ADMIN_KEY/, "no error text on the Slack line");
+      const failed = logs.filter((l) => l.event === "ai_keys_provider_failed");
+      assert.equal(failed.length, 1, JSON.stringify(logs));
+      assert.equal(failed[0].platform, "openai");
+      assert.match(String(failed[0].error), fail ? /HTTP 500/ : /OPENAI_ADMIN_KEY is not set/);
+      assert.ok(!JSON.stringify([lines, logs]).includes("SECRET"));
+    });
+  }
+
+  it("reads the monitors once and writes nothing to the store (collect's digestLines hook)", async () => {
+    const writes: string[] = [];
+    const kv: KvLike = { get: async () => null, put: async (pk) => void writes.push(pk) };
+    const f = fakeFetch();
+    const lines = await aiKeysDigestLines({ config: fixtureSpendConfig(), env: KEY_ENV, kv, now: NOW, fetchImpl: f.fetch, sleep: noSleep, log: () => {} });
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^AI keys/);
+    assert.deepEqual(writes, [], "no snapshot, failure or alert level written");
+    assert.ok(f.calls.some((u) => u.includes("openrouter.ai/api/v1/keys")));
+  });
+});

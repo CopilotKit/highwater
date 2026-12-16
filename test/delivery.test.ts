@@ -15,8 +15,13 @@ import { localDays } from "../src/local-day.ts";
 import { LogOutputs, makeOutputs, SlackOutputs } from "../src/outputs/sinks.ts";
 import type { AlertRow } from "../src/spend/alerts.ts";
 import { collectOnce } from "../src/spend/run.ts";
+import { addDays } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
 import { noSleep } from "./helpers.ts";
+
+function fact(service: string, repo: string, date: string, net: number): FactInput {
+  return { service, date, kind: "usage", basis: "usage", path: [{ kind: "repo", id: repo, name: repo }], list: net, discount: 0, net, currency: "USD", quantity: null, unit: null };
+}
 
 /**
 * Delivery: Slack posts, Notion writes and the collect run's bookkeeping around them. Slack and Notion are
@@ -354,25 +359,49 @@ describe("collect delivery on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     await s.close();
   });
 
-  it("B3: a CLOSED notice that fails to post is kept and retried next run", async () => {
+  it("CLOSED goes to the digest only: never posted, the alert closes at once (alert review, Dec 16, 2026)", async () => {
     await seedAlert(alertRow({}));
-    let status = 500;
-    const s = await slack(() => status);
-    const out = () => new SlackOutputs(s.hooks(["alerts", "cich"]), defaultFetch, () => {}, noSleep);
-    await run(NOW, out());
-    assert.equal((await alertState("spike|category:ci|2026-12-01")).state, "open", "not closed until the notice is out");
-    assert.equal(s.posts("cich").length, 3, "three tries on the first run");
-    status = 200;
-    await run(hours(1), out());
-    assert.equal(s.posts("cich").length, 4, "posted once on the retry");
-    assert.match(s.posts("cich")[3], /closed/i);
-    assert.equal((await alertState("spike|category:ci|2026-12-01")).state, "closed");
-    // And not again.
-    await run(hours(2), out());
-    assert.equal(s.posts("cich").length, 4);
+    const s = await slack();
+    const logs: Json[] = [];
+    await run(NOW, new SlackOutputs(s.hooks(["alerts", "cich"]), defaultFetch, () => {}, noSleep), { log: (m) => logs.push(m) });
+    assert.equal((await alertState("spike|category:ci|2026-12-01")).state, "closed", "stored closed now: no post to wait for");
+    assert.equal(s.posts().filter((t) => /^\*CLOSED\*/.test(t)).length, 0, s.posts().join(" | "));
+    assert.ok(logs.some((l) => l.event === "alert_not_posted" && l.notice === "closed" && l.reason === "digest only"));
+    await run(hours(1), new SlackOutputs(s.hooks(["alerts", "cich"]), defaultFetch, () => {}, noSleep));
+    assert.equal(s.posts().filter((t) => /^\*CLOSED\*/.test(t)).length, 0);
     await s.close();
   });
-
+  
+  it("a CRITICAL alert posted yesterday is not reposted today: no nightly repeat", async () => {
+    await seedStale();
+    await db.query("insert into marker (name) values ('live#started')");
+    await seedAlert(alertRow({ alertKey: "stale_source|source:ci|2026-12-12", check: "stale_source", scopeKey: "source:ci", scopeLabel: "ci", level: 3, peakLevel: 3, sentLevel: 3, openedOn: "2026-12-12", lastFlaggedOn: "2026-12-12", lastSentDay: "2026-12-11" }));
+    const s = await slack();
+    const logs: Json[] = [];
+    const r = await run(NOW, new SlackOutputs(s.hooks(["alerts", "ops"]), defaultFetch, () => {}, noSleep), { log: (m) => logs.push(m) });
+    assert.deepEqual(s.posts(), [], "nothing reposted");
+    assert.equal(r.alerts.notices, 0);
+    // planAlerts plans no notice for it: a CRITICAL alert posts when it opens or its level rises, never again each day.
+    assert.deepEqual(logs.filter((l) => l.notice != null), []);
+    assert.equal((await alertState("stale_source|source:ci|2026-12-12")).state, "open", "the alert itself stays open");
+    await s.close();
+  });
+  
+  it("week over week goes to the digest only: it opens, and is not posted", async () => {
+    await db.query("insert into marker (name) values ('live#started')");
+    // Two weeks at $100 a day, then a week at $200: week over week (1.5x, over $500), under the spike factor.
+    const days = Array.from({ length: 21 }, (_, i) => addDays("2026-11-21", i));
+    await upsertFacts(db, "ci", "metered", days.map((d, i) => fact("ci-runner", "repo-a", d, i >= 14 ? 200 : 100)), 2, "2026-12-12");
+    const s = await slack();
+    const logs: Json[] = [];
+    await run(NOW, new SlackOutputs(s.hooks(["alerts", "ops", "cich"]), defaultFetch, () => {}, noSleep), { log: (m) => logs.push(m) });
+    const wow = (await db.query<{ state: string; sent_level: number }>("select state, sent_level from alert where check_name = 'week_over_week'")).rows;
+    assert.ok(wow.length > 0 && wow.every((w) => w.state === "open" && w.sent_level === 0), JSON.stringify(wow));
+    assert.equal(s.posts().filter((t) => /week over week/i.test(t)).length, 0, s.posts().join(" | "));
+    assert.ok(logs.some((l) => l.event === "alert_not_posted" && String(l.alert).startsWith("week_over_week|") && l.reason === "digest only"));
+    await s.close();
+  });
+  
   it("B5: a live alert with no channel is not marked sent", async () => {
     config = parseConfig(CONFIG_TEXT.replace("  default_route: alerts\n", "").replace("    - { match: { check: stale_source }, to: [alerts, ops] }\n", ""));
     await seedStale();
@@ -381,17 +410,6 @@ describe("collect delivery on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal((await alertState("stale_source|source:ci|2026-12-12")).sent_level, 0);
     assert.equal(r.alerts.unrouted, 1, JSON.stringify(logs.filter((l) => /alert/.test(String(l.event)))));
     assert.ok(logs.some((l) => l.event === "alert_not_sent" && l.reason === "no channel"));
-  });
-
-  it("B13: a category alert and a service alert closed with no episode go to their category's route", async () => {
-    await seedAlert(alertRow({}));
-    await seedAlert(alertRow({ alertKey: "spike|service:ci-runner|2026-12-01", scopeKey: "service:ci-runner", scopeLabel: "CI runner" }));
-    const s = await slack();
-    await run(NOW, new SlackOutputs(s.hooks(["alerts", "ops", "cich"]), defaultFetch, () => {}, noSleep));
-    assert.equal(s.posts("cich").length, 2);
-    // The default route gets only the go-live summary (the first live run).
-    assert.deepEqual(s.posts("alerts").map((t) => t.split(".")[0]), ["*highwater is live*"]);
-    await s.close();
   });
 
   it("B1/B10/B24: Notion State follows the alert without a reopen loop; a CLI acknowledge reaches Notion", async () => {
@@ -408,7 +426,8 @@ describe("collect delivery on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     await run(NOW, out(), { notion: api, log: (m) => logs.push(m) });
     await run(hours(1), out(), { notion: api });
     await run(hours(2), out(), { notion: api });
-    assert.equal(s.posts().filter((t) => /closed/i.test(t)).length, 1, `posts: ${s.posts().join(" | ")}`);
+    // CLOSED goes to the digest only: count notices that start with it.
+    assert.equal(s.posts().filter((t) => /^\*CLOSED\*/.test(t)).length, 0, `posts: ${s.posts().join(" | ")}`);
     assert.equal((await alertState("spike|category:ci|2026-12-01")).state, "closed");
     assert.equal(n.o.pages.get("p-closed")!.state, "Closed");
     assert.equal(n.o.pages.get("p-stale")!.state, "Acknowledged");

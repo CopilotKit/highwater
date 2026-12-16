@@ -6,7 +6,7 @@ import { alertsV2View } from "../src/dashboard/v2/views.ts";
 import { attemptedCents, parseBrexMoney } from "../src/connectors/brex/index.ts";
 import { parseCents } from "../src/connectors/money.ts";
 import type { ContributorRow, FactRow, PaymentEventRow, ServiceRow } from "../src/db.ts";
-import { PAYMENT_EVENT_MISSING, planAlerts, SCOPE_UNREGISTERED, TREND_SKIPS_BILLED, ZERO_DECLINE_NOT_FAILED, type AlertRow } from "../src/spend/alerts.ts";
+import { PAYMENT_CHECKS_OFF, PAYMENT_EVENT_MISSING, planAlerts, SCOPE_UNREGISTERED, TREND_SKIPS_BILLED, ZERO_DECLINE_NOT_FAILED, type AlertRow } from "../src/spend/alerts.ts";
 import { evaluateTrends, isZeroDecline, paymentAlertEvent, paymentConditions, paymentLevel, trendScope } from "../src/spend/evaluate.ts";
 import { buildSeries, contributorKey, keyService, serviceKey, type SeriesSet } from "../src/spend/series.ts";
 import { addDays, localParts } from "../src/time.ts";
@@ -388,11 +388,12 @@ describe("open alerts these rules retire close with the reason", () => {
   const close = (r: AlertRow, events: PaymentEventRow[] = [], logs: Record<string, unknown>[] = []) =>
     planAlerts({ existing: [r], episodes: [], conditions: [], todayVendor: TODAY, todayLocal: TODAY, notifyWindowDays: 3, localDayOf: (d) => d.toISOString().slice(0, 10), trendScope: (k) => trendScope(SET, k, (m) => logs.push(m)), paymentEvent: (x) => paymentAlertEvent(x, events, (m) => logs.push(m)) })[0];
   /**
-   * An open alert on a decline, with the evidence an earlier release recorded when it opened it (paymentConditions without
-   * `attempted`): the alerts open at deploy. This release never opens one on a card check.
+   * An open alert on a decline, with the evidence an earlier release recorded when it opened it, one alert per event
+   * (paymentConditions without `attempted`, and without what one alert per problem records: `problem`, `attempts`,
+   * `last_seen`): the alerts open at deploy. This release never opens one on a card check.
    */
   const onDecline = (e: PaymentEventRow) => {
-    const { attempted: _, ...evidence } = paymentConditions([{ ...e, attempted: false }], NOW, CONFIG.checks.payment)[0].evidence;
+    const { attempted: _, problem: _p, attempts: _a, last_seen: _l, ...evidence } = paymentConditions([{ ...e, attempted: false }], NOW, CONFIG.checks.payment)[0].evidence;
     return openTrend("payment_failed", `payment:${e.connector}:${e.externalId}`, evidence);
   };
 
@@ -439,6 +440,18 @@ describe("open alerts these rules retire close with the reason", () => {
     const logs: Record<string, unknown>[] = [];
     assert.equal(close(onDecline(APPLE[0]), [], logs).row.closeReason, PAYMENT_EVENT_MISSING);
     assert.deepEqual(logs, [{ event: "payment_alert_event_missing", key: "payment:brex:decline:expense_check_a" }]);
+  });
+
+  it("with payment checks off, the alerts they made close as such (quietly), never 'resolved'; a card near its limit still closes resolved", () => {
+    const off = (r: AlertRow) =>
+      planAlerts({ existing: [r], episodes: [], conditions: [], todayVendor: TODAY, todayLocal: TODAY, notifyWindowDays: 3, localDayOf: (d) => d.toISOString().slice(0, 10), trendScope: () => "checked", paymentEvent: () => "found", paymentChecks: false })[0];
+    const tried = decline(5, "decline:tried", "2026-12-14T03:40:00Z", 42);
+    const problem = openTrend("payment_failed", "payment:brex:decline:tried", paymentConditions([tried], NOW, CONFIG.checks.payment)[0].evidence);
+    for (const r of [problem, onDecline(tried), openTrend("card_limit", "limit-notice:brex:notice_1")]) {
+      const p = off(r);
+      assert.deepEqual([p.row.closeReason, p.notice], [PAYMENT_CHECKS_OFF, null], r.scopeKey);
+    }
+    assert.equal(off(openTrend("card_limit", "card:brex:c1")).row.closeReason, "resolved");
   });
 
   it("paymentAlertEvent answers for payment alerts only: another check on a payment-shaped key is not a card check", () => {

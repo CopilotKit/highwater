@@ -31,6 +31,7 @@ The image holds no company config. Give it yours in one of two ways:
   ENTRYPOINT ["node", "dist/highwater.mjs"]
   CMD ["collect"]
   ```
+  Copy all of `dist`: `dist/chart` holds the digest chart's renderer (resvg-wasm, MPL-2.0) and fonts (Inter, OFL-1.1), with their licenses (`resvg-LICENSE.txt`, `Inter-LICENSE.txt`) and a `NOTICE.txt` that says where the renderer's source is.
 
 Secrets are environment variables. The config names them (`token_env: BREX_TOKEN`); it never holds a value.
 
@@ -84,7 +85,7 @@ Alerts start in dry run: every message goes to the log as `message_not_sent`. Wh
 ## Monitoring
 
 - Point an uptime checker at `/healthz` on the web service: it fails when data is stale.
-- Set `outputs.heartbeat.url_env` to a heartbeat URL (Better Stack, Healthchecks.io and similar): the collector pings it after each good live run.
+- Set `outputs.heartbeat.url_env` to a heartbeat URL (Better Stack, Healthchecks.io and similar): the collector pings it after each good live run. A run whose digest went without its chart, or may not have posted, is not good.
 - Every service logs one JSON object per line. The events are listed under "Logs" below.
 
 ## Credentials and minimum scopes
@@ -102,7 +103,7 @@ Give each connector the narrowest read-only access its vendor offers. The config
 | `mercury` (experimental) | A Mercury Read Only API token (with its `secret-token:` prefix) |
 | `billing-mail` | An internal OAuth client and refresh token for the billing mailbox, scope `gmail.readonly` |
 | `openai`, `anthropic`, `openrouter` | The vendor's admin or management key (read usage and keys) |
-| Slack output | An incoming webhook per channel |
+| Slack output | An incoming webhook per channel. For the digest chart (`outputs.digest.chart`): a bot token (`outputs.slack.bot_token_env`) with `files:write`, `channels:read` and `groups:read`, and the bot a member of the channel |
 | Notion output | An internal integration shared only with the spend page and its alerts database |
 
 ## Railway (one worked example)
@@ -151,6 +152,11 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `source_read` / `source_failed` | Each connector read in `collect` | `connector`, `from`, `to`, `backfill`, `inserted`, `updated`, `revised`, `removed`, `rejected`, `unreadable`, `duration_ms`; `error`, `name`, `code` on failure |
 | `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `plaid_read`, `mercury_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`) | counts, `invalid_amounts`, `ms` |
 | `connector_experimental` | `collect` is about to read a connector that is experimental (`describe.experimental`); not for one `--only` leaves out, one not due, or one whose credentials are missing (it is not read); once per read | `connector`, `type`, `note` |
+| `openrouter_members_unavailable` | The runway read could not list the OpenRouter organization members (not an organization, or the key has no member access): keys get no owner from their creator, the read goes on | `error`; `message`, `code`, `stack` for an unexpected error |
+| `openrouter_members_skipped` | OpenRouter member rows with no string or numeric id were skipped; the read goes on | `rows` |
+| `openrouter_members_truncated` | The OpenRouter member list ended short of the API's `total_count` | `members`, `total_count` |
+| `openrouter_key_owner_unresolved` | Once per runway read: OpenRouter keys whose creator could not be named and that have no other owner | `keys`, `reason` (`creator not in the member list`, `member list unavailable`), `refs` (12-character key hash prefixes) |
+| `ai_keys_provider_failed` | The digest's AI keys line could not read one provider (its key env var not set, or a failed read): the line names it as not read | `platform`, `error`; `message`, `code`, `stack` for an unexpected error |
 | `ramp_token_refreshed` | A Ramp request answered 401 mid-read; one new token is fetched, then the read goes on (a second 401 fails it) | `status`, `path` |
 | `ramp_declines_skipped` | A Ramp read with `declines: false`: declines are not read | `reason` |
 | `ramp_settled_without_date` / `ramp_decline_time_unknown` / `ramp_swipe_time_unknown` | A Ramp transaction that cannot be dated: not stored, counted as unreadable (the read removes nothing) | `count`, `ids` |
@@ -168,9 +174,16 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `delivery_markers_cleared` | An alert's close is stored: which channels got its notices is forgotten, so the same key can post again | `id`, `key`, `markers` |
 | `db_pool_error` | An idle database connection dropped (logged, not a crash) | `name`, `code` |
 | `alert_post_failed` / `alert_not_sent` | A notice did not reach every channel, or a live run has no channel for it | `alert`, `notice`, `failed` or `reason` |
+| `alert_not_posted` | A notice that goes to the digest only (CLOSED, week over week, new spender) | `alert`, `notice`, `reason` (`digest only`) |
 | `slack_post` | Each Slack post, after its retries | `channel`, `ok`, `status`, `ms` |
+| `digest_chart` / `digest_chart_skipped` | The digest chart was drawn; or the digest goes as text: no bot token (`no bot token: posted as text`) or the chart could not be drawn (`chart failed: posted as text`) | `channel`, `from`, `to`, `series`, `bytes`, `ms`; `reason`, and on failure `error`, `name`, `code`, `message`, `stack` |
+| `slack_upload` | Each digest chart upload. `files.completeUploadExternal` is sent once, never retried | `channel`, `ok`, `bytes`, `ms`; on failure `status`, `reason`, `error` (Slack's error code), `code` (network code), `maybe_delivered` (no answer from Slack: it may have posted) |
+| `digest_chart_failed` | The chart upload failed | `error`, `fallback` (`text`: Slack refused it, the text is posted instead; `none`: no answer, nothing more is sent), `reason` |
+| `digest_posted` / `digest_post_failed` / `digest_post_unsure` / `digest_not_sent` | The day's digest went out (`chart_failed`: as text in the chart's place, counted as a failed post); it did not (tried again next run); it may have (marked done for the day, counted as a failed post); there is no `alerts.default_route` | `channels`, `chart`, `chart_failed`; `error`; `channels`, `error`; `reason` |
+| `digest_lines_failed` | The digest's extra lines (the AI keys line) failed as a whole: the digest goes without them | `error`; `message`, `code`, `stack` for an unexpected error |
+| `notion_scrub_row` / `notion_scrub_done` | `notion scrub-alerts`: each card alert (by id, never its key), then the totals | `id`, `check`, `pages`, `apply`; `apply`, `rows`, `pages`, `rewritten` |
 | `message_not_sent` / `dry_run_message` | A message a live run would post (`collect` / `runway`) | the message |
-| `collect_done` / `runway_done` | End of a run | `good` (false when any due source failed or a post failed), `heartbeat`; `collect_done` adds `live`, per-source results and alert counts |
+| `collect_done` / `runway_done` | End of a run | `good` (false when any due source failed or a post failed; a digest that went without its chart, or may not have posted, is a failed post), `heartbeat`; `collect_done` adds `live`, per-source results and alert counts |
 | `schema_pending` / `schema_checked` | Web pre-deploy schema check | `pending`; `current` |
 | `push_endpoint` / `push_disabled` / `push_request` | A push source's endpoint at web start (or why it is off: env vars not set); each push it gets | `connector`, `path`; `status`, `outcome` (stored, duplicate, unauthorized, rate_limited, too_large, not_accepted, bad_request, store_failed), counts, `ms` (never the key, never a person); with `HIGHWATER_CLOUDFLARE` on, a refusal (4xx) adds `ip`, the client address |
 | `web_origin_refused` | `HIGHWATER_CLOUDFLARE` is `1` or `log` and a request (not `/livez` or `/healthz`) has no `X-Origin-Auth` or a wrong one: 403 under `1`, served under `log` | `mode` (enforce or log), `would_block`, `reason` (no_header, wrong_header), `method`, `path`, `ip` (the socket peer), `user_agent` (never the secret or the header sent) |

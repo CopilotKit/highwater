@@ -34,6 +34,7 @@ import { Level, LEVEL_NAMES, type FetchLike } from "../types.ts";
 import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
 import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { Scope } from "./checks.ts";
+import { noticePosting } from "./notices.ts";
 import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, staleConditions, trendScope, type Condition } from "./evaluate.ts";
 import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
@@ -357,7 +358,9 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   }
   for (const p of plan) {
     const prev = before.get(p.row.alertKey);
-    const route = p.notice ? alertRoute(config, p, set) : null;
+    // A notice that goes to the digest only, or is dropped, has no route: it is not posted, and a close is stored now.
+    const posting = p.notice ? noticePosting(p) : null;
+    const route = p.notice && posting === "post" ? alertRoute(config, p, set) : null;
     // A close with a CLOSED notice is stored only once a live post delivered it; until then the row stays open
     // and is retried. Dry runs hold it too, so they never consume a notice a live run promised. A close with
     // no channel cannot be delivered: it is stored (and logged as not sent) instead of held forever.
@@ -371,6 +374,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
       log({ event: "alert_transition", id: p.row.id, key: p.row.alertKey, from: p.from, to: row.state, notice: p.notice, reason: p.reason, held: holdClose || undefined });
     }
     if (prev && isOpen(prev.state) && !isOpen(row.state)) await forgetDeliveries(o, row);
+    if (p.notice && posting !== "post") log({ event: "alert_not_posted", alert: p.row.alertKey, notice: p.notice, reason: posting === "digest" ? "digest only" : "dropped" });
     if (!p.notice || !route) continue;
     notices++;
     const text = formatAlert(p, ctx, route);

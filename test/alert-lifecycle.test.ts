@@ -212,7 +212,7 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.deepEqual(rows, [{ state: "closed", action_by: "cli" }]);
   });
 
-  it("Notion Acknowledged on an alert the collector closed does not reopen it or repeat CLOSED", async () => {
+  it("Notion Acknowledged on an alert the collector closed does not reopen it, and CLOSED is never posted", async () => {
     const notion = fakeNotion();
     const card = (available: number) => upsertCards(db, "brex", [{ externalId: "c1", name: "Ops", limit: 1000, available, period: null, currency: "USD" }]);
     const posted: string[] = [];
@@ -225,7 +225,7 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     await run(new Date("2026-12-12T22:00:00Z"), slack(posted), notion.api);
     await run(new Date("2026-12-12T23:00:00Z"), slack(posted), notion.api);
     await run(new Date("2026-12-13T00:00:00Z"), slack(posted), notion.api);
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
     assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
   });
 
@@ -240,7 +240,8 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal(await recordAction(db, id, "acknowledged", "2026-12-12", "cli"), true);
     await card(900);
     await run(new Date("2026-12-12T21:00:00Z"), slack(posted));
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
+    assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
     // A person cannot turn the collector's close into their own decision.
     assert.equal(await recordAction(db, id, "re-baselined", "2026-12-13", "cli"), false);
     await card(40);
@@ -259,17 +260,20 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     assert.equal(near(posted), 2, posted.join("\n---\n"));
     await card(900);
     await run(new Date("2026-12-12T23:00:00Z"), slack(posted));
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 2, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
+    // The same local day reuses the alert: it reopened, and is closed again.
+    assert.deepEqual((await db.query<{ state: string }>("select state from alert")).rows.map((r) => r.state), ["closed"]);
   });
 
-  it("a dry run does not consume the CLOSED notice of an alert a live run announced", async () => {
+  it("the close of an alert a live run announced is stored by a dry run too: CLOSED goes to the digest, never posted", async () => {
     const posted: string[] = [];
     await card(40);
     await run(new Date("2026-12-12T20:00:00Z"), slack(posted));
     await card(900);
     await run(new Date("2026-12-12T21:00:00Z"), new LogOutputs(() => {}));
+    assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
     await run(new Date("2026-12-12T22:00:00Z"), slack(posted));
-    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.equal(posted.filter((t) => /^\*CLOSED\*/.test(t)).length, 0, posted.join("\n---\n"));
     assert.equal((await db.query<{ state: string }>("select state from alert")).rows[0].state, "closed");
   });
 
@@ -426,13 +430,13 @@ describe("trend-skipped alerts close with their reason, on Postgres", { skip: !U
     assert.deepEqual(logs.filter((l) => l.event === "scope_key_unresolved"), [{ event: "scope_key_unresolved", key: "service:gone" }]);
   });
 
-  it("a posted trend-skipped alert produces its CLOSED notice with the reason", async () => {
+  it("a posted trend-skipped alert produces its CLOSED notice with the reason, for the digest (not posted)", async () => {
     await markSent(db, await saveAlert(db, openAlert("spike", "service:railway")), 3, "2026-12-14", new Date("2026-12-14T08:05:00Z"));
     const { logs, messages } = await dryRun(db);
     const t = logs.find((l) => l.event === "alert_transition" && l.key === "spike|service:railway|2026-12-14");
     assert.equal(t?.notice, "closed", JSON.stringify(t));
     assert.equal(t?.reason, `closed: ${TREND_SKIPS_BILLED}`);
-    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(TREND_SKIPS_BILLED)), messages.join("\n"));
+    assert.ok(!messages.some((m) => m.startsWith("*CLOSED*")), messages.join("\n"));
   });
 });
 
@@ -492,14 +496,14 @@ describe("$0.00 decline alerts close with their reason, on Postgres", { skip: !U
     assert.deepEqual(await after_(opened("brex", "decline:expense_a", 0, "acknowledged")), ["closed", ZERO_DECLINE_NOT_FAILED]);
   });
 
-  it("a posted $0 card decline alert produces its CLOSED notice with the reason", async () => {
+  it("a posted $0 card decline alert produces its CLOSED notice with the reason, for the digest (not posted)", async () => {
     await seen("brex", "decline:expense_a", 0, true);
     await markSent(db, await saveAlert(db, opened("brex", "decline:expense_a", 0)), 1, "2026-12-13", new Date("2026-12-14T04:08:00Z"));
     const { logs, messages } = await dryRun(db);
     const t = logs.find((l) => l.event === "alert_transition" && l.key === "payment_failed|payment:brex:decline:expense_a|2026-12-13");
     assert.equal(t?.notice, "closed", JSON.stringify(t));
     assert.equal(t?.reason, `closed: ${ZERO_DECLINE_NOT_FAILED}`);
-    assert.ok(messages.some((m) => m.startsWith("*CLOSED*") && m.includes(ZERO_DECLINE_NOT_FAILED)), messages.join("\n"));
+    assert.ok(!messages.some((m) => m.startsWith("*CLOSED*")), messages.join("\n"));
   });
 
   it("a decline that tried money, older than the loaded window, closes as resolved (not as a $0 decline)", async () => {

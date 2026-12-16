@@ -125,17 +125,17 @@ describe("end to end on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" :
     assert.match(report, /2026-12-10 .* CRITICAL/);
   });
 
-  it("does not repeat itself an hour later; repeats once on the next local day while critical", async () => {
+  it("does not repeat itself an hour later, nor on the next local day while critical (still critical is dropped)", async () => {
     const posted: string[] = [];
     const mk = (now: Date, until: string) => collectOnce({ config: CONFIG, db, env, now, fetchImpl: fakeGithub(until, posted), log: () => {}, outputs: new SlackOutputs(new Map([["alerts", env.TEST_SLACK]]), fakeGithub(until, posted), () => {}, async () => {}), notion: null, force: true });
     const repeats = () => posted.filter((t) => /Spike: CI runner \(still critical\): /.test(t)).length;
     await mk(new Date("2026-12-12T22:00:00Z"), "2026-12-12");
     assert.equal(posted.filter((t) => /Spike: CI runner[: (]/.test(t)).length, 0);
-    // Dec 13 (a UTC billing day) is critical so far today, and it is a new local day: one repeat.
+    // Dec 13 (a UTC billing day) is critical so far today, and it is a new local day: no repeat (alert review, Dec 16, 2026).
     await mk(new Date("2026-12-13T16:00:00Z"), "2026-12-13");
-    assert.equal(repeats(), 1);
+    assert.equal(repeats(), 0);
     await mk(new Date("2026-12-13T17:00:00Z"), "2026-12-13");
-    assert.equal(repeats(), 1);
+    assert.equal(repeats(), 0);
   });
 
   it("keeps the old value when the vendor revises a day", async () => {

@@ -276,7 +276,7 @@ export function formatGoLive(ctx: MessageContext, open: AlertRow[]): string {
     .filter((x) => x.n)
     .map((x) => `${x.n} ${LEVEL_NAMES[x.l].toLowerCase()}`);
   const lines = [
-    `*highwater is live*. From now on this channel gets new alerts, an alert's level rising, a closing note for each alert posted here, and the spend digest each day at ${ctx.config.outputs.digest.time}.`,
+    `*highwater is live*. From now on this channel gets a new alert and an alert whose level rises (a CRITICAL one mentions people), and the spend digest each day at ${ctx.config.outputs.digest.time}, which lists what opened on the slower checks and what closed.`,
   ];
   if (!open.length) {
     lines.push("No alerts were open at go-live.");

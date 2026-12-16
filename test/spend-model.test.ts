@@ -218,5 +218,7 @@ outputs: { slack: { channels: { alerts: { webhook_env: X } } }, notion: { alerts
     }];
     assert.ok(formatGoLive({ ...ctx, config: withDb(dashed) }, open).includes(`They are in the ${link} database.`));
     assert.doesNotMatch(formatGoLive(ctx, open), /Notion/);
+    // It promises only what posts: no closing note (CLOSED is in the digest), no daily repeat.
+    assert.doesNotMatch(formatGoLive(ctx, open), /closing note|closes|still critical/i);
   });
 });

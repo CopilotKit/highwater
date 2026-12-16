@@ -5,7 +5,9 @@ import { addDays, fmtLocal } from "../time.ts";
 import { Level, LEVEL_NAMES, type LevelValue } from "../types.ts";
 import { isOpen, UNSEEN_CHECK, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { DayEval } from "./checks.ts";
+import { cardLimitText, cardScopeLabel, declineAmount, outboundVendor, paymentText } from "./evaluate.ts";
 import { lastMonthTotal, monthProjection, monthToDate, scopeBilling, sumWindow, topOnDay, type SeriesSet } from "./series.ts";
+import { unseenAlertText, unseenAlertTitle } from "./unseen.ts";
 
 /** Money in words: whole dollars from $1,000 up, cents below. `cents`: always to the cent (an amount people look up). */
 export function money(n: number | null | undefined, currency = "USD", cents = false): string {
@@ -30,12 +32,78 @@ const CHECK_NAMES: Record<string, string> = {
 };
 export const checkName = (c: string) => CHECK_NAMES[c] ?? c;
 
+/** The alerts that can carry a card (last four, name) and its holder in their evidence. */
+export const CARD_CHECKS: ReadonlySet<string> = new Set(["payment_failed", "card_limit", UNSEEN_CHECK]);
+
+type Outbound = Pick<AlertRow, "check" | "scopeKey" | "scopeLabel" | "evidence">;
+const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
 /**
- * An alert's title in Slack, Notion and the digest: the title its check wrote into the evidence (spend/unseen.ts), else
- * the check's name and the scope.
+ * An alert's scope as Slack and Notion name it. A card alert's is rebuilt from its key and evidence, never its stored
+ * label: one stored before redaction can name the card ("card <name>", "OpenRouter · card ••4242"). Its vendor is
+ * screened for card digits (evaluate.ts outboundVendor): a decline's vendor can be the merchant's raw descriptor.
  */
-export function alertTitle(r: Pick<AlertRow, "check" | "scopeLabel" | "evidence">): string {
-  return typeof r.evidence.title === "string" && r.evidence.title ? r.evidence.title : `${checkName(r.check)}: ${r.scopeLabel}`;
+export function alertScopeLabel(r: Outbound): string {
+  if (!CARD_CHECKS.has(r.check)) return r.scopeLabel;
+  const vendor = outboundVendor(r.evidence.vendor);
+  if (r.check === UNSEEN_CHECK) return vendor;
+  if (r.check === "payment_failed") return `${vendor} payment`;
+  const [kind, connector] = r.scopeKey.split(":");
+  return kind === "card" ? cardScopeLabel(connector ?? "company") : `${vendor} limit notice`;
+}
+
+/**
+ * An alert's title in Slack, Notion and the digest. A card alert's is rebuilt from its evidence, never a stored title:
+ * "paying an account we can't see" has its own (unseen.ts unseenAlertTitle), any other is the check's name and the
+ * scope (alertScopeLabel: no card or holder). Any other alert: the title its check wrote into the evidence, else the same.
+ */
+export function alertTitle(r: Outbound): string {
+  if (r.check === UNSEEN_CHECK) return unseenAlertTitle(r.evidence) ?? `${checkName(r.check)}: ${alertScopeLabel(r)}`;
+  if (!CARD_CHECKS.has(r.check) && typeof r.evidence.title === "string" && r.evidence.title) return r.evidence.title;
+  return `${checkName(r.check)}: ${alertScopeLabel(r)}`;
+}
+
+/** The event id in a payment alert's scope key (`payment:<connector id>:<event id>`, evaluate.ts paymentScopeKey). */
+const paymentEventId = (scopeKey: string) => scopeKey.split(":").slice(2).join(":");
+
+/**
+ * An alert's words for Slack and Notion, never a card's last four, its name or its holder: those are admin only and
+ * stay on the dashboard. A card alert's words are always rebuilt from its evidence, from fields known to be safe, and
+ * `text` is not read: stored words may name a card in ways no screen can list ("card ending 7319"). A payment problem
+ * says what the live text says (evaluate.ts paymentText: the vendor, what happened, the amount tried, the reason); a card
+ * near its limit, its connector and the numbers; a card paying an account we can't see, unseen.ts unseenAlertText. Any
+ * other alert names no card: its words are `text`, by default the stored ones (formatAlert passes the condition's).
+ */
+export function alertText(r: Outbound, text: string = str(r.evidence.text) ?? ""): string {
+  if (!CARD_CHECKS.has(r.check)) return text;
+  const e = r.evidence;
+  if (r.check === UNSEEN_CHECK) return unseenAlertText(e, true);
+  if (r.check === "card_limit") {
+    const [kind, connector] = r.scopeKey.split(":");
+    const limit = num(e.limit);
+    const available = num(e.available);
+    const used = num(e.used);
+    if (kind === "card") return limit != null && available != null && used != null ? cardLimitText(connector ?? "company", { limit, available, used }) : `${cardScopeLabel(connector ?? "company")} is near its limit`;
+    return `${outboundVendor(e.vendor)}: card limit notice`;
+  }
+  const type = str(e.type) ?? "payment problem";
+  const amount = type === "declined" ? declineAmount({ type, externalId: paymentEventId(r.scopeKey), amount: num(e.amount), attempted: e.attempted === true }) : num(e.amount);
+  return paymentText({ vendor: e.vendor, type, amount, reason: e.reason, decliningSince: str(e.declining_long_since) });
+}
+
+/** An alert's line in the Notion Alerts database's Summary column: its level and alertText. */
+export const alertSummary = (r: Outbound & Pick<AlertRow, "level">): string => `${LEVEL_NAMES[r.level]}: ${alertText(r)}`.trim();
+
+/**
+ * Where an alert is on the dashboard: its alerts page (sign-in and admin rules apply there), at the alert's section.
+ * The base is `outputs.dashboard_url`, else `web.public_url`; null when neither is set.
+ */
+export function alertLink(config: SpendConfig, r: Pick<AlertRow, "check">): string | null {
+  const base = (config.outputs.dashboard_url || config.web.public_url)?.replace(/\/+$/, "");
+  if (!base) return null;
+  const section = r.check === UNSEEN_CHECK ? "#unseen" : CARD_CHECKS.has(r.check) || r.check === "stale_source" ? "" : "#al";
+  return `${base}/alerts${section}`;
 }
 
 /**
@@ -129,11 +197,13 @@ export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route =
   const cur = config.org.currency;
   const fmtDay = shownDays(ctx).label;
   const head = `*${LEVEL_NAMES[r.level]}* ${alertTitle(r)}`;
-  if (p.notice === "closed") return `*CLOSED* ${alertTitle(r)}. ${r.closeReason ?? ""} (open since ${fmtDay(r.openedOn)}).`;
+  const link = alertLink(config, r);
+  if (p.notice === "closed") return `*CLOSED* ${alertTitle(r)}. ${r.closeReason ?? ""} (open since ${fmtDay(r.openedOn)}).${link ? `\nDashboard: ${link}` : ""}`;
   const lines: string[] = [];
   const e = p.episode;
   if (p.condition) {
-    lines.push(typeof r.evidence.title === "string" ? `${head}\n${p.condition.text}` : `${head}. ${p.condition.text}.`);
+    const text = alertText(r, p.condition.text);
+    lines.push(typeof r.evidence.title === "string" ? `${head}\n${text}` : `${head}. ${text}.`);
   } else if (e) {
     const last = e.days.at(-1)!;
     const first = e.days[0];
@@ -172,7 +242,7 @@ export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route =
   }
   if (p.notice === "raised" && !p.isNew) lines[0] = lines[0].replace(head, `${head} (level rose)`);
   if (p.notice === "still critical") lines[0] = lines[0].replace(head, `${head} (still critical)`);
-  if (config.outputs.dashboard_url) lines.push(`Dashboard: ${config.outputs.dashboard_url}`);
+  if (link) lines.push(`Dashboard: ${link}`);
   if (route.mentions.length) lines.push(`cc ${mentionText(config, route.mentions)}`);
   return lines.join("\n");
 }

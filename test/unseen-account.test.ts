@@ -66,7 +66,9 @@ describe("paying an account we can't see: matching", () => {
     assert.equal(c.level, Level.WARN);
     assert.equal(c.scope.key, "unseen:openrouter:2222");
     assert.equal(c.scope.service, "openrouter");
-    assert.equal(c.text, "Card ••2222 (Pat Example) bought $1,521.69 of OpenRouter credits since Oct 30 that never showed up in the OpenRouter account highwater watches. So those credits went to a different OpenRouter account, such as a personal one. Find out whose account it is, then either connect it to highwater or stop paying for it with this card.");
+    // The stored scope label is the vendor alone: the dashboard renders it as is, and the card is admin only.
+    assert.equal(c.scope.label, "OpenRouter");
+    assert.equal(c.text, "A card (card and holder shown to admins only) bought $1,521.69 of OpenRouter credits since Oct 30 that never showed up in the OpenRouter account highwater watches. So those credits went to a different OpenRouter account, such as a personal one. Find out whose account it is, then either connect it to highwater or stop paying for it with this card.");
     assert.equal(c.evidence.title, "Credits bought for an OpenRouter account we don't monitor");
     assert.equal(c.evidence.total, 1521.69);
     assert.equal(c.evidence.since, "2026-10-30");
@@ -93,7 +95,7 @@ describe("paying an account we can't see: matching", () => {
     const two = r.conditions.find((c) => c.scope.key === "unseen:openrouter:2222")!;
     assert.equal((two.evidence.charges as unknown[]).length, 2, "both charges on the card are one alert");
     const dd = r.conditions.find((c) => c.scope.key === "unseen:datadog:5555")!;
-    assert.match(dd.text, /^Card ••5555 \(holder unknown\) paid \$250\.00 of Datadog bills since Nov 14 that never showed up in the Datadog account highwater watches\. So those payments went to a different Datadog account, such as a personal one\./);
+    assert.match(dd.text, /^A card \(card and holder shown to admins only\) paid \$250\.00 of Datadog bills since Nov 14 that never showed up in the Datadog account highwater watches\. So those payments went to a different Datadog account, such as a personal one\./);
     assert.equal(dd.evidence.title, "Bills paid for a Datadog account we don't monitor");
   });
 
@@ -168,5 +170,14 @@ describe("paying an account we can't see: who sees the card", () => {
     const t = unseenAlertText({ ...e, text: unseenText(e, false) }, true);
     assert.equal(t, "A card (card and holder shown to admins only) bought $1,521.69 of OpenRouter credits since Oct 30 that never showed up in the OpenRouter account highwater watches. So those credits went to a different OpenRouter account, such as a personal one. Find out whose account it is, then either connect it to highwater or stop paying for it with this card.");
     for (const s of ["2222", "Pat Example", "AI tools"]) assert.ok(!t.includes(s), `no ${s}`);
+  });
+
+  it("stored evidence of another shape still gives Slack and Notion words, never the stored text and never an empty body", () => {
+    const t = unseenAlertText({ text: 'Card ••2222 ("AI tools", Pat Example) bought $5.00 of OpenRouter credits', vendor: "OpenRouter" }, true);
+    assert.ok(t.length > 0, "not empty");
+    assert.match(t, /OpenRouter/);
+    for (const s of ["2222", "Pat Example", "AI tools"]) assert.ok(!t.includes(s), `no ${s}: ${t}`);
+    const none = unseenAlertText({ text: "Card ••2222" }, true);
+    assert.ok(none.length > 0 && !none.includes("2222"), none);
   });
 });

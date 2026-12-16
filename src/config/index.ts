@@ -168,7 +168,7 @@ const outputsSchema = object({
   }),
   digest: object({ time: string({ default: "08:00", pattern: TIME, hint: "HH:MM" }), weekly_on: string({ default: "monday", enum: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] }) }),
   heartbeat: object({ url_env: optional(envName()) }),
-  // Links in alerts. Empty = no link.
+  // The dashboard base URL for links in alerts (<url>/alerts). Empty = web.public_url; neither = no link.
   dashboard_url: optional(string()),
 });
 

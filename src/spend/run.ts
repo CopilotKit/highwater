@@ -35,7 +35,7 @@ import { loadAlerts, markSent, recordAction, saveAlert, setNotionPageId } from "
 import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { Scope } from "./checks.ts";
 import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, staleConditions, trendScope, type Condition } from "./evaluate.ts";
-import { alertRoute, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
+import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rederive } from "./derive.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
@@ -467,7 +467,7 @@ async function writeNotion(
       const rows = plan
         .map((p) => ({ p, row: stored.get(p.row.alertKey) ?? p.row }))
         .filter(({ p, row }) => isOpen(row.state) || p.notice)
-        .map(({ row }) => ({ alert: row, summary: `${LEVEL_NAMES[row.level]}: ${String(row.evidence.text ?? "")}`.trim() }));
+        .map(({ row }) => ({ alert: row, summary: alertSummary(row), link: alertLink(o.config, row) }));
       const res = await upsertAlerts(o.notion, n.alerts_database_id, rows, (a, theirs) => reconcileHuman(theirs, a).overwrite, shown, o.log);
       let human = 0;
       for (const { alert } of rows) {

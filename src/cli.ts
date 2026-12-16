@@ -9,9 +9,12 @@ import { errorDetail } from "./errors.ts";
 import { defaultFetch } from "./http.ts";
 import { PRODUCT } from "./name.ts";
 import { NotionHttp } from "./notion-http.ts";
+import { scrubAlertRows } from "./outputs/notion.ts";
 import { makeOutputs } from "./outputs/sinks.ts";
-import { recordAction } from "./spend/alert-store.ts";
+import { loadAlerts, recordAction } from "./spend/alert-store.ts";
 import type { AlertState } from "./spend/alerts.ts";
+import { alertLink, alertSummary, CARD_CHECKS } from "./spend/messages.ts";
+import { localDays } from "./local-day.ts";
 import { backtestReport } from "./spend/backtest.ts";
 import { factTotals, rederive } from "./spend/derive.ts";
 import { collectOnce } from "./spend/run.ts";
@@ -40,6 +43,10 @@ const USAGE = `${PRODUCT} <command>
                             replay the checks on stored data and print every flagged day
   alert <id> <acknowledged|re-baselined|closed> [--by name]
                             record a person's decision on an alert
+  notion scrub-alerts [--apply]
+                            one time: rewrite the Notion Alerts rows of card alerts (payment, card limit, paying an
+                            account we can't see) card-free, for rows written before redaction. Without --apply it
+                            only finds and counts the rows (reads Notion, writes nothing)
   web                       GET /livez (database reachable) and /healthz (data is fresh) on $PORT; every other
                             route needs a login (web.auth). Without web.auth: 127.0.0.1 only, health routes only.
                             Push sources (e.g. claude-code: POST /otlp/v1/metrics) take their ingest key instead
@@ -167,6 +174,21 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       // false: no such alert, or the action does not apply (a closed alert is never reopened; the collector's close stands).
       console.log(ok ? `alert ${id}: ${state}` : `alert ${id}: not changed (no such alert, or it is closed and ${state} does not apply)`);
       return ok ? 0 : 1;
+    });
+  }
+  if (cmd === "notion" && sub === "scrub-alerts") {
+    const apply = args.includes("--apply");
+    const databaseId = config.outputs.notion.alerts_database_id;
+    const token = env[config.outputs.notion.token_env]?.trim();
+    if (!databaseId) throw new Error("notion scrub-alerts needs outputs.notion.alerts_database_id");
+    if (!token) throw new Error(`notion scrub-alerts needs the Notion token in ${config.outputs.notion.token_env}`);
+    return withDb(config, env, async (db) => {
+      const rows = (await loadAlerts(db)).filter((a) => CARD_CHECKS.has(a.check)).map((a) => ({ alert: a, summary: alertSummary(a), link: alertLink(config, a) }));
+      const shown = localDays(config.org.time_zone, localParts(now, config.org.time_zone).date);
+      const res = await scrubAlertRows(new NotionHttp(token, defaultFetch, undefined, jsonLog), databaseId, rows, apply, shown, jsonLog);
+      jsonLog({ event: "notion_scrub_done", apply, ...res });
+      console.log(apply ? `notion scrub: rewrote ${res.rewritten} rows for ${res.rows} card alerts` : `notion scrub (dry run): found ${res.pages} rows for ${res.rows} card alerts; run with --apply to rewrite them`);
+      return 0;
     });
   }
   if (cmd === "web") {

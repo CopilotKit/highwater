@@ -4,7 +4,7 @@ import type { AccountPaymentRow, CardChargeRow } from "../db.ts";
 import { addDays, fmtDay } from "../time.ts";
 import { Level } from "../types.ts";
 import { UNSEEN_CHECK } from "./alerts.ts";
-import type { Condition } from "./evaluate.ts";
+import { outboundVendor, type Condition } from "./evaluate.ts";
 import { money } from "./messages.ts";
 
 /**
@@ -192,8 +192,9 @@ export function unseenTitle(e: Pick<UnseenEvidence, "vendor" | "paidFor">): stri
 }
 
 /**
- * The alert's words: the one renderer for Slack, Notion and the dashboard. `redact`: for someone who is not an admin, the
- * card and its holder are left out (both are admin only); the vendor, the amount and the date stay.
+ * The alert's words: the one renderer for Slack, Notion and the dashboard. `redact`: for Slack, Notion and anyone on the
+ * dashboard who is not an admin, the card and its holder are left out (both are admin only); the vendor, the amount and
+ * the date stay.
  */
 export function unseenText(e: UnseenEvidence, redact: boolean): string {
   const name = e.card && e.card !== e.cardLast4 ? `"${e.card}", ` : "";
@@ -204,10 +205,21 @@ export function unseenText(e: UnseenEvidence, redact: boolean): string {
   return `${who} ${what} since ${fmtDay(e.since)} that never showed up in the ${e.vendor} account highwater watches. So ${went} went to a different ${e.vendor} account, such as a personal one. Find out whose account it is, then either connect it to highwater or stop paying for it with this card.`;
 }
 
-/** The alert's text from a stored alert's evidence, redacted or not; the stored text when the evidence is not this kind's. */
+/**
+ * The alert's text from a stored alert's evidence, redacted or not. When the evidence is not this kind's: unredacted, the
+ * stored text; redacted, never the stored text (it may name the card), but a fixed line naming the vendor (screened for
+ * card digits, evaluate.ts outboundVendor), so Slack and Notion never get an empty body.
+ */
 export function unseenAlertText(evidence: Record<string, unknown>, redact: boolean): string {
-  if (isUnseenEvidence(evidence)) return unseenText(evidence, redact);
-  return redact ? "" : typeof evidence.text === "string" ? evidence.text : "";
+  if (isUnseenEvidence(evidence)) return unseenText(redact ? { ...evidence, vendor: outboundVendor(evidence.vendor) } : evidence, redact);
+  if (!redact) return typeof evidence.text === "string" ? evidence.text : "";
+  return `A card (card and holder shown to admins only) paid ${outboundVendor(evidence.vendor)} for an account highwater does not watch. The details are on the dashboard's alerts page.`;
+}
+
+/** The alert's title from a stored alert's evidence (unseenTitle, vendor screened for card digits); null when the evidence is not this kind's. */
+export function unseenAlertTitle(evidence: Record<string, unknown>): string | null {
+  if (!isUnseenEvidence(evidence)) return null;
+  return unseenTitle({ vendor: outboundVendor(evidence.vendor), paidFor: evidence.paidFor });
 }
 
 export interface UnseenInput {
@@ -277,9 +289,10 @@ export function unseenAccountConditions(i: UnseenInput): { conditions: Condition
       };
       conditions.push({
         check: UNSEEN_CHECK,
-        scope: { key: `unseen:${s.service}:${key}`, label: `${s.name} · card ${e.cardLast4 ? `••${e.cardLast4}` : unseenCardLabel(e)}`, level: "service", service: s.service, category, owner: null, kind: null },
+        scope: { key: `unseen:${s.service}:${key}`, label: s.name, level: "service", service: s.service, category, owner: null, kind: null },
         level: Level.WARN,
-        text: unseenText(e, false),
+        // Slack and Notion get the redacted words; the dashboard renders the card and holder for admins from the evidence.
+        text: unseenText(e, true),
         evidence: { ...e, title: unseenTitle(e) },
         since: new Date(`${e.since}T12:00:00Z`),
       });

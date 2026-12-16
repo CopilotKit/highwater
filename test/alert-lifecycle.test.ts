@@ -170,8 +170,9 @@ describe("alert life cycle on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     ]);
     await run(new Date("2026-12-13T21:00:00Z"), slack(posted));
     await run(new Date("2026-12-14T07:59:30Z"), slack(posted));
-    assert.deepEqual(posted.filter((t) => /^\*(WARN|URGENT|CRITICAL)\* (Spike|Month running over|Week over week|Card near limit: card Ops)/.test(t)), [], posted.join("\n---\n"));
-    assert.equal(posted.filter((t) => /^\*URGENT\* Card near limit: card Infra/.test(t)).length, 1, posted.join("\n---\n"));
+    assert.deepEqual(posted.filter((t) => /^\*(WARN|URGENT|CRITICAL)\* (Spike|Month running over|Week over week)/.test(t) || /\$40 left/.test(t)), [], posted.join("\n---\n"));
+    // Slack names neither card (admin only): Infra is the one with $30 left.
+    assert.equal(posted.filter((t) => /^\*URGENT\* Card near limit: a brex card\. .*\(\$30 left\)/.test(t)).length, 1, posted.join("\n---\n"));
     assert.equal(posted.filter((t) => /^\*highwater is live\*/.test(t)).length, 1);
     assert.equal(posted.filter((t) => /^\*Spend digest\*/.test(t)).length, 1);
   });

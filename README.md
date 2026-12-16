@@ -21,7 +21,7 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md).
 - **Hourly collection.** `collect` runs each hour and reads each source when it is due: every hour for GitHub, Depot, OpenAI, Anthropic, OpenRouter, the card ledgers (Brex, Ramp, Mercury) and billing mail; every 6 hours for AWS, GCP, Azure, Datadog, Vercel, Neon, Railway, Cloudflare, Expo, PostHog, LangSmith and Plaid (`every_hours` on a connector changes it). Each source is read into Postgres at the lowest level the vendor reports, with list price, discount and net kept apart.
 - **A raw store.** Every vendor response is stored as it was read. All rules (service mapping, card rules, exclusions, pricing) run over the stored responses, so a rule change is `npm run highwater -- rederive`, not a re-read from the vendor.
 - **Accrued and cash.** Accrued is what was used, on the day it was used. Cash is what was paid, on the day the charge or invoice posted. The dashboard shows both on one scale; they differ mostly by billing lag and prepaid credits.
-- **Checks and alerts.** Spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, and paying an account you cannot see (below). Slack posts when an alert opens, when its level rises, daily while critical, and when it closes. A morning digest. An optional Notion tracker and a heartbeat URL.
+- **Checks and alerts.** Spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, and paying an account you cannot see (below). Slack posts when an alert opens and when its level rises; a new or raised CRITICAL alert mentions people. A morning digest, one message: open alerts, source health, what opened on the slower checks (week over week, new spender) and what closed since the last digest, and the AI keys at WARN or above; with `outputs.digest.chart` on, that text is the comment of the daily spend chart. An optional Notion tracker and a heartbeat URL.
 - **Dashboard.** `npm run highwater -- web` serves a services-first dashboard behind OpenID Connect sign-in, with an allow-list of users and a separate admin list.
 - **Card ledgers.** Card charges become line items of the services they pay for, are excluded with a reason (rent, travel, meals), or are held for review. Charges that look personal are listed for admins only.
 
@@ -211,7 +211,7 @@ docker run --rm --env-file .env -v "$PWD/config:/config:ro" -e HIGHWATER_CONFIG=
 
 In production, pin a release by digest (`ghcr.io/copilotkit/highwater:<version>@sha256:...`). To build the image yourself: `docker build -t highwater .`. Releases and their notes: [CHANGELOG.md](CHANGELOG.md).
 
-Other commands: `npm run highwater -- rederive [--source id] [--from YYYY-MM-DD]` (re-apply rules to the raw store), `npm run highwater -- runway` (the AI key runway monitor), `npm run highwater -- alert <id> acknowledged|re-baselined|closed --by <name>`, `npm run highwater -- backtest --scope service:<id>`, `npm run highwater -- config print`.
+Other commands: `npm run highwater -- rederive [--source id] [--from YYYY-MM-DD]` (re-apply rules to the raw store), `npm run highwater -- runway` (the AI key runway monitor), `npm run highwater -- alert <id> acknowledged|re-baselined|closed --by <name>`, `npm run highwater -- backtest --scope service:<id>`, `npm run highwater -- config print`, `npm run highwater -- notion scrub-alerts [--apply]` (one time: rewrite Notion alert rows written before card redaction; without `--apply` it only counts them).
 
 ## Configuration
 
@@ -226,11 +226,11 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options |
 | `services` | What you pay for: name, vendor, category, cost type, owner, primary connector, which contributor kinds to check |
 | `taxonomy` | Extra service categories and their groups |
-| `people`, `contributors` | Owners and their Slack ids, for mentions and attribution |
+| `people`, `contributors` | Owners, for attribution. A person's Slack id is how `alerts.mentions` and routes mention them; a contributor rule's `slack_id` mentions nobody |
 | `budgets` | Monthly budgets and daily warn lines, by service or category |
 | `checks` | Thresholds for every check, and `unseen_account.enabled` |
-| `alerts` | `live`, the default route, mentions by level, how recent a found alert must be to post (`notify_window_days`) |
-| `outputs` | Slack channels (webhook env vars), Notion, digest time, heartbeat |
+| `alerts` | `live`, the default route, who a new or raised CRITICAL alert mentions (`mentions`), how recent a found alert must be to post (`notify_window_days`) |
+| `outputs` | Slack channels (webhook env vars) and a bot token for the digest chart (`bot_token_env`: `files:write`, `channels:read`, `groups:read`), Notion, digest time and `chart`, heartbeat |
 | `fx` | Currency rates (`provider: static`, `rates`) |
 | `web` | Public URL and sign-in: provider, allowed domains, `authorized_users`, `authorized_admins` |
 

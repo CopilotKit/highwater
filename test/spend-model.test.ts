@@ -5,10 +5,10 @@ import type { ContributorRow, FactRow, RunInfo, ServiceRow } from "../src/db.ts"
 import type { AlertRow, PlannedAlert } from "../src/spend/alerts.ts";
 import { replayMonthPace, type Episode, type Scope } from "../src/spend/checks.ts";
 import { budgetFor, evaluateTrends } from "../src/spend/evaluate.ts";
-import { formatAlert, formatDigest, formatGoLive, notionAlertsLink, type MessageContext } from "../src/spend/messages.ts";
+import { ccDue, formatAlert, formatDigest, formatGoLive, notionAlertsLink, type MessageContext } from "../src/spend/messages.ts";
 import { buildSeries, monthProjection } from "../src/spend/series.ts";
 import { addDays } from "../src/time.ts";
-import { Level } from "../src/types.ts";
+import { Level, type LevelValue } from "../src/types.ts";
 import { fixtureSpendConfig } from "./helpers.ts";
 
 /** Series building, budget matching, contributor selection and alert text. Pure: no database. */
@@ -174,8 +174,30 @@ describe("alert text", () => {
     assert.match(text, /PST/);
   });
 
-  it("A13: mentions.warn is used for WARN alerts", () => {
-    assert.match(formatAlert(planned(episode("spike", 3)), ctx), /cc <@U0ALEX>/);
+  it("A13: only a new or raised CRITICAL alert has a cc; a new WARN or URGENT alert, and a close, have none", () => {
+    const at = (level: LevelValue, notice: PlannedAlert["notice"], isNew = notice === "opened") => {
+      const p = planned({ ...episode("spike", 3), level, peakLevel: level });
+      return formatAlert({ ...p, isNew, notice, row: { ...p.row, level, peakLevel: level } }, ctx);
+    };
+    assert.match(at(Level.CRITICAL, "opened"), /\ncc <@U0ALEX>$/);
+    assert.match(at(Level.CRITICAL, "raised", false), /\ncc <@U0ALEX>$/);
+    assert.doesNotMatch(at(Level.URGENT, "opened"), /\ncc /);
+    assert.doesNotMatch(at(Level.URGENT, "raised", false), /\ncc /);
+    assert.doesNotMatch(at(Level.WARN, "opened"), /\ncc /);
+    assert.doesNotMatch(at(Level.CRITICAL, "closed"), /\ncc /);
+  });
+
+  it("A13b: a rise judged by the peak: a raised notice whose peak reached CRITICAL has the cc while today's level is lower", () => {
+    const p = planned({ ...episode("spike", 3), level: Level.URGENT, peakLevel: Level.CRITICAL });
+    // Only the CRITICAL mentions name anyone: the cc is the route of the level the notice announces (the peak).
+    const criticalOnly: MessageContext = { ...ctx, config: { ...CONFIG, alerts: { ...CONFIG.alerts, mentions: { warn: [], urgent: [], critical: ["alex"] } } } };
+    const text = formatAlert({ ...p, isNew: false, notice: "raised", row: { ...p.row, level: Level.URGENT, peakLevel: Level.CRITICAL, sentLevel: Level.URGENT } }, criticalOnly);
+    assert.match(text, /\ncc <@U0ALEX>$/, text);
+    assert.match(text, /\(level rose to CRITICAL\)/, text);
+    // A new alert whose peak is CRITICAL is a new CRITICAL alert.
+    assert.match(formatAlert({ ...p, row: { ...p.row, level: Level.WARN, peakLevel: Level.CRITICAL } }, ctx), /\ncc <@U0ALEX>$/);
+    assert.equal(ccDue({ notice: "raised", row: { level: Level.URGENT, peakLevel: Level.CRITICAL } }), true);
+    assert.equal(ccDue({ notice: "raised", row: { level: Level.URGENT, peakLevel: Level.URGENT } }), false);
   });
 
   it("A11: the digest's Yesterday is yesterday even when the data starts today", () => {

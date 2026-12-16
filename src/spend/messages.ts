@@ -121,7 +121,10 @@ export interface Route {
   mentions: string[];
 }
 
-/** First matching route wins; else the default route and the level's mentions (warn, urgent or critical). */
+/**
+ * First matching route wins; else the default route and the level's mentions (warn, urgent or critical). formatAlert
+ * adds them only to a new or raised CRITICAL alert (ccDue).
+ */
 export function routeFor(config: SpendConfig, a: { level: LevelValue; check: string; service: string | null; category: string | null }): Route {
   const lvl = LEVEL_NAMES[a.level].toLowerCase();
   for (const r of config.alerts.routes) {
@@ -151,10 +154,19 @@ function routeScope(config: SpendConfig, p: PlannedAlert, set?: SeriesSet): { se
   return { service: null, category: null };
 }
 
-/** The route of a planned alert, from its scope (service and category). The one place alerts are routed. */
+/**
+ * The route of a planned alert, from its scope (service and category) and the level its notice announces (noticeLevel).
+ * The one place alerts are routed.
+ */
 export function alertRoute(config: SpendConfig, p: PlannedAlert, set?: SeriesSet): Route {
-  return routeFor(config, { level: p.row.level, check: p.row.check, ...routeScope(config, p, set) });
+  return routeFor(config, { level: noticeLevel(p.row), check: p.row.check, ...routeScope(config, p, set) });
 }
+
+/**
+ * The level a notice announces: the alert's peak when it is above today's level. planAlerts posts "raised" when the
+ * peak rises above what people were told (alerts.ts), and run.ts marks the peak as told, so the post says the peak.
+ */
+export const noticeLevel = (row: Pick<AlertRow, "level" | "peakLevel">): LevelValue => Math.max(row.level, row.peakLevel) as LevelValue;
 
 function mentionText(config: SpendConfig, ids: string[]): string {
   return ids.map((id) => (config.people[id]?.slack_id ? `<@${config.people[id].slack_id}>` : `@${config.people[id]?.name ?? id}`)).join(" ");
@@ -188,8 +200,17 @@ export interface MessageContext {
 }
 
 /**
+ * Whether a notice mentions people (the route's cc): only a CRITICAL alert that is new or whose level rose to CRITICAL,
+ * judged by the level the notice announces (noticeLevel: the peak), so a rise to a CRITICAL peak is never posted without
+ * it. Any other notice (WARN, URGENT) posts without a cc (alert review, Dec 16, 2026).
+ */
+export const ccDue = (p: Pick<PlannedAlert, "notice"> & { row: Pick<AlertRow, "level" | "peakLevel"> }): boolean =>
+  noticeLevel(p.row) >= Level.CRITICAL && (p.notice === "opened" || p.notice === "raised");
+
+/**
  * One alert in plain words: what was spent, what is usual, the multiple, top contributor, owner, month-end
- * projection, and a cc of the route's mentions. Pass the route the message is posted to.
+ * projection, and, on a new or raised CRITICAL alert only (ccDue), a cc of the route's mentions. Pass the route the
+ * message is posted to.
  */
 export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route = alertRoute(ctx.config, p, ctx.set)): string {
   const { config } = ctx;
@@ -240,9 +261,9 @@ export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route =
       if (own) lines.push(`Owner: ${ownerName(config, e.scope.owner)}. Month to date ${money(monthToDate(own.series, ctx.todayVendor), cur)} net; on pace for ${money(monthProjection(own.series, ctx.todayVendor, scopeBilling(ctx.set.services, e.scope)), cur)}.`);
     }
   }
-  if (p.notice === "raised" && !p.isNew) lines[0] = lines[0].replace(head, `${head} (level rose)`);
+  if (p.notice === "raised" && !p.isNew) lines[0] = lines[0].replace(head, `${head} (level rose${r.peakLevel > r.level ? ` to ${LEVEL_NAMES[r.peakLevel]}` : ""})`);
   if (link) lines.push(`Dashboard: ${link}`);
-  if (route.mentions.length) lines.push(`cc ${mentionText(config, route.mentions)}`);
+  if (route.mentions.length && ccDue(p)) lines.push(`cc ${mentionText(config, route.mentions)}`);
   return lines.join("\n");
 }
 

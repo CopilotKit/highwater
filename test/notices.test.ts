@@ -3,23 +3,27 @@ import { describe, it } from "node:test";
 import { watch } from "../src/connectors/watch.ts";
 import { evaluate } from "../src/levels.ts";
 import { formatAlert } from "../src/slack.ts";
+import type { Notice } from "../src/spend/alerts.ts";
 import { noticePosting } from "../src/spend/notices.ts";
 import { Level } from "../src/types.ts";
 import { fixtureConfig } from "./helpers.ts";
 
-/** The notice catalog from the alert review of Dec 16, 2026: what posts on its own, what folds into the digest, what is dropped. */
+/** The notice catalog from the alert review of Dec 16, 2026: what posts on its own, what folds into the digest. */
 describe("notice catalog", () => {
-  const p = (check: string, notice: "opened" | "raised" | "still critical" | "closed") => noticePosting({ notice, row: { check } });
+  const p = (check: string, notice: Notice) => noticePosting({ notice, row: { check } });
 
   it("week over week and new spender go to the digest only, whatever the notice", () => {
     for (const check of ["week_over_week", "new_spender"]) for (const n of ["opened", "raised", "closed"] as const) assert.equal(p(check, n), "digest", `${check} ${n}`);
   });
 
-  it("CLOSED goes to the digest only; still critical is dropped", () => {
-    for (const check of ["spike", "month_pace", "payment_failed", "budget", "stale_source"]) {
-      assert.equal(p(check, "closed"), "digest", check);
-      assert.equal(p(check, "still critical"), "drop", check);
-    }
+  it("CLOSED goes to the digest only", () => {
+    for (const check of ["spike", "month_pace", "payment_failed", "budget", "stale_source"]) assert.equal(p(check, "closed"), "digest", check);
+  });
+
+  it("there is no 'still critical' notice: a CRITICAL alert posts and cc's only when it opens or its level rises", () => {
+    // @ts-expect-error "still critical" is no notice: the nightly repost is removed (alert review, Dec 16, 2026).
+    const n: Notice = "still critical";
+    assert.equal(typeof n, "string");
   });
 
   it("the kept checks still post when they open or rise", () => {

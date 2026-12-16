@@ -179,10 +179,10 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
 
 /**
  * What one notice is, for remembering which channels already got it: opened and raised share the level
- * (a retried "opened" may come back as "raised"), still-critical repeats once per local day, closed once.
+ * (a retried "opened" may come back as "raised"), closed once.
  */
 function deliveryKey(p: PlannedAlert, localDate: string): string {
-  const what = p.notice === "closed" ? "closed" : p.notice === "still critical" ? `critical-${localDate}` : `level-${p.row.peakLevel}`;
+  const what = p.notice === "closed" ? "closed" : `level-${p.row.peakLevel}`;
   return `${deliveryPrefix(p.row.alertKey)}${what}`;
 }
 
@@ -327,7 +327,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   const quietNewSource = new Set((await markerNames(db, NEW_SOURCE_PREFIX)).map((m) => m.slice(NEW_SOURCE_PREFIX.length, -1)));
   // Each open payment alert's own event, whatever its age and whether or not payment checks run: its close reason.
   const alertEvents = await loadPaymentEventsByScope(db, existing.filter((r) => r.check === "payment_failed" && isOpen(r.state)).map((r) => r.scopeKey));
-  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource, trendScope: (k) => trendScope(set, k, log), paymentEvent: (r) => paymentAlertEvent(r, alertEvents, log) });
+  const plan = planAlerts({ existing, episodes, conditions, todayVendor: today, todayLocal: local.date, notifyWindowDays: config.alerts.notify_window_days, localDayOf, quiet, newSource, quietNewSource, trendScope: (k) => trendScope(set, k, log), paymentEvent: (r) => paymentAlertEvent(r, alertEvents, log), paymentChecks: config.checks.payment.enabled });
 
   const ctx: MessageContext = { config, set, todayVendor: today, now };
   let notices = 0;
@@ -358,7 +358,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   }
   for (const p of plan) {
     const prev = before.get(p.row.alertKey);
-    // A notice that goes to the digest only, or is dropped, has no route: it is not posted, and a close is stored now.
+    // A notice that goes to the digest only has no route: it is not posted, and a close is stored now.
     const posting = p.notice ? noticePosting(p) : null;
     const route = p.notice && posting === "post" ? alertRoute(config, p, set) : null;
     // A close with a CLOSED notice is stored only once a live post delivered it; until then the row stays open
@@ -374,7 +374,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
       log({ event: "alert_transition", id: p.row.id, key: p.row.alertKey, from: p.from, to: row.state, notice: p.notice, reason: p.reason, held: holdClose || undefined });
     }
     if (prev && isOpen(prev.state) && !isOpen(row.state)) await forgetDeliveries(o, row);
-    if (p.notice && posting !== "post") log({ event: "alert_not_posted", alert: p.row.alertKey, notice: p.notice, reason: posting === "digest" ? "digest only" : "dropped" });
+    if (p.notice && posting !== "post") log({ event: "alert_not_posted", alert: p.row.alertKey, notice: p.notice, reason: "digest only" });
     if (!p.notice || !route) continue;
     notices++;
     const text = formatAlert(p, ctx, route);
@@ -467,10 +467,12 @@ async function writeNotion(
   const shown = localDays(o.config.org.time_zone, localDate);
   try {
     if (n.alerts_database_id) {
-      // Open alerts, and any alert that had a notice in this run, as stored.
+      // Open alerts, any alert that had a notice in this run, and any alert this run closed, as stored. A quiet close
+      // (no new attempt for 7 days, merged into the one alert for its card and merchant) has no notice, but its row
+      // must say Closed too.
       const rows = plan
         .map((p) => ({ p, row: stored.get(p.row.alertKey) ?? p.row }))
-        .filter(({ p, row }) => isOpen(row.state) || p.notice)
+        .filter(({ p, row }) => isOpen(row.state) || p.notice || (p.from != null && isOpen(p.from)))
         .map(({ row }) => ({ alert: row, summary: alertSummary(row), link: alertLink(o.config, row) }));
       const res = await upsertAlerts(o.notion, n.alerts_database_id, rows, (a, theirs) => reconcileHuman(theirs, a).overwrite, shown, o.log);
       let human = 0;

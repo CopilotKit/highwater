@@ -5,7 +5,7 @@ import { DAY_MS, fmtDay } from "../time.ts";
 import { Level, type LevelValue, type LogFn } from "../types.ts";
 import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
 import { connectorMatches, globMatch, keyService, scopeBilling, topContributors, trendChecked, type ScopedSeries, type SeriesSet } from "./series.ts";
-import type { AlertRow } from "./alerts.ts";
+import { PAYMENT_KEEP_DAYS, paymentProblemKey, type AlertRow } from "./alerts.ts";
 
 /**
  * The budget that applies to a scope, if any. `{service}` alone is the service total; `{service}` with a
@@ -96,8 +96,16 @@ export interface Condition {
   /** Plain-words summary for the alert. */
   text: string;
   evidence: Record<string, unknown>;
-  /** Payment events open on the day they were seen; the rest open today. */
+  /**
+   * When the condition began; its alert opens on that local day (alerts.ts planAlerts). A payment problem: its oldest
+   * attempt in the window. A card paying an account we can't see: its first such charge. Anything else: now.
+   */
   since: Date;
+  /**
+   * A payment problem's key (paymentProblemKey): the one alert for it, whatever event first opened it. A new decline
+   * for the same problem updates that alert (alerts.ts planAlerts). Only payment problems have one.
+   */
+  problem?: string;
 }
 
 const pointScope = (key: string, label: string): Scope => ({ key, label, level: "service", service: null, category: null, owner: null, kind: null });
@@ -121,8 +129,8 @@ export interface DeclineRule {
 
 export const DEFAULT_DECLINE_RULE: DeclineRule = { decline_critical_at: 100, decline_repeat_days: 7 };
 
-/** The same merchant on the same card: declines that share this key are one run. */
-const declineRun = (e: PaymentEventRow) => `${e.connector}|${e.vendor}|${e.cardLast4 ?? e.card ?? ""}`;
+/** The same merchant on the same card: declines that share this key are one run, one payment problem (paymentProblemKey). */
+const declineRun = (e: Pick<PaymentEventRow, "connector" | "vendor" | "card" | "cardLast4">) => paymentProblemKey({ ...e, type: "declined" });
 
 /**
  * When the run of declines that `e` belongs to began: the first decline (not a $0.00 card check, isZeroDecline)
@@ -236,25 +244,21 @@ export function paymentAlertEvent(r: Pick<AlertRow, "check" | "scopeKey">, event
   return isZeroDecline(e) ? "card_check" : "found";
 }
 
-export function paymentConditions(events: PaymentEventRow[], now: Date, rule: DeclineRule = DEFAULT_DECLINE_RULE, keepDays = 7): Condition[] {
+/**
+ * Payment problems and card limit notices seen in the last `keepDays`. One condition per payment problem
+ * (paymentProblemKey), not per attempt: it says what the newest attempt says, at the highest level of its attempts, and
+ * is open from its oldest attempt in the window. A problem whose attempts are all settled or card checks is gone.
+ */
+export function paymentConditions(events: PaymentEventRow[], now: Date, rule: DeclineRule = DEFAULT_DECLINE_RULE, keepDays = PAYMENT_KEEP_DAYS): Condition[] {
   const out: Condition[] = [];
   const bad = new Set(["failed", "declined", "past_due"]);
+  const problems = new Map<string, PaymentEventRow[]>();
   for (const e of events) {
     if (now.getTime() - e.seenAt.getTime() > keepDays * DAY_MS) continue;
     if (isSettled(e, events) || isZeroDecline(e)) continue;
     if (bad.has(e.type)) {
-      const start = declineRunStart(e, events);
-      const declined = e.type === "declined";
-      const longRun = declined ? longRunSince(e, start, rule) : null;
-      out.push({
-        check: "payment_failed",
-        scope: pointScope(paymentScopeKey(e), `${outboundVendor(e.vendor)} payment`),
-        level: paymentLevel(e, events, rule),
-        text: paymentText({ vendor: e.vendor, type: e.type, amount: declined ? declineAmount(e) : e.amount, reason: declined ? e.reason : null, decliningSince: longRun }),
-        // declining_long_since: what the text's "Declining since" says (past the repeat line), so a rebuilt text says it too.
-        evidence: { vendor: e.vendor, type: e.type, amount: e.amount, ...(declined ? { attempted: e.attempted ?? null, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null, declining_long_since: longRun } : {}) },
-        since: e.seenAt,
-      });
+      const k = paymentProblemKey(e);
+      problems.set(k, [...(problems.get(k) ?? []), e]);
     } else if (e.type === "limit_warning") {
       out.push({
         check: "card_limit",
@@ -265,6 +269,31 @@ export function paymentConditions(events: PaymentEventRow[], now: Date, rule: De
         since: e.seenAt,
       });
     }
+  }
+  for (const [problem, attempts] of problems) {
+    const byTime = [...attempts].sort((a, b) => a.seenAt.getTime() - b.seenAt.getTime());
+    const e = byTime.at(-1)!;
+    const start = declineRunStart(e, events);
+    const declined = e.type === "declined";
+    const longRun = declined ? longRunSince(e, start, rule) : null;
+    out.push({
+      check: "payment_failed",
+      scope: pointScope(paymentScopeKey(e), `${outboundVendor(e.vendor)} payment`),
+      level: Math.max(...byTime.map((x) => paymentLevel(x, events, rule))) as LevelValue,
+      text: paymentText({ vendor: e.vendor, type: e.type, amount: declined ? declineAmount(e) : e.amount, reason: declined ? e.reason : null, decliningSince: longRun }),
+      evidence: {
+        vendor: e.vendor,
+        type: e.type,
+        amount: e.amount,
+        // declining_long_since: what the text's "Declining since" says (past the repeat line), so a rebuilt text says it too.
+        ...(declined ? { attempted: e.attempted ?? null, reason: e.reason, card: e.card, cardLast4: e.cardLast4, cardholder: e.cardholder, declining_since: start?.toISOString() ?? null, declining_long_since: longRun } : {}),
+        problem,
+        attempts: byTime.length,
+        last_seen: e.seenAt.toISOString(),
+      },
+      since: byTime[0].seenAt,
+      problem,
+    });
   }
   return out;
 }

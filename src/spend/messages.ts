@@ -241,7 +241,6 @@ export function formatAlert(p: PlannedAlert, ctx: MessageContext, route: Route =
     }
   }
   if (p.notice === "raised" && !p.isNew) lines[0] = lines[0].replace(head, `${head} (level rose)`);
-  if (p.notice === "still critical") lines[0] = lines[0].replace(head, `${head} (still critical)`);
   if (link) lines.push(`Dashboard: ${link}`);
   if (route.mentions.length) lines.push(`cc ${mentionText(config, route.mentions)}`);
   return lines.join("\n");

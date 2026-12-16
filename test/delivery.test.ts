@@ -372,7 +372,7 @@ describe("collect delivery on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     await s.close();
   });
   
-  it("still critical is dropped: a CRITICAL alert posted yesterday is not reposted today", async () => {
+  it("a CRITICAL alert posted yesterday is not reposted today: no nightly repeat", async () => {
     await seedStale();
     await db.query("insert into marker (name) values ('live#started')");
     await seedAlert(alertRow({ alertKey: "stale_source|source:ci|2026-12-12", check: "stale_source", scopeKey: "source:ci", scopeLabel: "ci", level: 3, peakLevel: 3, sentLevel: 3, openedOn: "2026-12-12", lastFlaggedOn: "2026-12-12", lastSentDay: "2026-12-11" }));
@@ -381,8 +381,8 @@ describe("collect delivery on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not 
     const r = await run(NOW, new SlackOutputs(s.hooks(["alerts", "ops"]), defaultFetch, () => {}, noSleep), { log: (m) => logs.push(m) });
     assert.deepEqual(s.posts(), [], "nothing reposted");
     assert.equal(r.alerts.notices, 0);
-    // planAlerts plans no "still critical" notice any more (one alert per problem); the catalog drops one if it did.
-    assert.ok(!logs.some((l) => l.notice === "still critical"), JSON.stringify(logs.filter((l) => l.notice != null)));
+    // planAlerts plans no notice for it: a CRITICAL alert posts when it opens or its level rises, never again each day.
+    assert.deepEqual(logs.filter((l) => l.notice != null), []);
     assert.equal((await alertState("stale_source|source:ci|2026-12-12")).state, "open", "the alert itself stays open");
     await s.close();
   });

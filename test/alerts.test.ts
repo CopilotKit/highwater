@@ -76,13 +76,26 @@ describe("alert life cycle", () => {
     assert.equal(p.notice, "raised");
   });
 
-  it("repeats daily while critical, unless acknowledged", () => {
+  it("never repeats only because it is still critical on a new day, acknowledged or not", () => {
     const crit = row({ level: Level.CRITICAL, peakLevel: Level.CRITICAL, sentLevel: Level.CRITICAL, lastSentDay: "2026-12-11" });
-    assert.equal(planAlerts({ ...base, existing: [crit], episodes: [ep("2026-12-01", "2026-12-12", Level.CRITICAL)] })[0].notice, "still critical");
+    assert.equal(planAlerts({ ...base, existing: [crit], episodes: [ep("2026-12-01", "2026-12-12", Level.CRITICAL)] })[0].notice, null);
     assert.equal(planAlerts({ ...base, existing: [{ ...crit, lastSentDay: "2026-12-12" }], episodes: [ep("2026-12-01", "2026-12-12", Level.CRITICAL)] })[0].notice, null);
     const acked = planAlerts({ ...base, existing: [{ ...crit, state: "acknowledged" }], episodes: [ep("2026-12-01", "2026-12-12", Level.CRITICAL)] })[0];
     assert.equal(acked.notice, null);
     assert.equal(acked.row.state, "acknowledged");
+  });
+
+  it("a digest-only check says 'opened' once: the next run, still open and never posted, plans no second 'opened'", () => {
+    const wow = { ...ep("2026-12-12", "2026-12-12", Level.WARN), check: "week_over_week" };
+    const [first] = planAlerts({ ...base, existing: [], episodes: [wow] });
+    assert.equal(first.notice, "opened");
+    // Stored as the collector stores a digest-only notice: never marked sent.
+    const [again] = planAlerts({ ...base, existing: [{ ...first.row, id: 7 }], episodes: [wow] });
+    assert.equal(again.notice, null, again.reason);
+    // A check that posts on its own and was never announced (a failed post) still says "opened" again: it is retried.
+    const spike = ep("2026-12-12", "2026-12-12", Level.WARN);
+    const [s1] = planAlerts({ ...base, existing: [], episodes: [spike] });
+    assert.equal(planAlerts({ ...base, existing: [{ ...s1.row, id: 8 }], episodes: [spike] })[0].notice, "opened");
   });
 
   it("says so once when an alert closes", () => {

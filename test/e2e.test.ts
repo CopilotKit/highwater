@@ -125,10 +125,10 @@ describe("end to end on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" :
     assert.match(report, /2026-12-10 .* CRITICAL/);
   });
 
-  it("does not repeat itself an hour later, nor on the next local day while critical (still critical is dropped)", async () => {
+  it("does not repeat itself an hour later, nor on the next local day while critical (no nightly repeat)", async () => {
     const posted: string[] = [];
     const mk = (now: Date, until: string) => collectOnce({ config: CONFIG, db, env, now, fetchImpl: fakeGithub(until, posted), log: () => {}, outputs: new SlackOutputs(new Map([["alerts", env.TEST_SLACK]]), fakeGithub(until, posted), () => {}, async () => {}), notion: null, force: true });
-    const repeats = () => posted.filter((t) => /Spike: CI runner \(still critical\): /.test(t)).length;
+    const repeats = () => posted.filter((t) => /^\*(WARN|URGENT|CRITICAL)\* Spike: CI runner[: (]/.test(t)).length;
     await mk(new Date("2026-12-12T22:00:00Z"), "2026-12-12");
     assert.equal(posted.filter((t) => /Spike: CI runner[: (]/.test(t)).length, 0);
     // Dec 13 (a UTC billing day) is critical so far today, and it is a new local day: no repeat (alert review, Dec 16, 2026).

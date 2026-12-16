@@ -33,6 +33,16 @@ export interface FakeFetch {
   failPlatform(host: "openrouter.ai" | "api.openai.com", status: number | null): void;
 }
 
+/**
+ * A GET /api/v1/keys answer from the whole list (`{ data: [...] }`): the keys from the request's offset on, as a server that pages by offset
+ * answers (the last page is the empty one past the end).
+ */
+export function keysFrom(url: URL, list: unknown): unknown {
+  const data = (list as { data?: unknown } | null)?.data;
+  // A body of another shape is served as it is: a test of a changed API.
+  return Array.isArray(data) ? { data: data.slice(Number(url.searchParams.get("offset") ?? 0)) } : list;
+}
+
 /** Serves the recorded-shape fixtures by URL. Unknown URLs return 404. */
 export function fakeFetch(): FakeFetch {
   const calls: string[] = [];

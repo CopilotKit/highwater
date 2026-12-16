@@ -2,7 +2,7 @@ import type { Config, LimitsConfig, OwnersConfig } from "./ai-config.ts";
 import { fmtHours } from "./levels.ts";
 import { vendorName } from "./connectors/registry.ts";
 import { DAY_MS, fmtLocal, localParts } from "./time.ts";
-import { SlackPostError, type Outputs } from "./outputs/sinks.ts";
+import { SlackPostError, slackEscape as esc, type Outputs } from "./outputs/sinks.ts";
 import { Level, LEVEL_NAMES, type Evaluation, type LevelValue, type MessageSink, type Platform, type SlackMessage } from "./types.ts";
 
 
@@ -14,7 +14,7 @@ export function usd(n: number | null): string {
 function mention(owners: OwnersConfig, personId: string): string {
   const p = owners.people[personId];
   if (!p) return personId;
-  return p.slackId ? `<@${p.slackId}>` : `@${p.name}`;
+  return p.slackId ? `<@${esc(p.slackId)}>` : `@${esc(p.name)}`;
 }
 
 /**
@@ -51,9 +51,9 @@ function keyId(w: Evaluation["watch"]): string {
   return id && !nameIsId(w) ? ` (id ${id})` : "";
 }
 
-/** A key as Slack names it: its label (name) in quotes and its short id, e.g. `"eval-key" (id unownedhash0)`. */
+/** A key as Slack names it: its label (name) in quotes and its short id, e.g. `"eval-key" (id unownedhash0)`, escaped for Slack. */
 export function keyLabel(w: Evaluation["watch"]): string {
-  return `"${w.name}"${keyId(w)}`;
+  return esc(`"${w.name}"${keyId(w)}`);
 }
 
 /**
@@ -62,13 +62,13 @@ export function keyLabel(w: Evaluation["watch"]): string {
  * count and the history's Owner column ("unowned") are unchanged.
  */
 export function keyOwnerText(w: Evaluation["watch"]): string {
-  return w.owner ?? `none found, key ${keyLabel(w)}`;
+  return w.owner != null ? esc(w.owner) : `none found, key ${keyLabel(w)}`;
 }
 
 function headline(e: Evaluation): string {
   const w = e.watch;
   // Account-wide names already say the platform ("OpenAI org monthly limit").
-  const what = w.kind === "key" ? `${vendorName(w.platform)} key ${keyLabel(w)}` : w.kind === "project_limit" ? `${vendorName(w.platform)} ${w.name}` : w.name;
+  const what = w.kind === "key" ? `${vendorName(w.platform)} key ${keyLabel(w)}` : w.kind === "project_limit" ? `${vendorName(w.platform)} ${esc(w.name)}` : esc(w.name);
   if (e.hoursLeft === 0) return `${what} is used up`;
   if (e.hoursLeft != null && !e.resetBeforeEmpty) return `${what} runs dry in about ${fmtHours(e.hoursLeft)}`;
   return `${what} needs a look`;
@@ -80,12 +80,12 @@ export function formatAlert(e: Evaluation, owners: OwnersConfig, timeZone: strin
     w.limitUsd != null ? `${usd(w.remainingUsd)} of ${usd(w.limitUsd)} ${w.enforced ? "limit" : "alert-only limit"}` : usd(w.remainingUsd);
   const lines = [
     `*${LEVEL_NAMES[e.level]}*: ${headline(e)}`,
-    `${w.kind === "key" ? `Owner: ${keyOwnerText(w)}${w.team ? ` (${w.team})` : ""}` : "Scope: account-wide"} | Spend 24 h: ${usd(w.spend24hUsd)} | 7 d: ${usd(w.spend7dUsd)}`,
+    `${w.kind === "key" ? `Owner: ${keyOwnerText(w)}${w.team ? ` (${esc(w.team)})` : ""}` : "Scope: account-wide"} | Spend 24 h: ${usd(w.spend24hUsd)} | 7 d: ${usd(w.spend7dUsd)}`,
     `Remaining: ${remaining} | Hours left: ${e.hoursLeft == null ? "no forecast" : e.hoursLeft.toFixed(1)}${
-      w.resetAt ? ` | Resets: ${w.resetLabel}, ${fmtLocal(w.resetAt, timeZone)}` : ""
+      w.resetAt ? ` | Resets: ${esc(w.resetLabel ?? "")}, ${fmtLocal(w.resetAt, timeZone)}` : ""
     }`,
-    `Why: ${e.reasons.map((r) => r.text).join("; ")}`,
-    `Fix: ${w.consoleUrl}`,
+    `Why: ${esc(e.reasons.map((r) => r.text).join("; "))}`,
+    `Fix: ${esc(w.consoleUrl)}`,
   ];
   const m = mentionsFor(owners, e.level);
   if (m.length) lines.push(`cc ${m.join(" ")}`);
@@ -108,7 +108,7 @@ export function formatAiKeysLine(evals: Evaluation[], unread: Platform[] = []): 
   const tail = notRead ? `; ${notRead}` : "";
   const hot = keys.filter((e) => e.level >= Level.WARN).sort((a, b) => b.level - a.level || (a.hoursLeft ?? Infinity) - (b.hoursLeft ?? Infinity));
   if (!hot.length) return `AI keys: none at WARN or above (${keys.length} watched)${tail}`;
-  const names = hot.map((e) => `${LEVEL_NAMES[e.level]} ${vendorName(e.watch.platform)} ${keyLabel(e.watch)}${e.watch.owner ? `, ${e.watch.owner}` : ""}`);
+  const names = hot.map((e) => `${LEVEL_NAMES[e.level]} ${vendorName(e.watch.platform)} ${keyLabel(e.watch)}${e.watch.owner ? `, ${esc(e.watch.owner)}` : ""}`);
   const more = names.length > AI_KEYS_LINE_KEYS ? ` and ${names.length - AI_KEYS_LINE_KEYS} more` : "";
   return `AI keys at WARN or above (${hot.length} of ${keys.length}): ${names.slice(0, AI_KEYS_LINE_KEYS).join("; ")}${more}${tail}`;
 }
@@ -117,7 +117,7 @@ export function formatFailure(platform: Platform, count: number, error: string):
   return {
     text: [
       `*WARN*: ${vendorName(platform)} check failed ${count} runs in a row`,
-      `Last error: ${error}`,
+      `Last error: ${esc(error)}`,
       `Spend for ${vendorName(platform)} is not being watched until this is fixed. Check its key (the env var the config names) and the collector logs.`,
     ].join("\n"),
   };
@@ -152,14 +152,14 @@ export function formatDigest(evals: Evaluation[], status: ProviderStatus[], conf
   lines.push(`${pad("Platform", 11)} ${pad("Key", 34)} ${pad("Owner", 14)} ${"24 h".padStart(10)} ${"7 d".padStart(10)}`);
   for (const e of top) {
     const w = e.watch;
-    lines.push(`${pad(vendorName(w.platform), 11)} ${pad(w.name, 34)} ${pad(w.owner ?? "unowned", 14)} ${usd(w.spend24hUsd).padStart(10)} ${usd(w.spend7dUsd).padStart(10)}`);
+    lines.push(`${pad(vendorName(w.platform), 11)} ${esc(pad(w.name, 34))} ${esc(pad(w.owner ?? "unowned", 14))} ${usd(w.spend24hUsd).padStart(10)} ${usd(w.spend7dUsd).padStart(10)}`);
   }
   lines.push("```", "", "*Limits and balances, soonest to run dry first*", "```");
   lines.push(`${pad("Level", 9)} ${pad("What", 44)} ${"Remaining".padStart(11)} ${"Hours left".padStart(11)} ${pad("Src", 6)}`);
   for (const e of limited) {
     const w = e.watch;
     const hl = e.hoursLeft == null ? "-" : e.hoursLeft.toFixed(0);
-    lines.push(`${pad(LEVEL_NAMES[e.level], 9)} ${pad(`${vendorName(w.platform)}: ${w.name}`, 44)} ${usd(w.remainingUsd).padStart(11)} ${hl.padStart(11)} ${pad(w.source, 6)}`);
+    lines.push(`${pad(LEVEL_NAMES[e.level], 9)} ${esc(pad(`${vendorName(w.platform)}: ${w.name}`, 44))} ${usd(w.remainingUsd).padStart(11)} ${hl.padStart(11)} ${esc(pad(w.source, 6))}`);
   }
   lines.push("```");
   lines.push(`Auto-recharge (from the connector limits in highwater.yaml): ${autoRechargeLine(limits)}`);

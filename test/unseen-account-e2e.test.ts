@@ -17,7 +17,7 @@ import { isoDay } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
 import { Level } from "../src/types.ts";
 import { DASH_YAML, seedDashboard } from "./dashboard-seed.ts";
-import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
+import { fixture, keysFrom, refuseUnlessTestDatabase } from "./helpers.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
 
 type Json = Record<string, unknown>;
@@ -49,7 +49,7 @@ function fake(txs: Json[]): FetchLike {
   return async (url) => {
     const u = new URL(url);
     let body: unknown = null;
-    if (u.pathname === "/api/v1/keys") body = fixture("openrouter-keys.json");
+    if (u.pathname === "/api/v1/keys") body = keysFrom(u, fixture("openrouter-keys.json"));
     if (u.pathname === "/api/v1/credits") body = { data: { total_credits: 4000, total_usage: 1287.64 } };
     if (u.pathname === "/api/v1/analytics/query") body = { data: { data: [], metadata: { query_time_ms: 1, row_count: 0, truncated: false } } };
     if (u.pathname === "/v2/cards")

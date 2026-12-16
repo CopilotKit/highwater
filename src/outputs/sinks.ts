@@ -4,6 +4,25 @@ import { errorFields, SafeError } from "../errors.ts";
 import { ApiError, fetchWithRetry, sleep as realSleep } from "../http.ts";
 import type { FetchLike } from "../types.ts";
 
+/**
+ * Text from outside (a key, member, vendor, service or provider name, an error) as Slack mrkdwn shows it: `&`, `<` and
+ * `>` escaped (api.slack.com/reference/surfaces/formatting#escaping), so it cannot ping (`<!channel>`), mention
+ * (`<@U…>`) or link. Builders escape each outside value they put in a message, never the whole message: the mentions
+ * and links highwater means stay.
+ */
+export function slackEscape(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * The last guard, on every message sent: highwater never means a special mention (`<!channel>`, `<!here>`,
+ * `<!everyone>`, `<!subteam^…>`), so any `<!…>` in the text is escaped, whichever builder let an outside name through
+ * unescaped. User mentions (`<@U…>`) and links are left: highwater sends those on purpose.
+ */
+export function noBroadcast(text: string): string {
+  return text.replace(/<(![^<>]*)>/g, "&lt;$1&gt;");
+}
+
 /** A file to post with a message (the digest chart). */
 export interface UploadFile {
   name: string;
@@ -90,11 +109,13 @@ export class LogOutputs implements Outputs {
   }
   async upload(channel: string, file: UploadFile, text: string): Promise<PostResult> {
     const f = { name: file.name, title: file.title, bytes: file.bytes.length, sha256: createHash("sha256").update(file.bytes).digest("hex") };
+    text = noBroadcast(text);
     this.messages.push({ channels: [channel], text, file: f });
     this.log({ event: "message_not_sent", reason: "dry run", channels: [channel], text, file: f });
     return { delivered: [], failed: [] };
   }
   async post(channels: string[], text: string): Promise<PostResult> {
+    text = noBroadcast(text);
     this.messages.push({ channels, text });
     this.log({ event: "message_not_sent", reason: "dry run", channels, text });
     return { delivered: [], failed: [] };
@@ -132,7 +153,7 @@ export class SlackOutputs implements Outputs {
   async post(channels: string[], text: string): Promise<PostResult> {
     const out: PostResult = { delivered: [], failed: [] };
     for (const ch of channels) {
-      const err = await this.postOne(ch, text);
+      const err = await this.postOne(ch, noBroadcast(text));
       if (err) out.failed.push({ channel: ch, error: err.message });
       else out.delivered.push(ch);
     }
@@ -214,7 +235,7 @@ export class SlackOutputs implements Outputs {
       // The upload URL is single use and carries its own grant: the bytes go without the token, and the URL is never logged.
       const sent = await this.bot.sendBytes(url, file.bytes);
       if (!sent.ok) return fail("upload url", { status: sent.status, ...(sent.code ? { code: sent.code } : {}) });
-      const share = JSON.stringify({ files: [{ id: fileId, title: file.title }], channel_id: found.id, initial_comment: text });
+      const share = JSON.stringify({ files: [{ id: fileId, title: file.title }], channel_id: found.id, initial_comment: noBroadcast(text) });
       try {
         await call("files.completeUploadExternal", "application/json; charset=utf-8", share, 1);
       } catch (e) {

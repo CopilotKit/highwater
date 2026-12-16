@@ -18,7 +18,7 @@ import type { AlertRow } from "../src/spend/alerts.ts";
 import { alertLink, alertScopeLabel, alertSummary, alertText, alertTitle } from "../src/spend/messages.ts";
 import { collectOnce } from "../src/spend/run.ts";
 import { Level, type FetchLike } from "../src/types.ts";
-import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
+import { fixture, keysFrom, refuseUnlessTestDatabase } from "./helpers.ts";
 
 type Json = Record<string, unknown>;
 const URL_ = process.env.TEST_DATABASE_URL;
@@ -88,7 +88,7 @@ function fakeWith(expenses: Json[]): FetchLike {
   return async (url) => {
     const u = new URL(url);
     let body: unknown = null;
-    if (u.pathname === "/api/v1/keys") body = fixture("openrouter-keys.json");
+    if (u.pathname === "/api/v1/keys") body = keysFrom(u, fixture("openrouter-keys.json"));
     if (u.pathname === "/api/v1/credits") body = { data: { total_credits: 4000, total_usage: 1287.64 } };
     if (u.pathname === "/api/v1/analytics/query") body = { data: { data: [], metadata: { query_time_ms: 1, row_count: 0, truncated: false } } };
     if (u.pathname === "/v2/cards") body = { items: [{ id: "card_ours", card_name: "AI APIs", last_four: "1111", status: "ACTIVE", owner: { type: "USER", user_id: "u1" } }, { id: "card_z", card_name: CARD.name, last_four: CARD.last4, status: "ACTIVE", owner: { type: "USER", user_id: "u_z" }, spend_controls: { spend_limit: { amount: 100000, currency: "USD" }, spend_available: { amount: 2000, currency: "USD" } } }], next_cursor: null };

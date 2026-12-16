@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
-import { heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
+import { aiKeysDigestLines, heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
 import { localModeOn, webLogin } from "./auth/local.ts";
 import { checkEnv, ConfigError, configPath, isLive, loadConfig, printable, pushConnectors, pushEnvProblem, pushSecrets, type SpendConfig } from "./config/index.ts";
 import { connect, migrate, migrationsDir, type Db } from "./db.ts";
@@ -126,6 +126,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
         backfillFrom: flag(args, "--backfill-from") ?? undefined,
         refetchFrom,
         refetch: refetchFrom && only ? only.split(",") : undefined,
+        // The AI keys line of the daily digest: the runway monitors, read once when the digest is due.
+        digestLines: () => aiKeysDigestLines({ config, env, kv: pgKv(db), now, fetchImpl: defaultFetch, log: jsonLog }),
       });
       const heartbeat = await pingHeartbeat({ url: heartbeatUrl(config, env), good: summary.good, live, fetchImpl: defaultFetch, log: jsonLog });
       jsonLog({ event: "collect_done", live, heartbeat, ...summary });

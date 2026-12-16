@@ -65,8 +65,9 @@ export interface CollectOptions {
   refetch?: string[];
   /**
    * More short lines for the daily digest, from outside the collector: the AI keys line (the runway monitors' key-limit
-   * status). Called only when the digest is due. A failure is logged (`digest_lines_failed`) and the digest goes without
-   * them.
+   * status: the keys at WARN or above with their level, platform, label and owner; cli.ts wires app.ts
+   * aiKeysDigestLines, slack.ts formatAiKeysLine). Called only when the digest is due. A failure is logged
+   * (`digest_lines_failed`) and the digest goes without them.
    */
   digestLines?: () => Promise<string[]>;
 }

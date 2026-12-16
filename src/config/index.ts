@@ -171,6 +171,8 @@ const outputsSchema = object({
     // The AI key monitor's daily history database.
     history_database_id: optional(string()),
   }),
+  // weekly_on: the day of the weekly AI spend leaderboard, which is no longer posted. Accepted and unused, so a config
+  // that sets it still loads.
   digest: object({ time: string({ default: "08:00", pattern: TIME, hint: "HH:MM" }), weekly_on: string({ default: "monday", enum: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] }),
     // Post the digest as the dashboard's daily spend chart (a PNG uploaded with the bot token), not text. Without the
     // bot token's value at run time the digest falls back to text.

@@ -1,14 +1,15 @@
-import { aiConnectors, aiMonitorConfig } from "./ai-config.ts";
+import { aiConnectors, aiMonitorConfig, platformLimits } from "./ai-config.ts";
 import { connectorSecrets, usesNotion, type SpendConfig } from "./config/index.ts";
-import { errorDetail } from "./errors.ts";
+import { errorDetail, safeError } from "./errors.ts";
 import { MemoryHistoryStore, NotionHttpStore, type HistoryStore } from "./history.ts";
 import { defaultFetch } from "./http.ts";
 import { NotionHttp } from "./notion-http.ts";
 import { SlackOutputs } from "./outputs/sinks.ts";
-import { runOnce, type ProviderSecrets, type RunResult } from "./run.ts";
-import { CaptureSink, ChannelSink } from "./slack.ts";
+import { evaluate } from "./levels.ts";
+import { MissingKeyError, runOnce, runwayMonitors, type ProviderSecrets, type RunResult } from "./run.ts";
+import { CaptureSink, ChannelSink, formatAiKeysLine } from "./slack.ts";
 import { KvState, ReadOnlyKV, type KvLike } from "./state.ts";
-import type { FetchLike, StateStore } from "./types.ts";
+import type { Evaluation, FetchLike, Platform, StateStore } from "./types.ts";
 
 type Log = (m: Record<string, unknown>) => void;
 type Env = Record<string, string | undefined>;
@@ -44,8 +45,6 @@ export type HeartbeatResult = "sent" | "failed" | "skipped";
 export interface AppSummary {
   good: boolean;
   alertsSent: number;
-  digestSent: boolean;
-  leaderboardSent: boolean;
   historyRows: number;
   heartbeat: HeartbeatResult;
 }
@@ -133,8 +132,6 @@ export async function runApp(o: AppOptions): Promise<AppSummary> {
   return {
     good: result.good,
     alertsSent: result.alertsSent,
-    digestSent: result.digestSent,
-    leaderboardSent: result.leaderboardSent,
     historyRows: result.history ? result.history.created + result.history.updated : 0,
     heartbeat,
   };
@@ -187,4 +184,31 @@ export function runRunway(o: RunwayOptions): Promise<AppSummary> {
     sleep: o.sleep,
     log: o.log,
   });
+}
+
+/**
+ * The daily spend digest's AI keys line, for collect's digestLines hook: each runway monitor read once, read only
+ * (its state store is a ReadOnlyKV: no snapshot, failure or alert level is written), then formatAiKeysLine. No line
+ * when no AI connector is enabled. A provider that cannot be read (its key env var not set, or a failed read) is
+ * logged as `ai_keys_provider_failed` with the cause, and the line keeps the other providers' keys and names it as
+ * not read, without the error text.
+ */
+export async function aiKeysDigestLines(o: Omit<RunwayOptions, "live">): Promise<string[]> {
+  const config = aiMonitorConfig(o.config);
+  const state = new KvState(new ReadOnlyKV(o.kv), () => o.now);
+  const evals: Evaluation[] = [];
+  const unread: Platform[] = [];
+  for (const c of runwayMonitors(runwaySecrets(o.config, o.env).providers)) {
+    if (c.key == null || c.monitor.stub) continue;
+    try {
+      if (typeof c.key !== "string") throw new MissingKeyError(c.key.missingEnv);
+      const r = await c.monitor.run({ apiKey: c.key, now: o.now, fetchImpl: o.fetchImpl ?? defaultFetch, owners: config.owners, limits: platformLimits(config.limits, c.platform), state, log: o.log, sleep: o.sleep });
+      evals.push(...r.watches.map((w) => evaluate(w, o.now, config.runway)));
+    } catch (e) {
+      unread.push(c.platform);
+      o.log({ event: "ai_keys_provider_failed", platform: c.platform, error: safeError(e), ...errorDetail(e) });
+    }
+  }
+  const line = formatAiKeysLine(evals, unread);
+  return line ? [line] : [];
 }

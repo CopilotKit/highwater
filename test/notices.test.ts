@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { watch } from "../src/connectors/watch.ts";
 import { evaluate } from "../src/levels.ts";
-import { formatAlert } from "../src/slack.ts";
+import { formatAlert, keyLabel } from "../src/slack.ts";
 import type { Notice } from "../src/spend/alerts.ts";
 import { noticePosting } from "../src/spend/notices.ts";
 import { Level } from "../src/types.ts";
@@ -49,7 +49,10 @@ describe("runway key-limit alert for an unowned key", () => {
     assert.ok(e.level >= Level.WARN, `level ${e.level}`);
     const text = formatAlert(e, config.owners, config.timeZone).text;
     assert.match(text, /key "eval-key" \(id 3f9a0c7e12b4\)/);
-    assert.match(text, /Owner: unowned/);
+    // No owner found: named by its label and short id, not a plain "unowned".
+    assert.match(text, /Owner: none found, key "eval-key" \(id 3f9a0c7e12b4\)/);
+    assert.doesNotMatch(text, /Owner: unowned/);
+    assert.equal(e.watch.owner, null, "the watch stays unowned: the digest count and the history read it");
     assert.match(text, /95% of limit used/);
   });
 
@@ -65,5 +68,30 @@ describe("runway key-limit alert for an unowned key", () => {
     const w = { ...key(0), name: "3f9a0c7e" };
     const text = formatAlert(evaluate(w, NOW, config.runway), config.owners, config.timeZone).text;
     assert.match(text, /key "3f9a0c7e" is used up/);
+  });
+});
+
+/** keyLabel: the short id appears exactly once, and only when the name is not the connector's fallback for no name. */
+describe("keyLabel", () => {
+  const w = (platform: "openai" | "openrouter", name: string, ref: string) =>
+    watch({ id: `${platform}#key#${ref}`, platform, kind: "key", name, ref, source: "api", consoleUrl: "https://example.invalid" });
+
+  it("an unnamed OpenAI key (named '<id> (<project>)') shows its id once", () => {
+    assert.equal(keyLabel(w("openai", "key_abcdefghijklmn (Learning)", "key_abcdefghijklmn")), '"key_abcdefghijklmn (Learning)"');
+  });
+
+  it("an unnamed OpenRouter key (named by its hash's first 8 characters) shows its id once", () => {
+    assert.equal(keyLabel(w("openrouter", "3f9a0c7e", "3f9a0c7e12b4d5e6f7")), '"3f9a0c7e"');
+  });
+
+  it("a short or empty name that is a prefix of the id still gets the id", () => {
+    assert.equal(keyLabel(w("openai", "key", "key_abcdefghijklmn")), '"key" (id key_abcdefgh)');
+    assert.equal(keyLabel(w("openrouter", "3f", "3f9a0c7e12b4d5e6f7")), '"3f" (id 3f9a0c7e12b4)');
+    assert.equal(keyLabel(w("openrouter", "", "3f9a0c7e12b4d5e6f7")), '"" (id 3f9a0c7e12b4)');
+  });
+
+  it("a named key gets its short id", () => {
+    assert.equal(keyLabel(w("openrouter", "eval-key", "3f9a0c7e12b4d5e6f7")), '"eval-key" (id 3f9a0c7e12b4)');
+    assert.equal(keyLabel(w("openai", "learning (Learning)", "key_abcdefghijklmn")), '"learning (Learning)" (id key_abcdefgh)');
   });
 });

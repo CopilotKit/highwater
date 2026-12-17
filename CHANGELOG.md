@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Spend spikes need real money to be URGENT or CRITICAL.** A spike at 5x its baseline is URGENT only when the day is also $250 over the baseline (`checks.spike.urgent_floor`), and at 10x it is CRITICAL only when it is $500 over (`checks.spike.critical_floor`). Under those it stays WARN. Before, a ratio alone set the level, so a contributor going from $15 to $155 a day was CRITICAL and mentioned people. $2,000 over the baseline is still CRITICAL at any ratio (`critical_over`).
+
 ## 0.11.2 (2026-12-16)
 
 - **No spike ratio for a new OpenRouter key.** An OpenRouter key under 48 hours old (from its `created_at`) gets no 24 h vs 7 day spike alert: its 7 day figure is the week to date scaled up, so it showed spend from before the key existed. Its 7 day spend is still used for the disabled-key, runway and balance rules, and the $300 in 24 h and limit alerts still apply. A `created_at` more than 5 minutes in the future, or one that does not parse, counts as an old key.

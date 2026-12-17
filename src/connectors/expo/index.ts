@@ -17,10 +17,12 @@ import { vendorHistory } from "../history.ts";
  *     account.byName { billingPeriodUsage(date), usageMetrics.byBillingPeriod(date) }
  *                                                                each billing period: the plan fee, usage cost before and
  *                                                                after the plan's credit, and the overage per service metric
- * Builds are priced per build at Expo's published flat fee (docs.expo.dev/billing/usage-based-pricing: a build at higher
- * priority, by platform and resource class); the plan's build credit is taken off in build order within its billing
- * period (list = the fee, net = what the credit did not cover). Updates and other services are the period's overage cost
- * from the API, on the period's first day. The plan fee is the period's recurring cost, on its first day.
+ * Build dollars are the build cost the API reports for the billing period (the BUILDS overage's `totalCost`, else the
+ * usage cost after credit less the other services' overage), split over the period's charged builds by their published
+ * fee less the plan's build credit (taken off in build order). The published fee (docs.expo.dev/billing/usage-based-pricing:
+ * a build at higher priority, by platform and resource class) sets the dollars only for a period whose API reports no
+ * build cost. A build's list is its fee; net is its share of the API's cost. Updates and other services are the period's
+ * overage cost from the API, on the period's first day. The plan fee is the period's recurring cost, on its first day.
  * Line items: project > type (Builds, Updates, ...) > what (iOS medium, unique updaters, ...); the plan is the account's.
  */
 const SOURCE = "expo";
@@ -39,7 +41,7 @@ export interface ExpoOptions {
   service: string;
   /** The Expo organization (account name), e.g. "acme". */
   account: string;
-  /** Per "<PLATFORM>:<RESOURCE CLASS>": the fee of one build. Merged over DEFAULT_BUILD_PRICES. */
+  /** Per "<PLATFORM>:<RESOURCE CLASS>": the fee of one build (the split weight; dollars only with no API cost). Merged over DEFAULT_BUILD_PRICES. */
   build_prices: Record<string, number>;
   /** Build priorities that are charged (a normal-priority build on the free tier is not). */
   charged_priorities: string[];
@@ -187,8 +189,21 @@ const charged = (b: ExpoBuild, priorities: string[]) => (b.status === "FINISHED"
 const buildCredit = (p: ExpoPeriod) => (p.planMetrics.find((m) => m.service === "BUILDS" && m.serviceMetric === "BUILDS")?.limit ?? 0) / 100;
 const metricName = (m: string) => m.toLowerCase().replace(/_/g, " ");
 
+/**
+ * The build dollars the API reports for a period, after the plan's credit: the BUILDS overage's total cost, else the
+ * usage cost after credit less every other service's overage. Null: the API gives neither (the fee is the fallback).
+ */
+export function apiBuildCost(p: ExpoPeriod): number | null {
+  const builds = p.overageMetrics.filter((m) => m.service === "BUILDS" && typeof m.totalCost === "number");
+  if (builds.length) return builds.reduce((t, m) => t + (m.totalCost ?? 0), 0) / 100;
+  const after = fromCents(p.usageCostAfterCreditCents);
+  if (after == null) return null;
+  const other = p.overageMetrics.filter((m) => m.service !== "BUILDS").reduce((t, m) => t + (m.totalCost ?? 0), 0) / 100;
+  return Math.max(0, after - other);
+}
+
 /** Builds, plan fees and overage -> facts at project > type > what, for days in [from, to]. */
-export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPeriod[], o: Pick<ExpoOptions, "service" | "account" | "build_prices" | "charged_priorities">, from: string, to: string): { facts: FactInput[]; unpriced: string[]; checks: { period: string; priced_after_credit: number; api_after_credit: number | null }[] } {
+export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPeriod[], o: Pick<ExpoOptions, "service" | "account" | "build_prices" | "charged_priorities">, from: string, to: string): { facts: FactInput[]; unpriced: string[]; checks: { period: string; priced_after_credit: number; api_after_credit: number | null }[]; fallback: number } {
   const merged = new FactRows(null);
   const unpriced = new Set<string>();
   const prices = { ...DEFAULT_BUILD_PRICES, ...o.build_prices };
@@ -198,6 +213,8 @@ export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPer
   const periodOf = (iso: string) => ordered.find((p) => iso >= p.start && iso < p.end) ?? null;
   const creditLeft = new Map(ordered.map((p) => [p.start, buildCredit(p)]));
   const afterCredit = new Map<string, number>();
+  const feeTotal = new Map<string, number>();
+  const charges: { b: ExpoBuild; day: string; key: string; fee: number; credit: number; period: ExpoPeriod | null }[] = [];
   for (const b of [...builds].sort((x, y) => (x.createdAt ?? "").localeCompare(y.createdAt ?? "") || x.id.localeCompare(y.id))) {
     const day = buildDay(b);
     if (!isDay(day) || !charged(b, o.charged_priorities)) continue;
@@ -213,7 +230,19 @@ export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPer
     if (p) {
       creditLeft.set(p.start, left - credit);
       afterCredit.set(p.start, (afterCredit.get(p.start) ?? 0) + fee - credit);
+      feeTotal.set(p.start, (feeTotal.get(p.start) ?? 0) + fee);
     }
+    charges.push({ b, day, key, fee, credit, period: p });
+  }
+  // Each build's dollars: its share of the API's build cost for the period, by fee after credit (by fee when the credit
+  // covered them all); the fee less credit itself when the API reports no cost for the period, or the build has none.
+  let fallback = 0;
+  for (const { b, day, key, fee, credit, period: p } of charges) {
+    const api = p ? apiBuildCost(p) : null;
+    const owed = p ? (afterCredit.get(p.start) ?? 0) : 0;
+    const fees = p ? (feeTotal.get(p.start) ?? 0) : 0;
+    const net = api == null ? fee - credit : owed > 0 ? (api * (fee - credit)) / owed : fees > 0 ? (api * fee) / fees : 0;
+    if (api == null) fallback += fee - credit;
     if (day < from || day > to) continue;
     const what = `${TITLE[b.platform ?? ""] ?? b.platform} ${resourceClass(b).toLowerCase()}`;
     const path: ContributorRef[] = [
@@ -221,7 +250,7 @@ export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPer
       { kind: "sku", id: "builds", name: "Builds" },
       { kind: "other", id: key, name: what },
     ];
-    merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: fee - credit, list: fee, discount: credit, quantity: 1, unit: "build" }));
+    merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, list: fee, discount: fee - net, quantity: 1, unit: "build" }));
   }
   for (const p of ordered) {
     const day = p.start.slice(0, 10);
@@ -232,14 +261,14 @@ export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPer
       merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: fee }));
     }
     for (const m of p.overageMetrics) {
-      if (m.service === "BUILDS" || !m.totalCost) continue; // builds are priced per build above
+      if (m.service === "BUILDS" || !m.totalCost) continue; // builds are booked per build above
       const usd = (m.totalCost ?? 0) / 100;
       const path: ContributorRef[] = [account, { kind: "sku", id: (m.service ?? "other").toLowerCase(), name: m.service === "UPDATES" ? "Updates" : metricName(m.service ?? "other") }, { kind: "other", id: m.serviceMetric ?? "metric", name: metricName(m.serviceMetric ?? "metric") }];
       merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: m.value ?? null }));
     }
   }
   const checks = ordered.map((p) => ({ period: `${p.start.slice(0, 10)}..${p.end.slice(0, 10)}`, priced_after_credit: Math.round((afterCredit.get(p.start) ?? 0) * 100) / 100, api_after_credit: fromCents(p.usageCostAfterCreditCents) }));
-  return { facts: merged.result(nonZeroNetOrList).facts, unpriced: [...unpriced].sort(), checks };
+  return { facts: merged.result(nonZeroNetOrList).facts, unpriced: [...unpriced].sort(), checks, fallback: Math.round(fallback * 100) / 100 };
 }
 
 /** Stored projects, builds and billing periods -> facts. No vendor call. */
@@ -250,6 +279,7 @@ export function deriveExpo(records: RawRecord[], ctx: DeriveContext<ExpoOptions>
   const r = expoFacts(apps, builds, periods, ctx.options, ctx.window.from, ctx.window.to);
   if (r.unpriced.length) ctx.log({ event: "expo_unpriced", builds: r.unpriced });
   for (const c of r.checks) ctx.log({ event: "expo_period_check", ...c });
+  if (r.fallback) ctx.log({ event: "expo_fee_fallback", usd: r.fallback, reason: "builds in periods whose API reports no build cost, booked at the published per-build fee" });
   return derived(ctx, "expo_derived", { facts: r.facts, unreadable: 0 }, { builds: builds.length, periods: periods.length });
 }
 
@@ -264,7 +294,7 @@ const optionsSchema = object({
   auth: object({ token_env: envName("EXPO_TOKEN") }),
 });
 
-/** Expo: builds per project priced per build, plan fees and overage per billing period (EAS GraphQL API). */
+/** Expo: builds per project in the build cost the API reports, plan fees and overage per billing period (EAS GraphQL API). */
 export const expo: Connector<ExpoOptions> = {
   describe: {
     type: "expo",
@@ -286,6 +316,8 @@ export const expo: Connector<ExpoOptions> = {
     settleDays: 1,
     rereadDays: 3,
     lookback: { days: 3 },
+    // Build dollars from the API's build cost (2): rebuild the stored history once, from the raw store.
+    deriveVersion: 2,
     // https://docs.expo.dev/eas/ : billing periods are read one by one (MAX_PERIODS), so a read never starts earlier.
     history: vendorHistory(HISTORY_DAYS),
     onePerType: true,

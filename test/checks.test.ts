@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { defaultChecks } from "../src/config/index.ts";
-import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type DailySeries, type Scope } from "../src/spend/checks.ts";
+import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, spikeLevel, type DailySeries, type Scope } from "../src/spend/checks.ts";
 import { Level } from "../src/types.ts";
 import { addDays } from "../src/time.ts";
 
@@ -206,6 +206,25 @@ describe("spike check: baselines after a person acts", () => {
     assert.equal(e.level, Level.WARN);
     const big = replaySpike(service, series(START, [...Array(20).fill(0), 2500]), C, C.spike.floor_service, [], addDays(START, 20));
     assert.equal(big[0].level, Level.CRITICAL);
+  });
+});
+
+describe("spike level: a ratio needs the dollars too", () => {
+  const k = C.spike;
+  it("the spikes of 2026-12-16 ($15 to $155 a day) are WARN, not CRITICAL", () => {
+    assert.equal(spikeLevel(154.81, 15.28, k), Level.WARN); // egg-ops repo, 10.1x
+    assert.equal(spikeLevel(138.82, 27.74, k), Level.WARN); // macOS 3-core sku, 5.0x
+    assert.equal(spikeLevel(136.24, 12.46, k), Level.WARN); // OpenRouter key, 10.9x
+    assert.equal(spikeLevel(138.6, 12.65, k), Level.WARN); // RDS, 11.0x
+  });
+  it("URGENT at urgent_factor with urgent_floor over; CRITICAL at critical_factor with critical_floor over", () => {
+    assert.equal(spikeLevel(400, 50, k), Level.URGENT); // 8x, $350 over
+    assert.equal(spikeLevel(600, 50, k), Level.CRITICAL); // 12x, $550 over
+    assert.equal(spikeLevel(440, 40, k), Level.URGENT); // 11x, $400 over: CRITICAL by ratio, URGENT by dollars
+  });
+  it("the dollar line makes any ratio CRITICAL, and the floors come from config", () => {
+    assert.equal(spikeLevel(5000, 2900, k), Level.CRITICAL);
+    assert.equal(spikeLevel(154.81, 15.28, { ...k, urgent_floor: 0, critical_floor: 0 }), Level.CRITICAL);
   });
 });
 

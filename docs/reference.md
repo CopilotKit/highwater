@@ -8,7 +8,7 @@ It reads each vendor's spend into Postgres at the lowest level the vendor report
 
 | Check | Fires when | Compares |
 |---|---|---|
-| Spike | A day (or today so far) is over 2.5x its baseline and at least $250 above it ($100 for a contributor). The baseline is the median of the last 28 unflagged days and freezes while the alert is open | List price |
+| Spike | A day (or today so far) is over 2.5x its baseline and at least $250 above it ($100 for a contributor). The baseline is the median of the last 28 unflagged days and freezes while the alert is open. It is URGENT at 5x only when the day is also $250 over the baseline, and CRITICAL at 10x only when it is $500 over (`urgent_floor`, `critical_floor`); $2,000 over is CRITICAL at any ratio (`critical_over`) | List price |
 | Week over week | The last 7 days are over 1.5x the 7 before and $500 higher | List price |
 | Month running over | Month to date plus the 7-day pace passes 1.25x the budget (or last month) by $500 | Net |
 | Budget | Month to date reaches 80% or 100% of a budget; optional daily line | Net |

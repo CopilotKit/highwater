@@ -88,7 +88,7 @@ The step-by-step guide, shared helpers, test rules and worked examples: [docs/co
 
 | Check | Fires when |
 |---|---|
-| Spike | A day is over 2.5x the median of the last 28 unflagged days and at least $250 above it ($100 for a single contributor) |
+| Spike | A day is over 2.5x the median of the last 28 unflagged days and at least $250 above it ($100 for a single contributor). URGENT (5x) and CRITICAL (10x) also need $250 and $500 over that median |
 | Week over week | The last 7 days are over 1.5x the 7 before and $500 higher |
 | Month running over | Month to date plus the 7-day pace passes 1.25x the budget, or last month, by $500 |
 | Budget | Month to date reaches 80% or 100% of a budget, with an optional daily line |

@@ -36,6 +36,10 @@ const checksSchema = object({
     urgent_factor: number({ default: 5, min: 1 }),
     critical_factor: number({ default: 10, min: 1 }),
     critical_over: number({ default: 2000, min: 0 }),
+    // A ratio alone makes a spike URGENT or CRITICAL only when the day is at least this many dollars over its
+    // baseline; under it the level drops to the highest one whose floor it meets (WARN at least, past `floor_*`).
+    urgent_floor: number({ default: 250, min: 0 }),
+    critical_floor: number({ default: 500, min: 0 }),
     floor_service: number({ default: 250, min: 0 }),
     floor_contributor: number({ default: 100, min: 0 }),
     baseline_days: number({ default: 28, min: 3 }),

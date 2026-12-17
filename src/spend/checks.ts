@@ -116,11 +116,17 @@ class Tracker {
   }
 }
 
-/** A zero baseline has no ratio: only the dollar line (`critical_over`) can make it critical. */
-function spikeLevel(value: number, base: number, c: ChecksConfig["spike"]): LevelValue {
+/**
+ * A zero baseline has no ratio: only the dollar line (`critical_over`) can make it critical. A ratio raises the level
+ * only as far as the dollars reach: CRITICAL needs `critical_floor` over the baseline, URGENT `urgent_floor`, so a
+ * $15 day that grows to $150 is a WARN however large the ratio.
+ */
+export function spikeLevel(value: number, base: number, c: ChecksConfig["spike"]): LevelValue {
   const ratio = base > 0 ? value / base : null;
-  if ((ratio != null && ratio >= c.critical_factor) || value - base >= c.critical_over) return Level.CRITICAL;
-  if (ratio != null && ratio >= c.urgent_factor) return Level.URGENT;
+  const over = value - base;
+  if (over >= c.critical_over) return Level.CRITICAL;
+  if (ratio != null && ratio >= c.critical_factor && over >= c.critical_floor) return Level.CRITICAL;
+  if (ratio != null && ratio >= c.urgent_factor && over >= c.urgent_floor) return Level.URGENT;
   return Level.WARN;
 }
 

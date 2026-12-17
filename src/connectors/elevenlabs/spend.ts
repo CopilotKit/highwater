@@ -1,5 +1,6 @@
 import { errorFields } from "../../errors.ts";
-import { addMonths, isoDay, monthStart } from "../../time.ts";
+import { addDays, addMonths, isoDay, monthEnd, monthStart } from "../../time.ts";
+import { overDays } from "../allocate.ts";
 import { derived, fact, FactRows } from "../facts.ts";
 import { viaRaw } from "../raw.ts";
 import type { CollectContext, CollectOutput, DeriveContext, FactInput, FetchOutput, RawRecord } from "../types.ts";
@@ -38,13 +39,21 @@ interface Snapshot {
   period: number | null;
 }
 
-/** The day a snapshot's billing period began: its reset time less one refresh period. null when it has no reset time. */
+/**
+ * The day a snapshot's billing period began: its reset time less one refresh period, the day of the month kept (clamped
+ * to the month's last day). null when it has no reset time.
+ */
 function periodStart(s: Snapshot): string | null {
-  return s.read.resetAt ? addMonths(isoDay(s.read.resetAt), -periodMonths(s.read.refreshPeriod)) : null;
+  const r = s.read.resetAt;
+  if (!r) return null;
+  const first = addMonths(isoDay(r), -periodMonths(s.read.refreshPeriod));
+  const day = Math.min(r.getUTCDate(), Number(monthEnd(first).slice(8, 10)));
+  return `${first.slice(0, 8)}${String(day).padStart(2, "0")}`;
 }
 
 /**
- * Snapshots -> the overage (and credits) added each day in the window. A day's first snapshot of a period that began
+ * Snapshots -> the overage (and credits) added each day in the window. A snapshot's rise covers the days since the one
+ * before it (or since its period began), spread over them by time. A day's first snapshot of a period that began
  * on or after the first stored day (the 1st of the window's month: what the core loads) counts its whole overage. A
  * snapshot whose earlier days of the same period cannot be seen is counted unreadable: no fact, and nothing stored is
  * zeroed, so it is never a lump of the whole period. A counter that went down within a period is unreadable too.
@@ -68,19 +77,27 @@ export function toElevenLabsFacts(records: RawRecord[], service: string, window:
     if (overage == null) return;
     let usd: number;
     let credits: number;
+    // The first day the rise covers: the day after the snapshot before it, or the period's first day.
+    let since: string;
     if (prev && prev.period === s.period) {
       usd = overage - (prev.read.overage ?? 0);
       credits = s.read.creditsUsed - prev.read.creditsUsed;
       if (usd < -1e-9) return rows.unreadable();
+      since = addDays(prev.day, 1);
     } else {
       const start = periodStart(s);
       // A new period (the snapshot before it is another period), or the first of one that began where we can see.
       if (!prev && (start == null || start < loadedFrom)) return rows.unreadable();
       usd = overage;
       credits = s.read.creditsUsed;
+      since = start != null && start <= date && (!prev || start > prev.day) ? start : date;
     }
     if (Math.abs(usd) <= 1e-9) return;
-    rows.push(fact({ service, date, path: [OVERAGE], net: usd, currency: s.read.currency, quantity: credits, unit: "Credits" }));
+    // Days not read are covered by the next snapshot's rise: spread over them by time (allocate.overDays).
+    for (const d of overDays(usd, `${since}T00:00:00.000Z`, `${addDays(date, 1)}T00:00:00.000Z`)) {
+      if (d.day < window.from || d.day > window.to) continue;
+      rows.push(fact({ service, date: d.day, path: [OVERAGE], net: d.amount, currency: s.read.currency, quantity: credits * d.share, unit: "Credits" }));
+    }
   });
   return rows.result();
 }

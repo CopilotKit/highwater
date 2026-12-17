@@ -36,6 +36,11 @@ export const elevenlabs: Connector<ElevenLabsOptions> = {
     // https://elevenlabs.io/docs/api-reference/user/subscription/get : the subscription as it is now; no history to read.
     history: historyCap("the subscription endpoint serves only the current state: each read stores today's snapshot", 0),
     lookback: { days: 1 },
+    // A snapshot's rise covers the days since the one before it (or since its period began): every derive rebooks the
+    // last month and a day from the stored snapshots, so none of those days is left out.
+    rederiveDays: 32,
+    // A rise spread over the days it covers (1): rebuild the stored history once, from the stored snapshots.
+    deriveVersion: 1,
     onePerType: true,
   },
   options: optionsSchema as Connector<ElevenLabsOptions>["options"],

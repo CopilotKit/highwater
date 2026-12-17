@@ -7,7 +7,8 @@ import { neonFacts, type NeonUsage } from "../src/connectors/neon/index.ts";
 import { expoFacts, type ExpoPeriod } from "../src/connectors/expo/index.ts";
 import { cloudflareFacts, type CloudflareInvoice, type CloudflareSubscription } from "../src/connectors/cloudflare/index.ts";
 import { vercelFacts, type VercelCharge } from "../src/connectors/vercel/index.ts";
-import type { FactInput } from "../src/connectors/types.ts";
+import { toElevenLabsFacts } from "../src/connectors/elevenlabs/spend.ts";
+import type { FactInput, RawRecord } from "../src/connectors/types.ts";
 import { fixture } from "./helpers.ts";
 
 /**
@@ -219,5 +220,30 @@ describe("vercel: a FOCUS charge whose charge period is longer than a day", () =
         assert.ok(Math.abs(s.reduce((t, f) => t + (f.quantity ?? 0), 0) - 3) < 1e-9);
         // A one-day row stays on its day.
         assert.deepEqual(r.facts.filter((f) => f.path[2].id === "sku_cpu").map((f) => [f.date, f.net]), [["2026-11-05", 2]]);
+    });
+});
+
+describe("elevenlabs: the period's overage so far, read once a day", () => {
+    // GET /v1/user/subscription, the fields the derive reads: the period-to-date overage (USD), credits used, and the
+    // period's reset time. One snapshot a day; Dec 9 was not read.
+    const unix = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+    const snap = (day: string, overage: string, credits: number, reset: string): RawRecord => ({
+        kind: "elevenlabs.subscription",
+        key: day,
+        day,
+        payload: { tier: "pro", character_count: credits, character_limit: 100_000, current_overage: { amount: overage, currency: "usd" }, next_character_count_reset_unix: unix(reset), character_refresh_period: "monthly_period", currency: "usd", status: "active" },
+    });
+
+    it("a rise over days not read is spread over them, not booked on the next day read", () => {
+        const records = [snap("2026-12-08", "20.00", 118_000, "2026-12-11T00:00:00Z"), snap("2026-12-10", "25.00", 122_000, "2026-12-11T00:00:00Z")];
+        const r = toElevenLabsFacts(records, "elevenlabs", { from: "2026-12-09", to: "2026-12-10" });
+        assert.deepEqual(r.facts.map((f) => [f.date, f.net]).sort(), [["2026-12-09", 2.5], ["2026-12-10", 2.5]]);
+    });
+
+    it("a new period's first snapshot is spread over the period's days so far", () => {
+        // The period began Dec 11 (reset Jan 11, a month on); the first snapshot of it is Dec 12's.
+        const records = [snap("2026-12-10", "25.00", 122_000, "2026-12-11T00:00:00Z"), snap("2026-12-12", "3.00", 2_400, "2027-01-11T00:00:00Z")];
+        const r = toElevenLabsFacts(records, "elevenlabs", { from: "2026-12-11", to: "2026-12-12" });
+        assert.deepEqual(r.facts.map((f) => [f.date, f.net]).sort(), [["2026-12-11", 1.5], ["2026-12-12", 1.5]]);
     });
 });

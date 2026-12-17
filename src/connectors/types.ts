@@ -146,6 +146,12 @@ export interface ReadGap {
   to: string;
   what: string;
   error: string;
+  /**
+   * The read went past this span and reading it again later is enough (one project's query that fails): the days after
+   * it are still marked read, and the run retries the span on later runs with a growing wait (spend/run.ts). Without
+   * it, nothing from the gap's first day on is marked read, so the next run reads from there (the rate limit, the cap).
+   */
+  retry?: boolean;
 }
 
 /** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */

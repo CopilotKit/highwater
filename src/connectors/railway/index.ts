@@ -415,7 +415,7 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         firstError ??= err;
         const error = safeError(err);
         ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: what was stored for it stays, and the next run reads this span again" });
-        gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error });
+        gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error, retry: true });
       }
     });
     for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);

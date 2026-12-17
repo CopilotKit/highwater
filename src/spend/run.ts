@@ -23,7 +23,7 @@ import {
 import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
 import { rawPair } from "../connectors/raw.ts";
 import { errorDetail, errorFields, safeError } from "../errors.ts";
-import { loadCoverage, writeRaw } from "../raw-store.ts";
+import { loadCoverage, mergeRanges, writeRaw } from "../raw-store.ts";
 import type { NotionApi } from "../notion-http.ts";
 import { rewritePage, updateServiceRow, upsertAlerts } from "../outputs/notion.ts";
 import { digestChartSvg, readDigestChart, renderPng } from "../outputs/chart.ts";
@@ -89,6 +89,48 @@ export interface SourceResult {
 const GAPS_SHOWN = 3;
 
 /** A read's gaps as one line: "<what> <from>..<to>: <error>", joined by "; ", at most GAPS_SHOWN, then "+N more". */
+/** A span to read again (ReadGap.retry): `gap-retry#<connector>#<from>#<to>#<tries>#<next try, ISO>#<what>`. */
+interface GapRetry {
+  name: string;
+  from: string;
+  to: string;
+  tries: number;
+  next: string;
+  what: string;
+}
+const gapRetryPrefix = (id: string) => `gap-retry#${id}#`;
+/** The wait before a retry: 6 hours after the first failure, doubling, at most 7 days. */
+export const gapRetryWaitMs = (tries: number) => Math.min(6 * HOUR_MS * 2 ** (tries - 1), 7 * DAY_MS);
+
+async function loadGapRetries(db: CollectOptions["db"], id: string): Promise<GapRetry[]> {
+  return (await markerNames(db, gapRetryPrefix(id))).flatMap((name) => {
+    const [from, to, tries, next, ...what] = name.slice(gapRetryPrefix(id).length).split("#");
+    return from && to && next ? [{ name, from, to, tries: Number(tries) || 1, next, what: what.join("#") }] : [];
+  });
+}
+
+/**
+ * After a read: each retry gap is remembered (or its tries counted up, with the next try further off), and a remembered
+ * span that this read covered without the same gap is done. Returns the spans still waiting, as gaps to show.
+ */
+async function updateGapRetries(o: CollectOptions, id: string, pending: GapRetry[], read: { from: string; to: string }[], gaps: ReadGap[]): Promise<ReadGap[]> {
+  const failed = gaps.filter((g) => g.retry);
+  const same = (r: GapRetry, g: ReadGap) => r.from === g.from && r.to === g.to && r.what === g.what;
+  const waiting: ReadGap[] = [];
+  for (const r of pending) {
+    const reread = read.some((x) => x.from <= r.from && x.to >= r.to);
+    if (reread || failed.some((g) => same(r, g))) await deleteMarkers(o.db, r.name);
+    else waiting.push({ from: r.from, to: r.to, what: r.what, error: `failed ${r.tries} time(s); next try after ${r.next}`, retry: true });
+  }
+  for (const g of failed) {
+    const tries = (pending.find((r) => same(r, g))?.tries ?? 0) + 1;
+    const next = new Date(o.now.getTime() + gapRetryWaitMs(tries)).toISOString();
+    await putMarker(o.db, `${gapRetryPrefix(id)}${g.from}#${g.to}#${tries}#${next}#${g.what}`);
+    o.log({ event: "gap_retry_scheduled", connector: id, from: g.from, to: g.to, what: g.what, tries, next });
+  }
+  return waiting;
+}
+
 export function gapText(gaps: ReadGap[]): string | null {
   if (!gaps.length) return null;
   const shown = gaps.slice(0, GAPS_SHOWN).map((g) => `${g.what} ${g.from}..${g.to}: ${g.error}`);
@@ -154,6 +196,14 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       refetchFrom: o.refetch?.includes(k.id) ? o.refetchFrom : undefined,
       history: k.connector.describe.history,
     });
+    // Spans that failed before (ReadGap.retry) and are due again are read too, whatever the high-water mark.
+    const retries = await loadGapRetries(o.db, k.id);
+    const nowIso = o.now.toISOString();
+    const dueRetries = retries.filter((r) => r.next <= nowIso && !plan.ranges.some((x) => x.from <= r.from && x.to >= r.to));
+    if (dueRetries.length) {
+      plan.ranges = mergeRanges([...plan.ranges, ...dueRetries.map((r) => ({ from: r.from, to: r.to }))]);
+      o.log({ event: "gap_retry_due", connector: k.id, spans: dueRetries.map((r) => ({ from: r.from, to: r.to, what: r.what, tries: r.tries })) });
+    }
     o.log({ event: "fetch_planned", connector: k.id, mode: plan.mode, hwm: plan.hwm, lookback: lookbackOf(k.connector.describe), ranges: plan.ranges, raw_store: pair.native ? "records" : "output" });
     if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.history.days, reason: "the vendor serves no days before history_from" });
     const started = Date.now();
@@ -179,7 +229,8 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
         const read = f.covered ? { from: f.covered.from < range.from ? f.covered.from : range.from, to: f.covered.to < range.to ? f.covered.to : range.to } : range;
         for (const g of f.gaps ?? []) {
           gaps.push(g);
-          if (gapFrom == null || g.from < gapFrom) gapFrom = g.from;
+          // A retry gap does not hold the read back: the run reads that span again later (updateGapRetries).
+          if (!g.retry && (gapFrom == null || g.from < gapFrom)) gapFrom = g.from;
         }
         const covered = read.to < read.from ? null : gapFrom == null || gapFrom > read.to ? read : gapFrom > read.from ? { from: read.from, to: addDays(gapFrom, -1) } : null;
         // Rows the vendor sent that could not be stored, or a gap: nothing stored for those days is removed.
@@ -193,6 +244,9 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       // removes no stored record (no kind is complete), so its facts are rebuilt from the records stored for it. Zeroing then
       // removes only facts whose records were replaced (an open Railway day read again per environment).
       const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
+      // Spans waiting for their next try stay visible as gaps until a read covers them cleanly.
+      const waiting = await updateGapRetries(o, k.id, retries, chunks, gaps);
+      gaps.push(...waiting);
       const gapLine = gapText(gaps);
       await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null, gapLine);
       if (gapLine) o.log({ event: "source_read_gaps", connector: k.id, gaps: gaps.length, from: gapFrom, detail: gapLine, reason: "parts of the read failed; the rest is stored, and the next run reads from the first gap again" });

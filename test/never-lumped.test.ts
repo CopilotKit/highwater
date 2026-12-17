@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { railwayFacts, type RailwayInvoice, type RailwayOptions } from "../src/connectors/railway/index.ts";
 import { dailyFacts, monthlyFacts, type CostRow } from "../src/connectors/datadog/index.ts";
 import { toPlanFacts, type DepotOptions } from "../src/connectors/depot/index.ts";
+import { neonFacts, type NeonUsage } from "../src/connectors/neon/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
 import { fixture } from "./helpers.ts";
 
@@ -104,5 +105,31 @@ describe("depot: the plan's monthly fee", () => {
         const b = plan(toPlanFacts(days, o, "2026-11-10", "2026-11-30").facts);
         assert.equal(total([...a, ...b]), 200);
         assert.ok(total(b) > 0);
+    });
+});
+
+describe("neon: a month older than the daily range (monthly granularity)", () => {
+    // consumption_history monthly: one timeframe per month, starting on its 1st; daily: one per UTC day, the last 60.
+    const m = (start: string, granularity: NeonUsage["granularity"], cuSeconds: number): NeonUsage => ({ granularity, project_id: "p-ana", plan: "scale", period: "2026-09-01T00:00:00Z", start, metrics: [{ metric_name: "compute_unit_seconds", value: cuSeconds }] });
+    const N = { service: "neon", prices: {}, included: {} };
+    const names = new Map([["p-ana", "analytics"]]);
+
+    it("is spread over the month's days, not booked on its 1st", () => {
+        // September: 100 CU-hours at $0.222.
+        const r = neonFacts([], [m("2026-09-01", "monthly", 360_000)], names, N, "2026-09-01", "2026-09-30");
+        assert.equal(total(r.facts), 22.2);
+        assert.equal(byDay(r.facts).size, 30);
+        assert.ok(biggestDay(r.facts) < 0.05, `one day holds ${Math.round(biggestDay(r.facts) * 100)}% of the month`);
+    });
+
+    it("the month the daily range starts in: its days before the range share the rest of the month's total", () => {
+        // October: 100 CU-hours for the month; Oct 14 to Oct 31 read day by day (10 CU-hours each day read here: 2 days).
+        const daily = [m("2026-10-14", "daily", 36_000), m("2026-10-15", "daily", 36_000)];
+        const r = neonFacts(daily, [m("2026-10-01", "monthly", 360_000)], names, N, "2026-10-01", "2026-10-31");
+        assert.equal(total(r.facts), 22.2);
+        const before = r.facts.filter((f) => f.date < "2026-10-14");
+        assert.equal(byDay(before).size, 13);
+        assert.equal(total(before), 17.76);
+        assert.ok(biggestDay(before) < 0.1, `one day holds ${Math.round(biggestDay(before) * 100)}% of Oct 1 to Oct 13`);
     });
 });

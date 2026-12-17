@@ -1,6 +1,7 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { addDays, addMonths, isoDay, monthEnd, monthStart, tieredSpans } from "../../time.ts";
+import { overDays } from "../allocate.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { readSpans } from "../read-loop.ts";
@@ -16,8 +17,8 @@ import { vendorHistory } from "../history.ts";
  * The API reports quantities, not dollars: each metric is priced here at the plan's list price (the period's plan:
  * launch or scale), with each project's included public transfer (500 GB a month) taken off first. Line items:
  * project > metric (compute, root and child branch storage, instant restore, snapshots, network transfer, extra branches).
- * A month older than the daily range is one amount on its 1st; the month the daily range starts in gets its days, and
- * the rest of its monthly total (the days before the range) on its 1st.
+ * A month older than the daily range is its monthly total spread over its days by time; the month the daily range
+ * starts in gets its days, and the rest of its monthly total spread over the days before the range.
  */
 const SOURCE = "neon";
 const DEFAULT_SERVICE = "neon";
@@ -205,7 +206,7 @@ export async function fetchNeon(ctx: CollectContext<NeonOptions>): Promise<Fetch
   });
 }
 
-/** Priced quantities: one fact per day (or month's 1st) per project and metric. */
+/** Priced quantities: one fact per day per project and metric (a monthly total spread over its days). */
 export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<string, string>, o: Pick<NeonOptions, "service" | "prices" | "included">, from: string, to: string): { facts: FactInput[]; unreadable: number; unpriced: string[] } {
   const b = new FactRows(null);
   const unpriced = new Set<string>();
@@ -227,14 +228,18 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
     return m;
   };
   const dailyByMonth = new Map<string, Map<string, number>>();
+  // The first day each month's daily rows start on (per project and plan): its monthly total's rest is the days before.
+  const dailyFirst = new Map<string, string>();
   for (const u of daily) {
     const k = `${monthStart(usageDay(u))}|${u.project_id}|${u.plan}`;
     const acc = dailyByMonth.get(k) ?? new Map<string, number>();
     for (const [metric, q] of qty(u)) acc.set(metric, (acc.get(metric) ?? 0) + q);
     dailyByMonth.set(k, acc);
+    if (!dailyFirst.has(k) || usageDay(u) < dailyFirst.get(k)!) dailyFirst.set(k, usageDay(u));
   }
   const used = new Map<string, number>();
-  const push = (day: string, project: string, plan: string, metric: string, q: number) => {
+  /** `q` used on `day`, or (with `until`) over the days [day, until): its dollars spread over them by time. */
+  const push = (day: string, project: string, plan: string, metric: string, q: number, until?: string) => {
     if (Math.abs(q) < 1e-12) return;
     const key = `${monthStart(day)}|${project}|${metric}`;
     const free = included[metric] ?? 0;
@@ -242,17 +247,22 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
     used.set(key, before + q);
     const billable = Math.max(0, before + q - free) - Math.max(0, before - free);
     const price = priceOf(plan, metric);
-    if (price == null || day < from || day > to) return;
+    if (price == null) return;
     const usd = billable * price;
     const def = METRICS[metric];
     const path: ContributorRef[] = [
       { kind: "project", id: project, name: names.get(project) ?? project },
       { kind: "sku", id: metric, name: def.name },
     ];
-    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: usd, quantity: q, unit: def.unit }));
+    const parts = until && until > addDays(day, 1) ? overDays(usd, `${day}T00:00:00.000Z`, `${until}T00:00:00.000Z`) : [{ day, amount: usd, share: 1 }];
+    for (const x of parts) {
+      if (x.day < from || x.day > to) continue;
+      b.add(pathKey(x.day, path), fact({ service: o.service, date: x.day, path, net: x.amount, quantity: q * x.share, unit: def.unit }));
+    }
   };
-  // A month's total per project and plan (summed over the periods that report it) first, on its 1st, less the days of
-  // that plan the daily rows have; then the days in order.
+  // A month's total per project and plan (summed over the periods that report it) first, less the days of that plan
+  // the daily rows have, spread over the month's days before them (allocate.overDays: the API gives no day within the
+  // month); then the days in order.
   const months = new Map<string, { day: string; project: string; plan: string; q: Map<string, number> }>();
   for (const u of monthly) {
     const k = `${usageDay(u)}|${u.project_id}|${u.plan}`;
@@ -262,7 +272,8 @@ export function neonFacts(daily: NeonUsage[], monthly: NeonUsage[], names: Map<s
   }
   for (const [k, m] of [...months].sort(([x], [y]) => x.localeCompare(y))) {
     const days = dailyByMonth.get(k);
-    for (const [metric, q] of m.q) push(m.day, m.project, m.plan, metric, q - (days?.get(metric) ?? 0));
+    const until = dailyFirst.get(k) ?? addMonths(monthStart(m.day), 1);
+    for (const [metric, q] of m.q) push(m.day, m.project, m.plan, metric, q - (days?.get(metric) ?? 0), until);
   }
   for (const u of [...daily].sort((a, b) => usageDay(a).localeCompare(usageDay(b)) || a.project_id.localeCompare(b.project_id))) {
     for (const [metric, q] of qty(u)) push(usageDay(u), u.project_id, u.plan, metric, q);
@@ -315,6 +326,8 @@ export const neon: Connector<NeonOptions> = {
     rereadDays: 2,
     // Usage updates about every 15 minutes; a day is final the day after.
     lookback: { days: 2 },
+    // A monthly total spread over its days (1): rebuild the stored history once, from the raw store.
+    deriveVersion: 1,
     // https://api-docs.neon.tech/reference/getconsumptionhistoryperprojectv2 : monthly granularity reaches back to the
     // 1st of the month 11 months ago; the connector clips to it.
     history: vendorHistory(365),

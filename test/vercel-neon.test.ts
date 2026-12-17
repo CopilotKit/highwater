@@ -5,7 +5,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import { neon, type NeonOptions } from "../src/connectors/neon/index.ts";
-import type { CollectContext } from "../src/connectors/types.ts";
+import type { CollectContext, FactInput } from "../src/connectors/types.ts";
 import { vercel, type VercelOptions } from "../src/connectors/vercel/index.ts";
 import { connect, loadFacts, loadServices, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
@@ -145,10 +145,18 @@ describe("neon consumption connector", () => {
     );
     assert.ok(usageCalls[1].get("metrics")!.split(",").includes("compute_unit_seconds"));
     assert.equal(calls[0].headers.Authorization, "Bearer neon-placeholder");
-    assert.deepEqual(out.facts.map(line).sort(), [
-      "2026-09-01 usage project:analytics > sku:Compute net 1.060 list 1.060 qty 10",
-      // October's 20 CU-hours, less the 1 read day by day (Oct 14): 19 on the 1st.
-      "2026-10-01 usage project:analytics > sku:Compute net 2.014 list 2.014 qty 19",
+    // September's 10 CU-hours ($1.06) are spread over its 30 days; October's 20, less the 1 read day by day (Oct 14),
+    // over Oct 1 to Oct 13 (19 CU-hours, $2.01 in whole cents).
+    const sum = (pick: (f: FactInput) => boolean) => Math.round(out.facts.filter(pick).reduce((t, f) => t + f.net, 0) * 100) / 100;
+    const sept = out.facts.filter((f) => f.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.equal(sum((f) => f.date.startsWith("2026-09")), 1.06);
+    assert.ok(Math.abs(sept.reduce((t, f) => t + (f.quantity ?? 0), 0) - 10) < 1e-9);
+    const early = out.facts.filter((f) => f.date >= "2026-10-01" && f.date < "2026-10-14");
+    assert.equal(early.length, 13);
+    assert.equal(sum((f) => f.date >= "2026-10-01" && f.date < "2026-10-14"), 2.01);
+    assert.ok(Math.abs(early.reduce((t, f) => t + (f.quantity ?? 0), 0) - 19) < 1e-9);
+    assert.deepEqual(out.facts.filter((f) => f.date >= "2026-10-14").map(line).sort(), [
       "2026-10-14 usage project:analytics > sku:Compute net 0.106 list 0.106 qty 1",
       "2026-11-01 usage project:analytics > sku:Storage (root branches) net 3.500 list 3.500 qty 10",
       // 500 GB of public transfer a month are included per project: 400 + 200 bills 100 GB on the 2nd.
@@ -176,8 +184,12 @@ describe("neon consumption connector", () => {
     // The raw store keeps one record per (kind, key): the four rows need four keys.
     assert.equal(new Set(f.records.filter((r) => r.kind === "neon.usage").map((r) => r.key)).size, 4);
     const out = neon.derive!(f.records, { id: "neon", options: N_OPTIONS, window: { from: "2026-09-01", to: "2026-12-12", backfill: false }, now: new Date(NEON_NOW), log: () => {} });
-    // Each plan priced at its own rate, then one fact per day and line item: Sep 10 x $0.106 + 1 x $0.222; Nov 3 $0.106 + $0.222.
-    assert.deepEqual(out.facts.map((f2) => `${f2.date} ${f2.net.toFixed(3)}`).sort(), ["2026-09-01 1.282", "2026-11-03 0.328"]);
+    // Each plan priced at its own rate, then one fact per day and line item: Sep 10 x $0.106 + 1 x $0.222 over its 30
+    // days; Nov 3 $0.106 + $0.222.
+    const sept = out.facts.filter((f2) => f2.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.equal(Math.round(sept.reduce((t, f2) => t + f2.net, 0) * 100), 128);
+    assert.deepEqual(out.facts.filter((f2) => f2.date >= "2026-10-01").map((f2) => `${f2.date} ${f2.net.toFixed(3)}`), ["2026-11-03 0.328"]);
   });
 
   it("a timeframe repeated in the next billing period (a remainder of extra branches) is added, once per period, never overwritten", async () => {
@@ -189,8 +201,13 @@ describe("neon consumption connector", () => {
     const f = await neon.fetch!(ctx(N_OPTIONS, { api_key_env: "k" }, fakeVendors([], body), [], "2026-09-01", "2026-12-12", NEON_NOW));
     assert.equal(new Set(f.records.filter((r) => r.kind === "neon.usage").map((r) => r.key)).size, 4);
     const out = neon.derive!(f.records, { id: "neon", options: N_OPTIONS, window: { from: "2026-09-01", to: "2026-12-12", backfill: false }, now: new Date(NEON_NOW), log: () => {} });
-    // One fact per day and line item (the database keeps one): 2 branch-months of $1.50; 2 CU-hours of $0.222.
-    assert.deepEqual(out.facts.map((x) => `${x.date} ${x.path[1].id} ${x.net.toFixed(3)} ${x.quantity}`).sort(), ["2026-09-01 extra_branches_month 3.000 1488", "2026-11-30 compute_unit_seconds 0.444 2"]);
+    // One fact per day and line item (the database keeps one): 2 branch-months of $1.50, over September's days; 2
+    // CU-hours of $0.222.
+    const sept = out.facts.filter((x) => x.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.ok(sept.every((x) => x.path[1].id === "extra_branches_month" && x.net === 0.1));
+    assert.ok(Math.abs(sept.reduce((t, x) => t + (x.quantity ?? 0), 0) - 1488) < 1e-9);
+    assert.deepEqual(out.facts.filter((x) => x.date >= "2026-10-01").map((x) => `${x.date} ${x.path[1].id} ${x.net.toFixed(3)} ${x.quantity}`), ["2026-11-30 compute_unit_seconds 0.444 2"]);
   });
 
   it("an incremental window inside the daily range makes one daily call and no monthly call", async () => {

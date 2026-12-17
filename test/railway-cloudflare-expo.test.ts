@@ -137,8 +137,9 @@ describe("railway usage connector", () => {
     assert.ok(calls.every((c) => !/mutation/i.test(String(c.body?.query))));
     assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web", "p-web"]);
     assert.deepEqual(out.facts.map(line).sort(), [
-      "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 163.54 list 163.54",
-      "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 20.00 list 20.00",
+      // The flat lines are spread over their invoice's period (Oct 13 23:09 to Nov 13 23:09 UTC): Nov 13 holds its share.
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 5.09 list 5.09",
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 0.62 list 0.62",
       // Nov 13 is read in two parts (the fake answers each with a whole day's usage). The part before 23:09 UTC is the
       // closed period's (Oct 13 to Nov 13): its usage dollars, the $2,000 total less the $183.54 of flat lines, are split
       // over it. The part after is the open period's, with no current figure: at the rates ($31.25).
@@ -151,7 +152,7 @@ describe("railway usage connector", () => {
     assert.equal(out.unreadable, 0);
     assert.ok(logs.some((l) => l.event === "railway_meta_read" && l.projects === 2 && l.invoices === 2));
     assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.projects === 2 && l.deleted_projects === 1));
-    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 2031.25 && l.estimated === 31.25));
+    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 1853.42 && l.estimated === 31.25));
   });
 
 it("checks an invoice's metered lines against the priced usage only when every day of its period was read day by day", () => {

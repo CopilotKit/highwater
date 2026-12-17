@@ -82,9 +82,10 @@ describe("railway dollars come from Railway", () => {
         // The split moves with the price-weighted usage share, the total does not.
         const cpu = (r: typeof list) => usd(r.facts, (f) => f.basis === "usage" && f.path.at(-1)?.id === "CPU_USAGE");
         assert.ok(cpu(cheap) > cpu(list));
-        // The plan line stays as billed, on the period's last day.
-        const end = await railway.collect!(ctx(R, railwayFake(), "2026-12-13", "2026-12-13", "2026-12-16T20:00:00Z"));
-        assert.equal(usd(end.facts, (f) => f.basis === "invoice"), 20);
+        // The plan line is billed whole, spread over its period's days (Nov 13 23:09 to Dec 13 23:09 UTC).
+        const end = await railway.collect!(ctx(R, railwayFake(), "2026-11-13", "2026-12-13", "2026-12-16T20:00:00Z"));
+        assert.equal(usd(end.facts, (f) => f.path.at(-1)?.id === "prod_plan"), 20);
+        assert.ok(usd(end.facts, (f) => f.path.at(-1)?.id === "prod_plan" && f.date === "2026-12-13") < 1);
     });
 
     it("older usage is read per billing period, so each invoice splits only its own period's usage", async () => {
@@ -152,8 +153,8 @@ describe("railway dollars come from Railway", () => {
         // The open period's $200 goes over its days so far (Dec 13 23:09 to the end of today).
         const open = usd(r.facts, (f) => f.path.at(-1)?.id === "usage-current" && f.date >= "2026-12-13");
         assert.equal(open, 200);
-        // December: its share of the closed invoice, the plan line, and the open period so far.
-        assert.ok(Math.abs(usd(r.facts, (f) => f.date >= "2026-12-01") - (inDecember + 20 + 200)) < 0.1);
+        // December: its share of the closed invoice and of its plan line, and the open period so far.
+        assert.ok(Math.abs(usd(r.facts, (f) => f.date >= "2026-12-01") - (inDecember + 20 * (inDecember / 1_480) + 200)) < 0.1);
     });
 
     it("a period read as one span ends its spread at the period's end, not at midnight before it", () => {

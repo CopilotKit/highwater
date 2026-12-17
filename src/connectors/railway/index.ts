@@ -607,16 +607,21 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     ];
     b.each(overDays(p.usd, p.from, until), (x) => x.day, (x, day) => b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: x.amount, ...(closed ? { basis: "invoice" as const } : {}) })));
   }
-  // A prepayment pays a later invoice: a payment, not spend.
-  b.each(invoices.filter((i) => !i.spendCommitmentPrepayment && !/^(draft|void)$/i.test(i.status ?? "")), (i) => i.periodEnd?.slice(0, 10), (inv, day) => {
-    for (const item of inv.items.filter(isFlat)) {
-      const name = o.invoice_items[item.productId] ?? item.productId;
-      const path: ContributorRef[] = [
-        { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
-        { kind: "sku", id: item.productId, name },
-      ];
-      b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: lineUsd(item), basis: "invoice" }));
-    }
+  // A prepayment pays a later invoice: a payment, not spend. Each flat line (the plan, a top-up) is spread over its
+  // invoice's period by time (allocate.overDays): it pays for the period, so no day of it holds it whole.
+  const flatParts = invoices
+    .filter((i) => !i.spendCommitmentPrepayment && !/^(draft|void)$/i.test(i.status ?? "") && isDay(i.periodEnd?.slice(0, 10)))
+    .flatMap((inv) => inv.items.filter(isFlat).flatMap((item) => {
+      const start = isDay(inv.periodStart?.slice(0, 10)) ? inv.periodStart : inv.periodEnd;
+      return overDays(lineUsd(item), start, inv.periodEnd).map((d) => ({ item, ...d }));
+    }));
+  b.each(flatParts, (x) => x.day, ({ item, amount }, day) => {
+    const name = o.invoice_items[item.productId] ?? item.productId;
+    const path: ContributorRef[] = [
+      { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
+      { kind: "sku", id: item.productId, name },
+    ];
+    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: amount, basis: "invoice" }));
   });
   return { ...b.result(nonZeroNet), unpriced: [...unpriced].sort(), estimated: Math.round(estimated * 100) / 100, unsplit };
 }
@@ -700,8 +705,8 @@ export const railway: Connector<RailwayOptions> = {
     // closed period's days take the invoice's dollars, and loads 40 days before them, so each period it books is whole.
     rederiveDays: 40,
     // Dollars from invoices and current usage (2); a period read whole, or with no usage read, spread over its own days
-    // (3): rebuild the stored history once, from the raw store.
-    deriveVersion: 3,
+    // (3); an invoice's flat lines spread over its period (4): rebuild the stored history once, from the raw store.
+    deriveVersion: 4,
     onePerType: true,
   },
   options: optionsSchema as Connector<RailwayOptions>["options"],

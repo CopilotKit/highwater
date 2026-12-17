@@ -5,7 +5,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import { neon, type NeonOptions } from "../src/connectors/neon/index.ts";
-import type { CollectContext } from "../src/connectors/types.ts";
+import type { CollectContext, FactInput } from "../src/connectors/types.ts";
 import { vercel, type VercelOptions } from "../src/connectors/vercel/index.ts";
 import { connect, loadFacts, loadServices, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
@@ -129,6 +129,45 @@ describe("vercel billing charges connector", () => {
   });
 });
 
+describe("vercel: charge rows stored before ChargePeriodEnd was kept", () => {
+  // The raw store as an earlier version left it: charge days back to Oct 1 (keys `day|project|sku`), none read with
+  // ChargePeriodEnd kept (no `vercel.period_read` marker). A read now covers Dec 15-17.
+  const storedDays = Array.from({ length: 78 }, (_, i) => isoDay(new Date(Date.parse("2026-10-01T00:00:00Z") + i * 86_400_000)));
+  const storedKeys = async (kind: string) => (kind === "vercel.charge" ? storedDays.map((d) => `${d}|team|sku_pro_seats`) : []);
+  // Billing charges answer: a month of seats (Nov 2 to Dec 2 Pacific) for any request that covers Nov 2.
+  const seats = { BilledCost: 60, EffectiveCost: 60, BillingCurrency: "USD", BillingPeriodStart: "2026-11-02T08:00:00.000Z", ChargePeriodStart: "2026-11-02T08:00:00.000Z", ChargePeriodEnd: "2026-12-02T08:00:00.000Z", ChargeCategory: "Purchase", ServiceName: "Pro Seats", x_ServiceCategory: "Subscription Licenses", SkuId: "sku_pro_seats", ConsumedQuantity: 3, ConsumedUnit: "Seats", Tags: {} };
+  const vendor = (calls: string[]): FetchLike => async (url) => {
+    const u = new URL(url);
+    calls.push(`${u.searchParams.get("from")?.slice(0, 10)}..${u.searchParams.get("to")?.slice(0, 10)}`);
+    const covers = u.searchParams.get("from")! <= seats.ChargePeriodStart && u.searchParams.get("to")! > seats.ChargePeriodStart;
+    return { ok: true, status: 200, json: async () => ({}), text: async () => (covers ? JSON.stringify(seats) + "\n" : "") };
+  };
+
+  it("are read again, newest first, a bounded number of weeks a read, so a recurring charge is stored with its period end", async () => {
+    const calls: string[] = [];
+    const logs: Json[] = [];
+    const c = { ...ctx(V_OPTIONS, { token_env: "t" }, vendor(calls), logs, "2026-12-15", "2026-12-17", "2026-12-17T20:00:00Z"), storedKeys };
+    const out = await vercel.fetch!(c);
+    // The window's week, then 8 earlier weeks, newest first.
+    assert.ok(calls.length > 1, `only the window was read: ${calls.join(", ")}`);
+    const rec = out.records.find((r) => r.kind === "vercel.charge" && r.key.startsWith("2026-11-02|"));
+    assert.ok(rec, "the Nov 2 seats row was read again");
+    assert.equal((rec!.payload as { rows: { ChargePeriodEnd?: string }[] }).rows[0].ChargePeriodEnd, "2026-12-02T08:00:00.000Z");
+  });
+
+  it("derive keeps the stored facts of days not read again yet (the rebuild waits for them), and spreads those read again", async () => {
+    const records = [
+      { kind: "vercel.charge", key: "2026-10-05|team|sku_pro_seats", day: "2026-10-05", payload: { rows: [{ ...seats, ChargePeriodStart: "2026-10-05T07:00:00.000Z", ChargePeriodEnd: undefined }] } },
+      { kind: "vercel.charge", key: "2026-11-02|team|sku_pro_seats", day: "2026-11-02", payload: { rows: [seats] } },
+      { kind: "vercel.period_read", key: "2026-11-02", day: "2026-11-02", payload: {} },
+    ];
+    const out = vercel.derive!(records, { id: "vercel", options: V_OPTIONS, window: { from: "2026-10-01", to: "2026-12-17", backfill: false }, now: new Date("2026-12-17T20:00:00Z"), log: () => {} });
+    assert.ok(out.keep?.some((k) => k.from <= "2026-10-05" && k.to >= "2026-10-05"), `Oct 5 not kept: ${JSON.stringify(out.keep)}`);
+    assert.ok(!out.keep?.some((k) => k.from <= "2026-11-02" && k.to >= "2026-11-02"));
+    assert.equal(new Set(out.facts.filter((f) => f.date >= "2026-11-02").map((f) => f.date)).size, 30);
+  });
+});
+
 describe("neon consumption connector", () => {
   it("reads days for the last 60 days and months before them, and prices each project's metrics at the period's plan", async () => {
     const calls: Call[] = [];
@@ -145,10 +184,18 @@ describe("neon consumption connector", () => {
     );
     assert.ok(usageCalls[1].get("metrics")!.split(",").includes("compute_unit_seconds"));
     assert.equal(calls[0].headers.Authorization, "Bearer neon-placeholder");
-    assert.deepEqual(out.facts.map(line).sort(), [
-      "2026-09-01 usage project:analytics > sku:Compute net 1.060 list 1.060 qty 10",
-      // October's 20 CU-hours, less the 1 read day by day (Oct 14): 19 on the 1st.
-      "2026-10-01 usage project:analytics > sku:Compute net 2.014 list 2.014 qty 19",
+    // September's 10 CU-hours ($1.06) are spread over its 30 days; October's 20, less the 1 read day by day (Oct 14),
+    // over Oct 1 to Oct 13 (19 CU-hours, $2.01 in whole cents).
+    const sum = (pick: (f: FactInput) => boolean) => Math.round(out.facts.filter(pick).reduce((t, f) => t + f.net, 0) * 100) / 100;
+    const sept = out.facts.filter((f) => f.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.equal(sum((f) => f.date.startsWith("2026-09")), 1.06);
+    assert.ok(Math.abs(sept.reduce((t, f) => t + (f.quantity ?? 0), 0) - 10) < 1e-9);
+    const early = out.facts.filter((f) => f.date >= "2026-10-01" && f.date < "2026-10-14");
+    assert.equal(early.length, 13);
+    assert.equal(sum((f) => f.date >= "2026-10-01" && f.date < "2026-10-14"), 2.01);
+    assert.ok(Math.abs(early.reduce((t, f) => t + (f.quantity ?? 0), 0) - 19) < 1e-9);
+    assert.deepEqual(out.facts.filter((f) => f.date >= "2026-10-14").map(line).sort(), [
       "2026-10-14 usage project:analytics > sku:Compute net 0.106 list 0.106 qty 1",
       "2026-11-01 usage project:analytics > sku:Storage (root branches) net 3.500 list 3.500 qty 10",
       // 500 GB of public transfer a month are included per project: 400 + 200 bills 100 GB on the 2nd.
@@ -176,8 +223,12 @@ describe("neon consumption connector", () => {
     // The raw store keeps one record per (kind, key): the four rows need four keys.
     assert.equal(new Set(f.records.filter((r) => r.kind === "neon.usage").map((r) => r.key)).size, 4);
     const out = neon.derive!(f.records, { id: "neon", options: N_OPTIONS, window: { from: "2026-09-01", to: "2026-12-12", backfill: false }, now: new Date(NEON_NOW), log: () => {} });
-    // Each plan priced at its own rate, then one fact per day and line item: Sep 10 x $0.106 + 1 x $0.222; Nov 3 $0.106 + $0.222.
-    assert.deepEqual(out.facts.map((f2) => `${f2.date} ${f2.net.toFixed(3)}`).sort(), ["2026-09-01 1.282", "2026-11-03 0.328"]);
+    // Each plan priced at its own rate, then one fact per day and line item: Sep 10 x $0.106 + 1 x $0.222 over its 30
+    // days; Nov 3 $0.106 + $0.222.
+    const sept = out.facts.filter((f2) => f2.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.equal(Math.round(sept.reduce((t, f2) => t + f2.net, 0) * 100), 128);
+    assert.deepEqual(out.facts.filter((f2) => f2.date >= "2026-10-01").map((f2) => `${f2.date} ${f2.net.toFixed(3)}`), ["2026-11-03 0.328"]);
   });
 
   it("a timeframe repeated in the next billing period (a remainder of extra branches) is added, once per period, never overwritten", async () => {
@@ -189,8 +240,13 @@ describe("neon consumption connector", () => {
     const f = await neon.fetch!(ctx(N_OPTIONS, { api_key_env: "k" }, fakeVendors([], body), [], "2026-09-01", "2026-12-12", NEON_NOW));
     assert.equal(new Set(f.records.filter((r) => r.kind === "neon.usage").map((r) => r.key)).size, 4);
     const out = neon.derive!(f.records, { id: "neon", options: N_OPTIONS, window: { from: "2026-09-01", to: "2026-12-12", backfill: false }, now: new Date(NEON_NOW), log: () => {} });
-    // One fact per day and line item (the database keeps one): 2 branch-months of $1.50; 2 CU-hours of $0.222.
-    assert.deepEqual(out.facts.map((x) => `${x.date} ${x.path[1].id} ${x.net.toFixed(3)} ${x.quantity}`).sort(), ["2026-09-01 extra_branches_month 3.000 1488", "2026-11-30 compute_unit_seconds 0.444 2"]);
+    // One fact per day and line item (the database keeps one): 2 branch-months of $1.50, over September's days; 2
+    // CU-hours of $0.222.
+    const sept = out.facts.filter((x) => x.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.ok(sept.every((x) => x.path[1].id === "extra_branches_month" && x.net === 0.1));
+    assert.ok(Math.abs(sept.reduce((t, x) => t + (x.quantity ?? 0), 0) - 1488) < 1e-9);
+    assert.deepEqual(out.facts.filter((x) => x.date >= "2026-10-01").map((x) => `${x.date} ${x.path[1].id} ${x.net.toFixed(3)} ${x.quantity}`), ["2026-11-30 compute_unit_seconds 0.444 2"]);
   });
 
   it("an incremental window inside the daily range makes one daily call and no monthly call", async () => {
@@ -256,7 +312,8 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     const raw = await db.query<{ connector: string; kind: string; n: string }>("select connector, kind, count(*) n from raw_record group by 1, 2 order by 1, 2");
     assert.deepEqual(
       raw.rows.filter((r) => r.connector !== "brex").map((r) => `${r.connector} ${r.kind} ${r.n}`),
-      ["neon neon.project 2", "neon neon.usage 4", "vercel vercel.charge 6"],
+      // One period_read mark per day of the read (each read with ChargePeriodEnd kept).
+      ["neon neon.project 2", "neon neon.usage 4", "vercel vercel.charge 6", "vercel vercel.period_read 42"],
     );
 
     const services = new Map((await loadServices(db)).map((x) => [x.id, x]));

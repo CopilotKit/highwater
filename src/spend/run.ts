@@ -23,6 +23,7 @@ import {
 } from "../db.ts";
 import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
 import { rawPair } from "../connectors/raw.ts";
+import { BUDGET_GAP, budgetGap, pastDeadline, readClock } from "../connectors/read-loop.ts";
 import { errorDetail, errorFields, safeError } from "../errors.ts";
 import { loadCoverage, mergeRanges, rawKeys, writeRaw } from "../raw-store.ts";
 import type { NotionApi } from "../notion-http.ts";
@@ -72,7 +73,16 @@ export interface CollectOptions {
    * (`digest_lines_failed`) and the digest goes without them.
    */
   digestLines?: () => Promise<string[]>;
+  /** Each connector's read time budget (ms, CollectContext.deadline). Default READ_BUDGET_MS. */
+  readBudgetMs?: number;
 }
+
+/**
+ * Each connector's read time budget: a read starts no span (and the collector no chunk) after it. What is read is
+ * stored and derived; the rest is a gap the next (hourly) run reads on from. A first Railway read of months took 12
+ * minutes, and the deploy check wants the whole collect done in 15: 4 minutes keeps a first collect well inside it.
+ */
+export const READ_BUDGET_MS = 4 * 60_000;
 
 export interface SourceResult {
   connector: string;
@@ -163,8 +173,10 @@ export interface CollectSummary {
   notion: "written" | "skipped" | "failed";
 }
 
-function due(k: ConnectorConfig, last: { lastOkAt: Date | null } | undefined, now: Date): boolean {
+function due(k: ConnectorConfig, last: { lastOkAt: Date | null; gaps?: string | null } | undefined, now: Date): boolean {
   if (!last?.lastOkAt) return true;
+  // The last read stopped at its time budget (its gap line starts with that gap): read on at the next collect.
+  if (last.gaps?.startsWith(BUDGET_GAP)) return true;
   return now.getTime() - last.lastOkAt.getTime() >= k.everyHours * HOUR_MS - 5 * 60_000;
 }
 
@@ -220,6 +232,7 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     o.log({ event: "fetch_planned", connector: k.id, mode: plan.mode, hwm: plan.hwm, lookback: lookbackOf(k.connector.describe), ranges: plan.ranges, raw_store: pair.native ? "records" : "output" });
     if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.history.days, reason: "the vendor serves no days before history_from" });
     const started = Date.now();
+    const deadline = readClock.now() + (o.readBudgetMs ?? READ_BUDGET_MS);
     let from = plan.ranges[0]?.from ?? today;
     // Shared by the ranges of this read only (CollectContext.readCache): cleared when the read ends, ok or not.
     const readCache = new Map<string, unknown>();
@@ -235,9 +248,17 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     let gapFrom: string | null = null;
     try {
       for (const range of chunks) {
+        // The time budget is used: the chunks left are not read (a gap; the next run reads on from the first of them).
+        if (stored && pastDeadline({ deadline, readCache })) {
+          const left = chunks.slice(chunks.indexOf(range));
+          gaps.push(budgetGap({ from: range.from, to: left[left.length - 1].to }));
+          if (gapFrom == null || range.from < gapFrom) gapFrom = range.from;
+          o.log({ event: "read_budget_stop", connector: k.id, from: range.from, to: left[left.length - 1].to, chunks: left.length, reason: "the read's time budget is used: these chunks are not read, and the next run reads on from them" });
+          break;
+        }
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
         const retrying = retries.filter((r) => r.next > nowIso).map((r) => ({ from: r.from, to: r.to }));
-        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => rawKeys(o.db, k.id, kind), retrying });
+        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => rawKeys(o.db, k.id, kind), retrying, deadline });
         // The connector's covered days: from earlier when it reads whole months, to earlier when its last days can still
         // change (they are not marked read, so the next run reads them again).
         const read = f.covered ? { from: f.covered.from < range.from ? f.covered.from : range.from, to: f.covered.to < range.to ? f.covered.to : range.to } : range;
@@ -262,7 +283,8 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       const waiting = await settleGapRetries(o, retries, chunks, gaps);
       const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
       gaps.push(...waiting, ...d.gaps);
-      const gapLine = gapText(gaps);
+      // A time-budget gap first, so the run's gap line says the read is not done (due: read on at the next collect).
+      const gapLine = gapText([...gaps.filter((g) => g.what === BUDGET_GAP), ...gaps.filter((g) => g.what !== BUDGET_GAP)]);
       await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null, gapLine);
       if (gapLine) o.log({ event: "source_read_gaps", connector: k.id, gaps: gaps.length, from: gapFrom, detail: gapLine, reason: "parts of the read failed; the rest is stored, and the next run reads from the first gap again" });
       o.log({ event: "source_read", connector: k.id, mode: plan.mode, from, to: today, ranges: plan.ranges.length, backfill: plan.mode !== "incremental", ...d.facts_written, held: d.held, held_removed: d.held_removed, paymentEvents: d.paymentEvents, cards: d.cards, unparsed: d.unparsed, unreadable: d.unreadable, ...(gaps.length ? { gaps: gaps.length } : {}), duration_ms: Date.now() - started });

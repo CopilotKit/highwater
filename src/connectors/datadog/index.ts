@@ -1,6 +1,7 @@
 import { envName, number, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { addDays, addMonths, isoDay, monthStart } from "../../time.ts";
+import { overDays } from "../allocate.ts";
 import { vendorClient } from "../client.ts";
 import { derived, fact as buildFact, FactRows } from "../facts.ts";
 import { AmountCounter } from "../money.ts";
@@ -16,7 +17,7 @@ import { vendorHistory } from "../history.ts";
  *       the current and previous month, one row per day holding the month-to-date cost per product and charge type;
  *       a day's cost is that running total minus the day before's (the 1st of a month: the total itself).
  *   GET /api/v2/usage/historical_cost?start_month&end_month   (end_month is exclusive)
- *       final cost of older months, one row per month; stored on the month's 1st as an invoice.
+ *       final cost of older months, one row per month; stored on the month's 1st, booked as an invoice spread over its days.
  * Line items: product (infra hosts, logs indexed, APM, synthetics...) > charge type (on demand, committed). The
  * "total" charge type is the sum of the others and is never stored. Datadog's cost has no sales tax; `tax_rate`
  * adds it per day so the totals match the card charges that pay the invoices.
@@ -96,35 +97,54 @@ function charges(row: CostRow, money: AmountCounter): Map<string, { path: Contri
 const fact = (service: string, date: string, basis: FactInput["basis"], path: ContributorRef[], usd: number, kind: FactInput["kind"] = "usage"): FactInput => buildFact({ service, date, kind, basis, path, net: usd });
 
 /**
- * Month-to-date running totals per day -> one fact per day and charge: the running total minus the day before's in
- * the same month. Only days in [from, to] are kept (earlier days of the month are read to take the difference).
+ * Month-to-date running totals per day -> one fact per day and charge: the running total minus the one before it in
+ * the same month, in whole cents (a remainder under a cent is carried to the next row). When days between two rows
+ * are missing (or the month's first row is after its 1st), the difference covers them all, so it is spread over them
+ * by time (allocate.overDays), never booked on the later row's day. Only days in [from, to] are kept (earlier days of
+ * the month are read to take the difference).
  */
 export function dailyFacts(rows: CostRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
   const b = new FactRows(null);
   const sorted = rows.map((r) => ({ r, day: rowDay(r) })).sort((x, y) => x.day.localeCompare(y.day));
   let month = "";
+  let last = "";
   let prior = new Map<string, number>();
   b.each(sorted, (x) => x.day, ({ r }, day) => {
     if (monthStart(day) !== month) {
       month = monthStart(day);
+      last = addDays(month, -1);
       prior = new Map();
     }
+    // The days this row's difference covers: the day after the month's row before it, through its own.
+    const since = addDays(last, 1);
+    last = day;
     for (const [k, c] of charges(r, b.money)) {
-      const usd = c.cost - (prior.get(k) ?? 0);
-      prior.set(k, c.cost);
-      if (day >= from && day <= to && Math.abs(usd) > 1e-9) b.push(fact(service, day, "usage", c.path, usd));
+      // Book the month to date in whole cents, less what is booked already: a remainder under a cent is carried to the
+      // next row, so the days add up to the month-to-date total to the cent and a small cost is never dropped.
+      const toDate = Math.round(c.cost * 100);
+      const usd = (toDate - (prior.get(k) ?? 0)) / 100;
+      prior.set(k, toDate);
+      if (Math.abs(usd) <= 1e-9) continue;
+      for (const d of overDays(usd, `${since}T00:00:00.000Z`, `${addDays(day, 1)}T00:00:00.000Z`)) if (d.day >= from && d.day <= to) b.push(fact(service, d.day, "usage", c.path, d.amount));
     }
   });
   return b.result();
 }
 
-/** Final monthly rows -> one invoice fact per charge on the month's 1st, for months whose 1st is in [from, to]. */
+/**
+ * Final monthly rows -> invoice facts per charge, each charge spread over its month's days by time (allocate.overDays:
+ * the API gives no day within the month), for the days in [from, to].
+ */
 export function monthlyFacts(rows: CostRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
   const b = new FactRows(null);
   b.each(rows, rowDay, (r, day) => {
     const first = monthStart(day);
-    if (first < from || first > to) return;
-    for (const c of charges(r, b.money).values()) if (Math.abs(c.cost) > 1e-9) b.push(fact(service, first, "invoice", c.path, c.cost));
+    const next = addMonths(first, 1);
+    if (next <= from || first > to) return;
+    for (const c of charges(r, b.money).values()) {
+      if (Math.abs(c.cost) <= 1e-9) continue;
+      for (const d of overDays(c.cost, `${first}T00:00:00.000Z`, `${next}T00:00:00.000Z`)) if (d.day >= from && d.day <= to) b.push(fact(service, d.day, "invoice", c.path, d.amount));
+    }
   });
   return b.result();
 }
@@ -201,7 +221,7 @@ export async function fetchDatadog(ctx: CollectContext<DatadogOptions>): Promise
 
 /**
  * Stored rows -> facts. A month with estimated rows is built day by day from them; a month with only a historical row
- * is one invoice on its 1st. Then the sales tax at today's `tax_rate`. No vendor call.
+ * is one invoice spread over its days. Then the sales tax at today's `tax_rate`. No vendor call.
  */
 export function deriveDatadog(records: RawRecord[], ctx: DeriveContext<DatadogOptions>): CollectOutput {
   const { from, to } = ctx.window;
@@ -249,6 +269,8 @@ export const datadog: Connector<DatadogOptions> = {
     history: vendorHistory(420),
     // Estimated cost is restated through the month; the previous month settles by mid-month (historical cost).
     lookback: { days: 3, monthClose: 15 },
+    // A month's final cost spread over its days (1): rebuild the stored history once, from the raw store.
+    deriveVersion: 1,
     onePerType: true,
     // A monthly bill in arrears (the month's cost plus tax), charged around the 10th of the next month. A month read
     // day by day stays as estimated, so its bill may differ from the estimate by a little.

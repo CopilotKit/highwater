@@ -3,6 +3,15 @@ import { describe, it } from "node:test";
 import { overDays, split } from "../src/connectors/allocate.ts";
 import { langsmithFacts, type LangsmithBilledRow, type LangsmithOptions, type LangsmithUsageRow } from "../src/connectors/langsmith/index.ts";
 import { railwayFacts, type RailwayInvoice, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
+import { cloudflareFacts, type CloudflareInvoice, type CloudflareSubscription } from "../src/connectors/cloudflare/index.ts";
+import { dailyFacts, monthlyFacts, type CostRow } from "../src/connectors/datadog/index.ts";
+import { toPlanFacts, type DepotOptions } from "../src/connectors/depot/index.ts";
+import { toElevenLabsFacts } from "../src/connectors/elevenlabs/spend.ts";
+import { expoFacts, type ExpoPeriod } from "../src/connectors/expo/index.ts";
+import { neonFacts, type NeonUsage } from "../src/connectors/neon/index.ts";
+import type { FactInput, RawRecord } from "../src/connectors/types.ts";
+import { vercelFacts, type VercelCharge } from "../src/connectors/vercel/index.ts";
+import { addDays, addMonths } from "../src/time.ts";
 
 /**
  * Every provider total a connector books (an invoice, the open period's figure, a billed meter, a card charge) goes
@@ -117,6 +126,152 @@ describe("connectors that book provider totals add up to them", () => {
             const rs: LangsmithUsageRow[] = Object.keys(groups).map((ws) => ({ day: "2026-11-05", read: "deployments", workspace_id: ws, workspace_name: ws, project_id: `p-${ws}`, project_name: "p", traces: null, nodes_executed: 1, agent_runs: null, agent_uptime_seconds: 1 + Math.floor(r() * 86_400) }));
             const o = langsmithFacts(rs, [{ month: "2026-11-01", meter: "Deployment", value, groups }], O, "2026-11-01", "2026-11-30");
             assert.equal(sum(o.facts.map((f) => cents(f.net))), cents(value), `run ${i}`);
+        }
+    });
+});
+
+/** No one day holds a period's whole total: more than one day is booked, and none holds all of it. */
+function notLumped(facts: FactInput[], what: string): void {
+    const days = new Map<string, number>();
+    for (const f of facts) days.set(f.date, (days.get(f.date) ?? 0) + cents(f.net));
+    const all = sum([...days.values()]);
+    assert.ok(days.size > 1 && Math.max(...days.values()) < all, `${what}: ${days.size} day(s) hold ${all} cents`);
+}
+const iso = (ms: number) => new Date(ms).toISOString();
+const DAY = 86_400_000;
+
+describe("every other connector that books provider totals adds up to them, to the cent, never on one day", () => {
+    it("datadog: a month's final cost, and a month-to-date running total read with days missing", () => {
+        const r = rng(5);
+        for (let i = 0; i < 40; i++) {
+            const month = `2026-${String(1 + Math.floor(r() * 12)).padStart(2, "0")}-01`;
+            const products = ["infra_host", "apm_host", "logs_ingested"].filter(() => r() < 0.8);
+            if (!products.length) products.push("infra_host");
+            const charges = products.map((p) => ({ product_name: p, charge_type: "on_demand", cost: 1 + Math.round(r() * 100_000) / 100 }));
+            const hist: CostRow[] = [{ type: "cost_by_org", attributes: { date: `${month}T00:00:00Z`, charges: [...charges, { product_name: "infra_host", charge_type: "total", cost: 0 }] } }];
+            const m = monthlyFacts(hist, "datadog", month, addDays(addMonths(month, 1), -1));
+            assert.equal(sum(m.facts.map((f) => cents(f.net))), sum(charges.map((c) => cents(c.cost))), `historical run ${i}`);
+            notLumped(m.facts, `historical run ${i}`);
+            // Running totals on a few days of the month (the 1st always: the read starts there), each charge rising.
+            const days = [month, ...Array.from({ length: 27 }, (_, d) => addDays(month, d + 1)).filter(() => r() < 0.3)];
+            const run = new Map(products.map((p) => [p, 0]));
+            // A day's rise: whole cents, or (a cheap product) a fraction of a cent, as Datadog reports it.
+            const rise = () => (r() < 0.4 ? Math.round(r() * 900) / 1e5 : Math.round(r() * 5_000) / 100);
+            const rows: CostRow[] = days.map((d) => ({ type: "cost_by_org", attributes: { date: `${d}T00:00:00Z`, charges: products.map((p) => ({ product_name: p, charge_type: "on_demand", cost: run.set(p, run.get(p)! + rise()).get(p)! })) } }));
+            const last = days.at(-1)!;
+            const e = dailyFacts(rows, "datadog", month, last);
+            assert.equal(sum(e.facts.map((f) => cents(f.net))), sum([...run.values()].map(cents)), `estimated run ${i}`);
+        }
+    });
+
+    it("depot: the plan's monthly fee, over any split of the month into windows", () => {
+        const r = rng(6);
+        for (let i = 0; i < 40; i++) {
+            const month = `2026-${String(1 + Math.floor(r() * 12)).padStart(2, "0")}-01`;
+            const end = addDays(addMonths(month, 1), -1);
+            const fee = 1 + Math.round(r() * 200_000) / 100;
+            const o: DepotOptions = { service: "depot", price_per_minute: { default: 0.004 }, build_per_minute: 0.04, storage_per_gb_month: 0.2, plan: { name: "Plan", monthly: fee, included: { github_actions_minutes: 0, build_minutes: 0, storage_gb: 0 } }, auth: { token_env: "T" } };
+            const series = [{ date: month, githubActions: { billableSeconds: 0 }, containerBuilds: { billableSeconds: 0 }, storage: { layerCacheGb: 0, remoteBuildCacheGb: 0 } }];
+            const cut = addDays(month, Math.floor(r() * 27));
+            const plan = [...toPlanFacts(series, o, month, cut).facts, ...toPlanFacts(series, o, addDays(cut, 1), end).facts].filter((f) => f.path[0].id === "plan");
+            assert.equal(sum(plan.map((f) => cents(f.net))), cents(fee), `run ${i}`);
+            notLumped(plan, `run ${i}`);
+        }
+    });
+
+    it("neon: a monthly total, alone or with the days the daily range reads", () => {
+        const r = rng(7);
+        const N = { service: "neon", prices: { scale: { compute_unit_seconds: 0.25 } }, included: {} };
+        for (let i = 0; i < 40; i++) {
+            const month = `2026-${String(1 + Math.floor(r() * 11)).padStart(2, "0")}-01`;
+            const hours = 1 + Math.floor(r() * 2_000);
+            const u = (start: string, granularity: NeonUsage["granularity"], h: number): NeonUsage => ({ granularity, project_id: "p", plan: "scale", period: month, start, metrics: [{ metric_name: "compute_unit_seconds", value: h * 3_600 }] });
+            // Sometimes the daily range starts inside the month: its days are read day by day, the rest is the monthly total's.
+            const first = r() < 0.5 ? addDays(month, 5 + Math.floor(r() * 20)) : null;
+            const daily = first ? [u(first, "daily", Math.floor(hours / 4))] : [];
+            const out = neonFacts(daily, [u(month, "monthly", hours)], new Map(), N, month, addDays(addMonths(month, 1), -1));
+            const dailyUsd = daily.reduce((t, d) => t + (Number(d.metrics[0].value) / 3_600) * 0.25, 0);
+            assert.equal(sum(out.facts.map((f) => cents(f.net))), cents((hours - Math.floor(hours / 4) * (first ? 1 : 0)) * 0.25) + cents(dailyUsd), `run ${i}`);
+            notLumped(out.facts.filter((f) => !first || f.date < first), `run ${i}`);
+        }
+    });
+
+    it("expo: a period's plan fee, overage and API build cost, split over builds or over its days", () => {
+        const r = rng(8);
+        const E = { service: "expo", account: "acme", build_prices: {}, charged_priorities: ["HIGH"] };
+        for (let i = 0; i < 40; i++) {
+            const start = Date.parse("2026-03-02T22:28:56.000Z") + Math.floor(r() * 200) * DAY;
+            const end = start + 30 * DAY;
+            const recurring = Math.floor(r() * 30_000);
+            const buildCost = Math.floor(r() * 10_000);
+            const updates = Math.floor(r() * 5_000);
+            const period: ExpoPeriod = { start: iso(start), end: iso(end), planCode: "production", totalCostCents: null, usageCostCents: null, usageCostAfterCreditCents: null, recurringCostCents: recurring, planMetrics: [], overageMetrics: [{ service: "BUILDS", serviceMetric: "BUILDS", value: 1, totalCost: buildCost }, { service: "UPDATES", serviceMetric: "UNIQUE_UPDATERS", value: 10, totalCost: updates }] };
+            const builds = Array.from({ length: Math.floor(r() * 6) }, (_, k) => ({ id: `b${k}`, app_id: "app", platform: r() < 0.5 ? "IOS" : "ANDROID", status: "FINISHED", priority: r() < 0.5 ? "HIGH" : "NORMAL", resourceClassDisplayName: "Medium", isWaived: false, createdAt: iso(start + Math.floor(r() * 29) * DAY + 3_600_000) }));
+            const out = expoFacts([{ id: "app", fullName: "@acme/app" }], builds, [period], E, iso(start - DAY).slice(0, 10), iso(end + DAY).slice(0, 10), iso(end + 2 * DAY).slice(0, 10));
+            assert.equal(sum(out.facts.map((f) => cents(f.net))), recurring + buildCost + updates, `run ${i}`);
+            notLumped(out.facts.filter((f) => f.path[1].id === "plan"), `plan run ${i}`);
+        }
+    });
+
+    it("cloudflare: renewals, first charges and other charges, over every period they pay", () => {
+        const r = rng(9);
+        for (let i = 0; i < 40; i++) {
+            const s3Freq = r() < 0.5 ? "monthly" : "yearly";
+            // The current period as read: the first one, or one or more renewals later (it moves on at each renewal).
+            const later = s3Freq === "monthly" ? ["2026-11-19T00:00:00Z", "2026-12-19T00:00:00Z", "2027-03-19T00:00:00Z"] : ["2026-11-19T00:00:00Z", "2027-11-19T00:00:00Z", "2028-11-19T00:00:00Z"];
+            const s3Start = later[Math.floor(r() * 3)];
+            const subs: CloudflareSubscription[] = [
+                { id: "s1", zone: { id: "z1", name: "a.test" }, rate_plan: { id: "pro" }, frequency: "monthly", price: 25, created_date: "2026-01-02T10:00:00Z", current_period_start: "2026-11-19T00:00:00Z" },
+                { id: "s2", zone: { id: "z2", name: "b.test" }, rate_plan: { id: "acm" }, frequency: "monthly", price: 10, created_date: "2026-01-02T10:00:00Z", current_period_start: "2026-11-19T00:00:00Z" },
+                { id: "s3", zone: { id: "z3", name: "c.test" }, rate_plan: { id: "biz" }, frequency: s3Freq, price: 200, created_date: "2026-11-21T17:25:01Z", current_period_start: s3Start },
+            ];
+            const amt = () => 1 + Math.round(r() * 50_000) / 100;
+            const invoices: CloudflareInvoice[] = [
+                { id: "renew", occurred_at: "2026-11-19T10:20:36Z", amount: amt(), currency: "usd" },
+                { id: "first", occurred_at: "2026-11-21T17:24:56Z", amount: amt(), currency: "usd" },
+                { id: "other", occurred_at: "2026-11-09T22:57:23Z", amount: amt(), currency: "usd" },
+            ];
+            const out = cloudflareFacts(invoices, subs, [], { service: "cloudflare", match_seconds: 120 }, "2026-11-01", "2027-12-31");
+            assert.equal(sum(out.facts.map((f) => cents(f.net))), sum(invoices.map((x) => cents(Number(x.amount)))), `run ${i}`);
+            for (const z of ["z1", "z2", "z3"]) notLumped(out.facts.filter((f) => f.path[0].id === z), `${z} run ${i}`);
+            // The first charge runs to the first renewal after it (Dec 19, or Nov 19 a year on), whichever period is current.
+            const z3 = out.facts.filter((f) => f.path[0].id === "z3").map((f) => f.date).sort();
+            assert.equal(z3.at(-1), s3Freq === "monthly" ? "2026-12-18" : "2027-11-18", `z3 run ${i} (current period from ${s3Start})`);
+        }
+    });
+
+    it("vercel: FOCUS charges of one day or of a longer charge period", () => {
+        const r = rng(10);
+        for (let i = 0; i < 40; i++) {
+            const rows: VercelCharge[] = Array.from({ length: 1 + Math.floor(r() * 8) }, (_, k) => {
+                const start = Date.parse("2026-06-01T07:00:00.000Z") + Math.floor(r() * 60) * DAY;
+                const days = r() < 0.4 ? 1 : 2 + Math.floor(r() * 30);
+                return { ChargePeriodStart: iso(start), ChargePeriodEnd: iso(start + days * DAY), BilledCost: Math.round(r() * 100_000) / 100, EffectiveCost: null, ChargeCategory: "Usage", ServiceName: `p${k}`, SkuId: `sku${k}`, Tags: {} };
+            });
+            const out = vercelFacts(rows, "vercel", "2026-05-01", "2026-12-31");
+            assert.equal(sum(out.facts.map((f) => cents(f.net))), sum(rows.map((x) => cents(Number(x.BilledCost)))), `run ${i}`);
+            for (const x of rows) {
+                const long = Date.parse(x.ChargePeriodEnd!) - Date.parse(x.ChargePeriodStart!) > DAY;
+                if (long && Number(x.BilledCost) >= 1) notLumped(out.facts.filter((f) => f.path[2].id === x.SkuId), `${x.SkuId} run ${i}`);
+            }
+        }
+    });
+
+    it("elevenlabs: a period's overage, read on some of its days", () => {
+        const r = rng(11);
+        const unix = (s: string) => Math.floor(Date.parse(s) / 1000);
+        for (let i = 0; i < 40; i++) {
+            const reset = "2027-01-11T00:00:00Z";
+            const days = Array.from({ length: 30 }, (_, d) => addDays("2026-12-11", d)).filter((d, k) => k === 29 || r() < 0.4);
+            let overage = 0;
+            const records: RawRecord[] = days.map((d) => {
+                overage += 0.01 + Math.round(r() * 1_000) / 100;
+                return { kind: "elevenlabs.subscription", key: d, day: d, payload: { character_count: 1, character_limit: 2, current_overage: { amount: overage.toFixed(2), currency: "usd" }, next_character_count_reset_unix: unix(reset), character_refresh_period: "monthly_period", currency: "usd" } };
+            });
+            const out = toElevenLabsFacts(records, "elevenlabs", { from: "2026-12-01", to: "2027-01-10" });
+            assert.equal(sum(out.facts.map((f) => cents(f.net))), cents(overage), `run ${i}`);
+            // Every day of the period through the last snapshot holds its share: none is left for the next day read.
+            assert.equal(new Set(out.facts.map((f) => f.date)).size, 30, `run ${i}`);
         }
     });
 });

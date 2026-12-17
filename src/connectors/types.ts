@@ -369,6 +369,12 @@ export interface CollectContext<O> {
   storedKeys?: (kind: string) => Promise<string[]>;
   /** Spans that failed before and wait for their retry (ReadGap.retry): not to be read before it is due. */
   retrying?: { from: string; to: string }[];
+  /**
+   * The read's time budget (readClock.now() ms): a read does not start a span at or past it. The spans not started are
+   * gaps (not retries), so the days from the first of them on are not marked read and the next run reads on from there.
+   * A span already started is read to its end. Absent outside a collect: no budget.
+   */
+  deadline?: number;
 }
 
 /** What a runway monitor gets: the provider key (never log it), the owners and console limits, and the snapshot state. */

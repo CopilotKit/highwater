@@ -230,7 +230,9 @@ describe("ElevenLabs spend: the overage accrued each day, from daily subscriptio
     assert.deepEqual(lines, [
       "2026-12-06 sku:overage 2.50 2000 Credits",
       "2026-12-08 sku:overage 7.50 6000 Credits",
-      "2026-12-10 sku:overage 5.00 4000 Credits",
+      // Dec 9 was not read: Dec 10's rise covers both days.
+      "2026-12-09 sku:overage 2.50 2000 Credits",
+      "2026-12-10 sku:overage 2.50 2000 Credits",
       "2026-12-11 sku:overage 1.25 1000 Credits",
       "2026-12-12 sku:overage 1.75 1400 Credits",
     ]);
@@ -238,9 +240,9 @@ describe("ElevenLabs spend: the overage accrued each day, from daily subscriptio
     assert.equal(out.unreadable, 0);
   });
 
-  it("derive: a first snapshot of a period that began this month counts its whole overage", () => {
-    const out = derive([snap("2026-12-12", "3.00", 2_400, P2)], "2026-12-12", "2026-12-12");
-    assert.deepEqual(out.facts.map((x) => [x.date, x.net]), [["2026-12-12", 3]]);
+  it("derive: a first snapshot of a period that began this month counts its whole overage, over the period's days so far", () => {
+    const out = derive([snap("2026-12-12", "3.00", 2_400, P2)], "2026-12-11", "2026-12-12");
+    assert.deepEqual(out.facts.map((x) => [x.date, x.net]), [["2026-12-11", 1.5], ["2026-12-12", 1.5]]);
   });
 
   it("derive: a snapshot whose earlier days cannot be seen is unreadable, never a lump of the whole period", () => {
@@ -251,8 +253,8 @@ describe("ElevenLabs spend: the overage accrued each day, from daily subscriptio
 
   it("collect through fetch and derive gives the overage of a new period's first day", async () => {
     const f = elevenFetch({ body: sub({ current_overage: { amount: "3.00", currency: "usd" }, next_character_count_reset_unix: unix(P2) }) });
-    const out = await elevenRaw().collect(ctx(f.fetch, [], "2026-12-12", "2026-12-12"));
-    assert.deepEqual(out.facts.map((x) => [x.date, x.path[0].id, x.net]), [["2026-12-12", "overage", 3]]);
+    const out = await elevenRaw().collect(ctx(f.fetch, [], "2026-12-11", "2026-12-12"));
+    assert.deepEqual(out.facts.map((x) => [x.date, x.path[0].id, x.net]), [["2026-12-11", "overage", 1.5], ["2026-12-12", "overage", 1.5]]);
   });
 
   it("an API error rejects the read (the collector's failed source), never empty facts", async () => {

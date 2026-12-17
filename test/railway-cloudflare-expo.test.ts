@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import { cloudflare, type CloudflareOptions } from "../src/connectors/cloudflare/index.ts";
 import { expo, type ExpoOptions } from "../src/connectors/expo/index.ts";
-import { invoiceChecks, railway, RAILWAY_USAGE_CONCURRENCY, railwaySpans, type RailwayInvoice, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
+import { invoiceChecks, railway, RAILWAY_USAGE_CONCURRENCY, railwaySpans, railwayTiming, type RailwayInvoice, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
+import * as ReadLoop from "../src/connectors/read-loop.ts";
 import type { CollectContext, FactInput } from "../src/connectors/types.ts";
 import { connect, lastRuns, loadFacts, loadServices, migrate, type Db } from "../src/db.ts";
 import { ApiError } from "../src/http.ts";
@@ -137,8 +138,9 @@ describe("railway usage connector", () => {
     assert.ok(calls.every((c) => !/mutation/i.test(String(c.body?.query))));
     assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web", "p-web"]);
     assert.deepEqual(out.facts.map(line).sort(), [
-      "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 163.54 list 163.54",
-      "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 20.00 list 20.00",
+      // The flat lines are spread over their invoice's period (Oct 13 23:09 to Nov 13 23:09 UTC): Nov 13 holds its share.
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 5.09 list 5.09",
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 0.62 list 0.62",
       // Nov 13 is read in two parts (the fake answers each with a whole day's usage). The part before 23:09 UTC is the
       // closed period's (Oct 13 to Nov 13): its usage dollars, the $2,000 total less the $183.54 of flat lines, are split
       // over it. The part after is the open period's, with no current figure: at the rates ($31.25).
@@ -151,7 +153,7 @@ describe("railway usage connector", () => {
     assert.equal(out.unreadable, 0);
     assert.ok(logs.some((l) => l.event === "railway_meta_read" && l.projects === 2 && l.invoices === 2));
     assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.projects === 2 && l.deleted_projects === 1));
-    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 2031.25 && l.estimated === 31.25));
+    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 1853.42 && l.estimated === 31.25));
   });
 
 it("checks an invoice's metered lines against the priced usage only when every day of its period was read day by day", () => {
@@ -252,21 +254,28 @@ describe("cloudflare billing connector", () => {
     const logs: Json[] = [];
     const out = await cloudflare.collect!(ctx(C_OPTIONS, fakeVendors(calls), logs, "2026-11-01", "2026-11-30", "2026-12-01T20:00:00Z"));
     assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
-    assert.deepEqual(out.facts.map(line).sort(), [
+    const subscription = (f: { path: { id: string }[] }) => ["z-a", "z-b", "z-c"].includes(f.path[0].id) && f.path.length === 2;
+    assert.deepEqual(out.facts.filter((f) => !subscription(f)).map(line).sort(), [
       "2026-11-09 usage invoice Account (no zone) > Registrar and other charges net 171.17 list 171.17",
-      // The renewal on the 19th: the two subscriptions that renew then and existed before it, split by price ($10 + $25).
-      "2026-11-19 usage invoice beta.test > Advanced Certificate Manager net 10.00 list 10.00",
-      "2026-11-19 usage invoice gamma.test > Cloudflare Pro Plan net 25.00 list 25.00",
       "2026-11-20 usage usage Account (no zone) > Workers > Workers Standard requests net 1.25 list 1.25 qty 5000000",
       "2026-11-20 usage usage alpha.test > R2 > R2 storage net 0.75 list 0.75 qty 50",
-      // Two subscriptions were bought minutes apart: each invoice is the one created seconds after it.
-      "2026-11-21 usage invoice alpha.test > Advanced Certificate Manager net 10.88 list 10.88",
-      "2026-11-21 usage invoice alpha.test > Cloudflare Pro Plan net 21.80 list 21.80",
       "2026-11-25 refund invoice Account (no zone) > Registrar and other charges net -5.00 list -5.00",
     ]);
+    // Each subscription invoice is spread over the period it pays for. The renewal on the 19th: the two subscriptions
+    // that renew then and existed before it, split by price ($10 + $25), over Nov 19 to Dec 19. Two subscriptions were
+    // bought minutes apart on the 21st: each invoice is the one created seconds after it, over Nov 21 to the next
+    // renewal (Dec 19). November holds its days' share.
+    const sub = (zone: string, plan: string) => out.facts.filter((f) => f.path[0].id === zone && f.path[1].id === plan);
+    const days = (xs: { date: string }[]) => [xs[0]?.date, xs.at(-1)?.date, xs.length];
+    assert.deepEqual(days(sub("z-b", "advanced_cert_manager")), ["2026-11-19", "2026-11-30", 12]);
+    assert.deepEqual(days(sub("z-c", "pro")), ["2026-11-19", "2026-11-30", 12]);
+    assert.deepEqual(days(sub("z-a", "pro")), ["2026-11-21", "2026-11-30", 10]);
+    assert.deepEqual(days(sub("z-a", "advanced_cert_manager")), ["2026-11-21", "2026-11-30", 10]);
+    // Over the whole periods the invoices add up: $35 + $21.80 + $10.88.
+    const all = await cloudflare.collect!(ctx(C_OPTIONS, fakeVendors([]), [], "2026-11-01", "2026-12-31", "2027-01-01T20:00:00Z"));
+    assert.equal(total(all.facts.filter(subscription)), 67.68);
     // The invoice without a date is counted; March is outside the window.
     assert.equal(out.unreadable, 1);
-    assert.equal(total(out.facts), 235.85);
     assert.ok(logs.some((l) => l.event === "cloudflare_billing_read" && l.subscriptions === 5));
     assert.ok(logs.some((l) => l.event === "cloudflare_derived" && l.invoices_attributed === 3 && l.invoices_other === 3));
   });
@@ -285,10 +294,8 @@ describe("expo connector", () => {
     const logs: Json[] = [];
     const out = await expo.collect!(ctx(E_OPTIONS, fakeVendors(calls), logs, "2026-11-01", "2026-12-12", "2026-12-12T20:00:00Z"));
     assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
-    assert.deepEqual(out.facts.map(line).sort(), [
+    assert.deepEqual(out.facts.filter((f) => f.path[1].id === "builds").map(line).sort(), [
       // $5 of build credit: the Android ($1) and the iOS medium ($2) are covered, $2 of the iOS large's $4 is not.
-      "2026-12-02 usage usage Account (@acme) > Plan > production_plus net 199.00 list 199.00",
-      "2026-12-02 usage usage Account (@acme) > Updates > unique updaters net 3.50 list 3.50 qty 700",
       "2026-12-04 usage usage @acme/mobile > Builds > Android medium net 0.00 list 1.00 qty 1",
       "2026-12-04 usage usage @acme/mobile > Builds > iOS medium net 0.00 list 2.00 qty 1",
       "2026-12-06 usage usage @acme/mobile > Builds > iOS large net 2.00 list 4.00 qty 1",
@@ -298,7 +305,18 @@ describe("expo connector", () => {
     assert.ok(logs.some((l) => l.event === "expo_periods_read" && l.periods === 2));
     // The priced builds after credit equal what the API says the period's usage costs after credit.
     assert.ok(logs.some((l) => l.event === "expo_period_check" && l.priced_after_credit === 2 && l.api_after_credit === 2));
-    assert.equal(total(out.facts), 204.5);
+    // The period (Dec 2 22:28:56 to Jan 2): the $199 plan fee over all its days, the updates overage so far ($3.50, 700
+    // updaters) over its days through today (Dec 12).
+    const plan = out.facts.filter((f) => f.path[1].id === "plan");
+    assert.deepEqual([plan[0].date, plan.at(-1)!.date, plan.length], ["2026-12-02", "2026-12-12", 11]);
+    const shareSoFar = (Date.parse("2026-12-13T00:00:00Z") - Date.parse("2026-12-02T22:28:56Z")) / (Date.parse("2027-01-02T22:28:56Z") - Date.parse("2026-12-02T22:28:56Z"));
+    assert.ok(Math.abs(total(plan) - 199 * shareSoFar) < 0.05, String(total(plan)));
+    const updates = out.facts.filter((f) => f.path[1].id === "updates");
+    assert.deepEqual([updates[0].date, updates.at(-1)!.date, total(updates)], ["2026-12-02", "2026-12-12", 3.5]);
+    assert.ok(Math.abs(updates.reduce((t, f) => t + (f.quantity ?? 0), 0) - 700) < 1e-9);
+    // The whole period, once it is over: the plan fee in full.
+    const later = await expo.collect!(ctx(E_OPTIONS, fakeVendors([]), [], "2026-11-01", "2027-01-03", "2027-01-03T20:00:00Z"));
+    assert.equal(total(later.facts.filter((f) => f.path[1].id === "plan")), 199);
   });
 
   it("walks billing periods through the shared pager: past its cap the read fails (page_cap_hit), never a silent partial read", async () => {
@@ -382,8 +400,10 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal(sum("cloudflare", true), 171.17);
     assert.equal(sum("expo", true), 199);
     assert.ok(sum("railway", false) > 0);
-    assert.equal(sum("cloudflare", false), 235.85);
-    assert.equal(sum("expo", false), 204.5);
+    // Booked through today (Dec 12): a subscription invoice and Expo's plan fee are spread over the periods they pay, and
+    // the days after today are booked as the later collects reach them (the unit tests add those periods up whole).
+    assert.equal(sum("cloudflare", false), 221.22);
+    assert.equal(sum("expo", false), 70.1);
 
     // Rederive from the raw store: the same facts.
     const mine = (rows: typeof facts) => rows.filter((f) => ["railway", "cloudflare", "expo"].includes(f.connector)).map((f) => `${f.connector} ${f.day} ${f.net.toFixed(6)}`).sort();
@@ -453,6 +473,83 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal((await lastRuns(db)).get("rw_gap")?.gaps ?? null, null);
     const cov2 = await db.query<{ from_day: string; to_day: string }>("select from_day::text, to_day::text from raw_fetch where connector = 'rw_gap'");
     assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day >= "2026-11-30"), JSON.stringify(cov2.rows));
+  });
+
+  it("a first read slower than the time budget stops at it, stores what it read, and later hourly runs finish the backfill", async () => {
+    // In production 0.11.8's first Railway read took 12 minutes (a month or billing period ~4 minutes, one project at a
+    // time), the deploy check wants the whole collect within 15, and the deploy rolled back. This fake Railway answers
+    // each usage query 20 s later on a virtual clock (railwayTiming and readClock), so a month of 5 projects is 2 minutes.
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-06-01 }
+connectors:
+  rw_slow: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const projects = ["p-a", "p-b", "p-c", "p-d", "p-e"];
+    const node = (id: string) => ({ node: { id, name: id, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+    const clock = { t: 1_000_000_000 };
+    const vendor: FetchLike = async (_url, init) => {
+      const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+      const q = String(b?.query ?? "");
+      const v = (b?.variables ?? {}) as Json;
+      if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: projects.map(node) } } });
+      if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
+      if (!q.includes("usage(")) return missing;
+      clock.t += 20_000;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: projects.map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
+      if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: projects.map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+      return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+    };
+    // The read loop's clock (absent before the time budget: then nothing to swap, and the budget is never checked).
+    const readClock = (ReadLoop as { readClock?: { now: () => number } }).readClock ?? { now: () => 0 };
+    const savedRead = { ...readClock };
+    const savedRailway = { ...railwayTiming };
+    Object.assign(readClock, { now: () => clock.t });
+    Object.assign(railwayTiming, { now: () => clock.t, sleep: async (ms: number) => void (clock.t += ms) });
+    try {
+      const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+      const logs: Json[] = [];
+      const run = async (now: string) => {
+        const t0 = clock.t;
+        const s = await collectOnce({ config, db, env, now: new Date(now), fetchImpl: vendor, log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["rw_slow"] });
+        return { s, ms: clock.t - t0 };
+      };
+      const covered = async () => (await db.query<{ to_day: string }>("select max(to_day)::text to_day from raw_fetch where connector = 'rw_slow'")).rows[0].to_day;
+
+      // First run (nothing stored): June to Dec 11 is six months and the settled days, ~13 minutes of queries unbudgeted.
+      const first = await run("2026-12-12T21:00:00Z");
+      assert.deepEqual(first.s.sources.map((x) => `${x.connector} ${x.state}`), ["rw_slow ok"]);
+      // It starts no span that would not end within the 4-minute budget (the longest so far, a month, is 2 minutes).
+      assert.ok(first.ms <= 4 * 60_000, `the first read took ${first.ms / 60_000} minutes`);
+      assert.ok(logs.some((l) => l.event === "read_budget_stop"));
+      // What it read is stored, marked read, and derived: June.
+      const c1 = await covered();
+      assert.ok(c1 >= "2026-06-30" && c1 < "2026-12-11", `covered to ${c1}`);
+      assert.ok((await loadFacts(db, "2026-06-01")).some((f) => f.connector === "rw_slow" && f.day === "2026-06-15"));
+      assert.match((await lastRuns(db)).get("rw_slow")?.gaps ?? "", /read time budget/);
+
+      // The next hourly runs read on from there, each within the budget, until the backfill is done.
+      let now = Date.parse("2026-12-12T22:00:00Z");
+      let c = c1;
+      for (let i = 0; i < 16 && c < "2026-12-11"; i++, now += 3_600_000) {
+        const r = await run(new Date(now).toISOString());
+        assert.ok(r.ms <= 4 * 60_000, `run ${i + 2} took ${r.ms / 60_000} minutes`);
+        const next = await covered();
+        assert.ok(next > c, `run ${i + 2} did not move on from ${c}`);
+        c = next;
+      }
+      assert.ok(c >= "2026-12-11", `covered to ${c} after the hourly runs`);
+      const days = new Set((await loadFacts(db, "2026-06-01")).filter((f) => f.connector === "rw_slow").map((f) => f.day));
+      assert.ok(["2026-06-15", "2026-08-15", "2026-10-15", "2026-12-05"].every((d) => days.has(d)), "every month is booked");
+    } finally {
+      Object.assign(readClock, savedRead);
+      Object.assign(railwayTiming, savedRailway);
+    }
   });
 
   it("a project-month that always fails does not hold the backfill back: later months are read, and it stays a gap", async () => {

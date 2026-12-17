@@ -109,24 +109,36 @@ async function loadGapRetries(db: CollectOptions["db"], id: string): Promise<Gap
   });
 }
 
+const sameGap = (r: GapRetry, g: ReadGap) => r.from === g.from && r.to === g.to && r.what === g.what;
+
 /**
- * After a read: each retry gap is remembered (or its tries counted up, with the next try further off), and a remembered
- * span that this read covered without the same gap is done. Returns the spans still waiting, as gaps to show.
+ * One chunk's retry gaps as markers, written with the chunk's records and coverage (RawRead.marks): each is remembered,
+ * or its tries counted up with the next try further off. The coverage that moves past a gap never lands without it.
  */
-async function updateGapRetries(o: CollectOptions, id: string, pending: GapRetry[], read: { from: string; to: string }[], gaps: ReadGap[]): Promise<ReadGap[]> {
+function retryMarks(o: CollectOptions, id: string, pending: GapRetry[], gaps: ReadGap[]): { drop: string[]; put: string[] } {
+  const marks = { drop: [] as string[], put: [] as string[] };
+  for (const g of gaps.filter((x) => x.retry)) {
+    const was = pending.find((r) => sameGap(r, g));
+    const tries = (was?.tries ?? 0) + 1;
+    const next = new Date(o.now.getTime() + gapRetryWaitMs(tries)).toISOString();
+    if (was) marks.drop.push(was.name);
+    marks.put.push(`${gapRetryPrefix(id)}${g.from}#${g.to}#${tries}#${next}#${g.what}`);
+    o.log({ event: "gap_retry_scheduled", connector: id, from: g.from, to: g.to, what: g.what, tries, next });
+  }
+  return marks;
+}
+
+/**
+ * After a read: a remembered span that this read covered without the same gap is done. Returns the spans still
+ * waiting, as gaps to show.
+ */
+async function settleGapRetries(o: CollectOptions, pending: GapRetry[], read: { from: string; to: string }[], gaps: ReadGap[]): Promise<ReadGap[]> {
   const failed = gaps.filter((g) => g.retry);
-  const same = (r: GapRetry, g: ReadGap) => r.from === g.from && r.to === g.to && r.what === g.what;
   const waiting: ReadGap[] = [];
   for (const r of pending) {
-    const reread = read.some((x) => x.from <= r.from && x.to >= r.to);
-    if (reread || failed.some((g) => same(r, g))) await deleteMarkers(o.db, r.name);
+    if (failed.some((g) => sameGap(r, g))) continue; // dropped with the chunk that failed it again
+    if (read.some((x) => x.from <= r.from && x.to >= r.to)) await deleteMarkers(o.db, r.name);
     else waiting.push({ from: r.from, to: r.to, what: r.what, error: `failed ${r.tries} time(s); next try after ${r.next}`, retry: true });
-  }
-  for (const g of failed) {
-    const tries = (pending.find((r) => same(r, g))?.tries ?? 0) + 1;
-    const next = new Date(o.now.getTime() + gapRetryWaitMs(tries)).toISOString();
-    await putMarker(o.db, `${gapRetryPrefix(id)}${g.from}#${g.to}#${tries}#${next}#${g.what}`);
-    o.log({ event: "gap_retry_scheduled", connector: id, from: g.from, to: g.to, what: g.what, tries, next });
   }
   return waiting;
 }
@@ -234,7 +246,8 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
         }
         const covered = read.to < read.from ? null : gapFrom == null || gapFrom > read.to ? read : gapFrom > read.from ? { from: read.from, to: addDays(gapFrom, -1) } : null;
         // Rows the vendor sent that could not be stored, or a gap: nothing stored for those days is removed.
-        await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable || gaps.length ? [] : f.complete, covered, mode: plan.mode }, o.log);
+        const marks = retryMarks(o, k.id, retries, f.gaps ?? []);
+        await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable || gaps.length ? [] : f.complete, covered, mode: plan.mode, ...(marks.put.length ? { marks } : {}) }, o.log);
         unreadable += f.unreadable;
         if (read.from < from) from = read.from;
         stored = { from, to: range.to };
@@ -243,9 +256,9 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       // A gap does not stop the derive from zeroing the window: the failed part returned nothing, and a read with a gap
       // removes no stored record (no kind is complete), so its facts are rebuilt from the records stored for it. Zeroing then
       // removes only facts whose records were replaced (an open Railway day read again per environment).
-      const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
       // Spans waiting for their next try stay visible as gaps until a read covers them cleanly.
-      const waiting = await updateGapRetries(o, k.id, retries, chunks, gaps);
+      const waiting = await settleGapRetries(o, retries, chunks, gaps);
+      const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
       gaps.push(...waiting);
       const gapLine = gapText(gaps);
       await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null, gapLine);

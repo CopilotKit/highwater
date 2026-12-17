@@ -497,6 +497,50 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal(juneAsked, 1);
   });
 
+  it("a retry gap is remembered with the coverage that moved past it, even when the derive then fails", async () => {
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-11-01 }
+connectors:
+  rw_derive: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const node = (id: string, name: string) => ({ node: { id, name, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+    const vendor: FetchLike = async (_url, init) => {
+      const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+      const q = String(b?.query ?? "");
+      const v = (b?.variables ?? {}) as Json;
+      if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
+      if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
+      if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: [] } });
+      if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+      if (v.p === "p-bad" && String(v.s).startsWith("2026-11-01")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
+      return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+    };
+    const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+    const derive = railway.derive;
+    railway.derive = () => {
+      throw new Error("derive broke");
+    };
+    try {
+      const r = await collectOnce({ config, db, env, now: new Date("2026-12-12T21:00:00Z"), fetchImpl: vendor, log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["rw_derive"], force: true });
+      assert.deepEqual(r.sources.map((x) => x.state), ["failed"]);
+    } finally {
+      railway.derive = derive;
+    }
+    // The coverage moved past November; the retry of p-bad's November is there with it.
+    const cov = await db.query<{ to_day: string }>("select max(to_day)::text as to_day from raw_fetch where connector = 'rw_derive'");
+    assert.ok(cov.rows[0].to_day >= "2026-11-30", JSON.stringify(cov.rows));
+    const marks = await db.query<{ name: string }>("select name from marker where starts_with(name, 'gap-retry#rw_derive#')");
+    assert.equal(marks.rows.length, 1);
+    assert.match(marks.rows[0].name, /^gap-retry#rw_derive#2026-11-01#2026-11-30#1#/);
+  });
+
   it("a day read cleanly keeps its spend when a later run's project query for it fails: never counted twice", async () => {
     const config = parseConfig(`
 version: 1

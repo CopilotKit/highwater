@@ -39,6 +39,8 @@ export interface RawRead {
   covered: DayRange | null;
   /** Why it was read: initial, incremental, backfill, refetch. */
   mode: string;
+  /** Markers to remove and to add in the same transaction (the retry of a gap stays with the coverage that passed it). */
+  marks?: { drop: string[]; put: string[] };
 }
 
 export interface RawWriteResult {
@@ -65,6 +67,8 @@ export async function writeRaw(db: Db, connector: string, read: RawRead, log: Db
       res.inserted = up.inserted;
       res.changed = up.changed;
       res.unchanged = up.unchanged;
+      for (const name of read.marks?.drop ?? []) await c.query("delete from marker where name = $1", [name]);
+      for (const name of read.marks?.put ?? []) await c.query("insert into marker (name) values ($1) on conflict do nothing", [name]);
       const covered = read.covered;
       if (!covered) return;
       for (const kind of read.complete) {

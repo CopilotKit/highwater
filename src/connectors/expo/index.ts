@@ -252,6 +252,33 @@ export function expoFacts(apps: ExpoApp[], builds: ExpoBuild[], periods: ExpoPer
     ];
     merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, list: fee, discount: fee - net, quantity: 1, unit: "build" }));
   }
+  // A period's API build cost is booked in full, whatever the builds' priority: with no charged build to split it over,
+  // it is split over the period's other builds by fee, and with none priced it is one account line on the period's start.
+  for (const p of ordered) {
+    const api = apiBuildCost(p);
+    if (!api || charges.some((c) => c.period === p)) continue;
+    const others = builds.filter((b) => (b.status === "FINISHED" || b.status === "ERRORED") && !b.isWaived && isDay(buildDay(b)) && (b.createdAt ?? "") >= p.start && (b.createdAt ?? "") < p.end && prices[`${b.platform ?? "?"}:${resourceClass(b)}`] != null);
+    const fees = others.reduce((t, b) => t + prices[`${b.platform ?? "?"}:${resourceClass(b)}`], 0);
+    if (fees > 0) {
+      for (const b of others) {
+        const day = buildDay(b);
+        if (day < from || day > to) continue;
+        const key = `${b.platform ?? "?"}:${resourceClass(b)}`;
+        const net = (api * prices[key]) / fees;
+        const path: ContributorRef[] = [
+          { kind: "project", id: b.app_id, name: names.get(b.app_id) ?? b.app_id },
+          { kind: "sku", id: "builds", name: "Builds" },
+          { kind: "other", id: key, name: `${TITLE[b.platform ?? ""] ?? b.platform} ${resourceClass(b).toLowerCase()}` },
+        ];
+        merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, quantity: 1, unit: "build" }));
+      }
+      continue;
+    }
+    const day = p.start.slice(0, 10);
+    if (!isDay(day) || day < from || day > to) continue;
+    const path: ContributorRef[] = [account, { kind: "sku", id: "builds", name: "Builds" }, { kind: "other", id: "not-split", name: "Builds (not split)" }];
+    merged.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: api }));
+  }
   for (const p of ordered) {
     const day = p.start.slice(0, 10);
     if (!isDay(day) || day < from || day > to) continue;

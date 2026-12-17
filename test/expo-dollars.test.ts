@@ -67,4 +67,18 @@ describe("expo build dollars come from the Expo API", () => {
         // $1 + $2 + $8 of fees less the $5 credit.
         assert.equal(usd(out.facts, builds), 6);
     });
+
+    it("books the API build cost in full when no build in the period has a charged priority", async () => {
+        // Every build is outside charged_priorities: the $50 the API reports is split over them by fee, not dropped.
+        const api = { overage: true, afterCredit: 5000 };
+        const fake: FetchLike = async (url, init) => {
+            const r = await expoFake(api)(url, init);
+            const body = (await r.json()) as { data?: { account?: { byName?: { usageMetrics?: { byBillingPeriod?: { overageMetrics?: { totalCost: number }[] } } } } } };
+            for (const m of body.data?.account?.byName?.usageMetrics?.byBillingPeriod?.overageMetrics ?? []) m.totalCost = 5000;
+            return ok(body);
+        };
+        const out = await expo.collect!(ctx({ ...E, charged_priorities: ["LOW"] }, fake, "2026-12-01", "2026-12-12", "2026-12-12T20:00:00Z"));
+        assert.equal(usd(out.facts, builds), 50);
+        assert.equal(out.facts.filter(builds).reduce((t, f) => t + (f.quantity ?? 0), 0), 3);
+    });
 });

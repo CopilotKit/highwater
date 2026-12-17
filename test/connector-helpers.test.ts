@@ -235,8 +235,8 @@ describe("watch factory", () => {
 });
 
 describe("one connector interface", () => {
-  it("the runway monitors are Connector members, in run order (anthropic a stub)", () => {
-    assert.deepEqual(monitoredConnectors().map((c) => `${c.describe.type}${c.monitor?.stub ? ":stub" : ""}`), ["openrouter", "openai", "anthropic:stub"]);
+  it("the runway monitors are Connector members, in run order (none a stub)", () => {
+    assert.deepEqual(monitoredConnectors().map((c) => `${c.describe.type}${c.monitor?.stub ? ":stub" : ""}`), ["openrouter", "openai", "anthropic"]);
     assert.ok(connectorFor("openai")?.fetch && connectorFor("openai")?.derive && connectorFor("openai")?.monitor);
   });
 });

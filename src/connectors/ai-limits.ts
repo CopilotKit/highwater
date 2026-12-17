@@ -5,8 +5,9 @@ import { boolean, envName, isoDate, number, object, optional, string, type Schem
  * takes this block. Only the openai collector reads `balance`: OpenAI's Admin API has no endpoint
  * for the prepaid credit balance. OpenAI's org and project hard spend limits are NOT kept here:
  * the monitor reads them from GET /organization/spend_limit and /projects/{id}/spend_limit.
- * OpenRouter's balance comes from its API and Anthropic is a stub, so the other connectors reject
- * `balance` instead of ignoring it. `reviewed_*` and `auto_recharge` feed the digest.
+ * OpenRouter's balance comes from its API and Anthropic's limits are not readable over its API,
+ * so the other connectors reject `balance` instead of ignoring it. `reviewed_*` and `auto_recharge`
+ * feed the digest.
  */
 export const aiLimitsSchema = object({
   reviewed_at: optional(isoDate()),

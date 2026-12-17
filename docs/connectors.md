@@ -75,6 +75,10 @@ export async function fetchVercel(ctx: CollectContext<VercelOptions>): Promise<F
 - `FactMerger` + `pathKey(date, path)`: when a vendor sends two rows with one key, `merger.add(key, fact(...))` sums list, discount, net and quantity into the first.
 - Money: `AmountCounter` (`money.read(v)` returns null for missing or non-numeric amounts and counts them; return `money.invalid` as unreadable). Never store a bad amount as $0.
 
+### Provider totals: `src/connectors/allocate.ts`
+
+A total the provider reports for a period (an invoice, a period's cost, a billed meter, a card charge) is booked through `split` (over line items by usage share, in whole cents that add up to the total) and `overDays` (over the days of its period by time, when there is no usage to split it by). Never book a period total on one day, and never drop it: `test/allocate.test.ts` checks that the booked days add up to the totals.
+
 ### Raw records: `src/connectors/raw.ts`
 
 `entityRecords(kind, items, idOf, dayOf?)` for objects with ids, `bucketRecords(kind, rows, dayOf, keyOf)` for daily rows (key starts with the day), `payloads` / `bucketRows` to read them back in `derive`. Kinds are `<type>.<what>`.

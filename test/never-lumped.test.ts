@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { railwayFacts, type RailwayInvoice, type RailwayOptions } from "../src/connectors/railway/index.ts";
+import { dailyFacts, monthlyFacts, type CostRow } from "../src/connectors/datadog/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
+import { fixture } from "./helpers.ts";
 
 /**
  * A provider's period total (an invoice, a plan fee, a month's cost) is spread over the days of its period: by usage
@@ -49,5 +51,33 @@ describe("railway: an invoice's flat lines (plan, committed-spend top-up)", () =
         assert.ok(biggestDay(flat) < 0.05, `one day holds ${Math.round(biggestDay(flat) * 100)}% of the flat lines`);
         // The whole invoice is booked: usage (unsplit, no usage read) and the flat lines.
         assert.equal(total(r.facts), 2_000);
+    });
+});
+
+describe("datadog: a month's final cost (historical_cost)", () => {
+    it("is spread over the month's days, not booked on its 1st", () => {
+        // historical_cost: one row per month, dated its 1st, with the month's cost per product and charge type.
+        const rows = (fixture("datadog-historical.json") as { data: CostRow[] }).data.filter((r) => r.attributes?.date?.startsWith("2026-10"));
+        const r = monthlyFacts(rows, "datadog", "2026-10-01", "2026-10-31");
+        assert.equal(total(r.facts), 874.6);
+        assert.equal(byDay(r.facts).size, 31);
+        assert.ok(biggestDay(r.facts) < 0.05, `one day holds ${Math.round(biggestDay(r.facts) * 100)}% of the month`);
+        // A window that holds part of the month books only its days' share.
+        const part = monthlyFacts(rows, "datadog", "2026-10-15", "2026-10-31");
+        assert.equal(byDay(part.facts).size, 17);
+    });
+});
+
+describe("datadog: month-to-date estimated cost with days missing", () => {
+    it("spreads a running total's rise over the days it covers, not on the next day read", () => {
+        // estimated_cost (cumulative): Nov 1 and Nov 30 only, as the fixture serves it. The rise from Nov 1 to Nov 30
+        // is the cost of Nov 2 to Nov 30.
+        const rows = (fixture("datadog-estimated-daily.json") as { data: CostRow[] }).data.filter((r) => r.attributes?.date?.startsWith("2026-11"));
+        const r = dailyFacts(rows, "datadog", "2026-11-01", "2026-11-30");
+        assert.equal(total(r.facts), 1_000);
+        assert.equal(byDay(r.facts).get("2026-11-01"), 40);
+        assert.equal(byDay(r.facts).size, 30);
+        const rest = r.facts.filter((f) => f.date > "2026-11-01");
+        assert.ok(biggestDay(rest) < 0.05, `one day holds ${Math.round(biggestDay(rest) * 100)}% of Nov 2 to Nov 30`);
     });
 });

@@ -66,18 +66,28 @@ describe("datadog usage connector", () => {
     assert.equal(est[0].headers["DD-API-KEY"], "dd-api-placeholder");
     assert.equal(est[0].headers["DD-APPLICATION-KEY"], "dd-app-placeholder");
 
-    assert.deepEqual(out.facts.map(line).sort(), [
-      "2026-10-01 usage/invoice sku:APM hosts > other:On demand 216.00",
-      "2026-10-01 usage/invoice sku:Infrastructure hosts > other:On demand 450.00",
-      "2026-10-01 usage/invoice sku:Logs indexed (15 days) > other:On demand 54.25",
-      "2026-10-01 usage/invoice sku:Logs ingested > other:On demand 9.50",
-      "2026-10-01 usage/invoice sku:Synthetics API tests > other:On demand 144.85",
+    // October's final cost is spread over its 31 days (each charge in whole cents that add up to it); November's two
+    // rows (the 1st and the 30th) spread the rise between them over Nov 2 to Nov 30; December is day by day.
+    const day = (d: string) => out.facts.filter((f) => f.date === d).map(line).sort();
+    assert.deepEqual(day("2026-10-01"), [
+      "2026-10-01 usage/invoice sku:APM hosts > other:On demand 6.97",
+      "2026-10-01 usage/invoice sku:Infrastructure hosts > other:On demand 14.52",
+      "2026-10-01 usage/invoice sku:Logs indexed (15 days) > other:On demand 1.75",
+      "2026-10-01 usage/invoice sku:Logs ingested > other:On demand 0.31",
+      "2026-10-01 usage/invoice sku:Synthetics API tests > other:On demand 4.68",
+    ]);
+    assert.equal(new Set(out.facts.filter((f) => f.date.startsWith("2026-10")).map((f) => f.date)).size, 31);
+    assert.deepEqual(day("2026-11-01"), [
       "2026-11-01 usage/usage sku:Infrastructure hosts > other:On demand 15.00",
       "2026-11-01 usage/usage sku:Logs indexed (15 days) > other:On demand 5.00",
       "2026-11-01 usage/usage sku:Synthetics API tests > other:On demand 20.00",
-      "2026-11-30 usage/usage sku:Infrastructure hosts > other:On demand 435.00",
-      "2026-11-30 usage/usage sku:Logs indexed (15 days) > other:On demand 145.00",
-      "2026-11-30 usage/usage sku:Synthetics API tests > other:On demand 380.00",
+    ]);
+    assert.deepEqual(day("2026-11-30"), [
+      "2026-11-30 usage/usage sku:Infrastructure hosts > other:On demand 15.00",
+      "2026-11-30 usage/usage sku:Logs indexed (15 days) > other:On demand 5.00",
+      "2026-11-30 usage/usage sku:Synthetics API tests > other:On demand 13.10",
+    ]);
+    assert.deepEqual(out.facts.filter((f) => f.date >= "2026-12-01").map(line).sort(), [
       "2026-12-01 usage/usage sku:APM hosts > other:On demand 9.00",
       "2026-12-01 usage/usage sku:Infrastructure hosts > other:On demand 18.00",
       "2026-12-01 usage/usage sku:Synthetics API tests > other:On demand 15.00",
@@ -110,11 +120,12 @@ describe("datadog usage connector", () => {
   it("adds sales tax per day when a tax rate is set, so totals match the card charges", async () => {
     const out = await datadog.collect!(ctx(fakeDatadog([]), [], "2026-10-01", "2026-12-12", { tax_rate: 0.105 }));
     const tax = out.facts.filter((f) => f.kind === "tax");
-    const oct = tax.find((f) => f.date === "2026-10-01")!;
-    assert.ok(Math.abs(oct.net - 91.833) < 1e-9);
-    assert.equal(oct.path.length, 1);
-    assert.equal(oct.path[0].name, "Sales tax");
-    assert.equal(tax.length, 5);
+    // A tax line on every day with cost: October's 31, Nov 1 to Nov 30, Dec 1 and 2. October's adds up to 10.5% of it.
+    const oct = tax.filter((f) => f.date.startsWith("2026-10"));
+    assert.ok(Math.abs(oct.reduce((t, f) => t + f.net, 0) - 91.833) < 1e-6);
+    assert.equal(oct[0].path.length, 1);
+    assert.equal(oct[0].path[0].name, "Sales tax");
+    assert.equal(tax.length, 31 + 30 + 2);
   });
 
   it("counts a charge with no cost as unreadable, never as $0", async () => {
@@ -190,7 +201,7 @@ describe("datadog derive from the raw store", () => {
   const row = (date: string, cost: number) => ({ type: "cost_by_org", attributes: { date, charges: [{ product_name: "infra_host", charge_type: "on_demand", cost }] } });
   const ctx = { id: "dd", options: o, window: { from: "2026-09-01", to: "2026-10-31", backfill: false }, now: new Date("2026-12-12T00:00:00Z"), log: () => {} };
 
-  it("a month stored day by day stays day by day after it ages out of the estimated range; a month with only its final row is one invoice", () => {
+  it("a month stored day by day stays day by day after it ages out of the estimated range; a month with only its final row is one invoice over its days", () => {
     const records = [
       { kind: "datadog.historical", key: "2026-09-01", day: "2026-09-01", payload: row("2026-09-01T00:00:00Z", 300) },
       { kind: "datadog.historical", key: "2026-10-01", day: "2026-10-01", payload: row("2026-10-01T00:00:00Z", 999) },
@@ -198,6 +209,9 @@ describe("datadog derive from the raw store", () => {
       { kind: "datadog.estimated", key: "2026-10-02", day: "2026-10-02", payload: row("2026-10-02T00:00:00Z", 25) },
     ];
     const out = datadog.derive!(records, ctx);
-    assert.deepEqual(out.facts.map((f) => [f.date, f.basis, f.net]), [["2026-09-01", "invoice", 300], ["2026-10-01", "usage", 10], ["2026-10-02", "usage", 15]]);
+    const sept = out.facts.filter((f) => f.date.startsWith("2026-09"));
+    assert.equal(sept.length, 30);
+    assert.ok(sept.every((f) => f.basis === "invoice" && f.net === 10));
+    assert.deepEqual(out.facts.filter((f) => f.date >= "2026-10-01").map((f) => [f.date, f.basis, f.net]), [["2026-10-01", "usage", 10], ["2026-10-02", "usage", 15]]);
   });
 });

@@ -91,8 +91,13 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.equal(month(facts, "2026-10"), 310, "October fell to $0 with no meters stored for it");
         assert.deepEqual(first.sources.map((x) => `${x.state} ${x.gaps ?? 0}`), ["ok 1"]);
         assert.equal(month(facts, "2026-11"), 150);
-        // The next run reads October's meters; the rebuild, not done while rows waited for meters, books them.
-        assert.deepEqual((await run("2026-12-10T21:00:00Z")).sources.map((x) => `${x.state} ${x.gaps ?? 0}`), ["ok 0"]);
+        // The failed month does not hold the read back: the days after it are marked read, and it waits for its retry.
+        const cov = await db.query<{ to_day: string }>("select max(to_day)::text as to_day from raw_fetch where connector = 'ls'");
+        assert.ok(cov.rows[0].to_day >= "2026-12-01", JSON.stringify(cov.rows));
+        const marks = await db.query<{ name: string }>("select name from marker where starts_with(name, 'gap-retry#ls#')");
+        assert.deepEqual(marks.rows.map((r) => r.name.split("#").slice(2, 5).join(" ")), ["2026-10-01 2026-10-31 1"]);
+        // Its retry is due seven hours on: that run reads October's meters; the rebuild, not done while rows waited for meters, books them.
+        assert.deepEqual((await run("2026-12-11T03:00:00Z")).sources.map((x) => `${x.state} ${x.gaps ?? 0}`), ["ok 0"]);
         facts = await loadFacts(db, "2026-10-01");
         assert.equal(month(facts, "2026-10"), 200);
         assert.equal(month(facts, "2026-11"), 150);

@@ -234,8 +234,8 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
             billed.push({ month, meter: READ_MARK, value: 0, groups: null });
         } catch (err) {
             const error = safeError(err);
-            ctx.log({ event: "langsmith_billed_gap", month, error, reason: "this month's billed meters were not read: its stored facts stay, and the next run reads it again" });
-            billedGaps.push({ from: month, to: monthEnd(month), what: "billed meters", error });
+            ctx.log({ event: "langsmith_billed_gap", month, error, reason: "this month's billed meters were not read: its stored facts stay, and a later run reads it again (retry)" });
+            billedGaps.push({ from: month, to: monthEnd(month), what: "billed meters", error, retry: true });
         }
     }
     ctx.log({ event: "langsmith_billed_read", plan_started_on: plan.started_on?.slice(0, 10) ?? null, months: months.length, meters: billed.filter((r) => r.meter !== READ_MARK).length, usd: Math.round(billed.reduce((t, r) => t + r.value, 0) * 100) / 100 });

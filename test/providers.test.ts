@@ -425,3 +425,101 @@ describe("OpenRouter: a new key has no history for a spike ratio (its 7 day figu
     assert.ok(e.reasons.some((r) => /x the 7 day average/.test(r.text)), why(e));
   });
 });
+
+describe("Every key source: a key under 48 h old has too little history for a spike ratio (one shared rule in evaluate)", () => {
+  // The example: a key made 30 h ago spends $50 in its first 6 h and $100 in the last 24 h. Spend before the last 24 h
+  // is > 0, so the history check passes; the 7 day daily average is ~$21, so the ratio is ~4.5x and ~$75 over the floor.
+  const why = (e: ReturnType<typeof evaluate>) => e.reasons.map((r) => r.text).join("; ");
+  const ratio = (e: ReturnType<typeof evaluate>) => e.reasons.some((r) => /x the 7 day average/.test(r.text));
+
+  // OpenAI: one project with one key, and daily cost buckets for that key. NOW is Wed 2026-12-09 17:05 UTC.
+  const oaFetch = (key: Record<string, unknown>, days: Record<string, number>): FetchLike => async (url) => {
+    const u = new URL(url);
+    let body: unknown = { object: "list", data: [], has_more: false };
+    if (u.pathname === "/v1/organization/projects") body = { object: "list", data: [{ id: "proj_x", object: "organization.project", name: "Sandbox", archived_at: null, status: "active" }], has_more: false };
+    else if (u.pathname === "/v1/organization/projects/proj_x/api_keys") body = { object: "list", data: [key], has_more: false };
+    else if (u.pathname === "/v1/organization/costs") {
+      body = {
+        object: "page",
+        data: Object.entries(days).map(([day, usd]) => {
+          const start = Date.parse(`${day}T00:00:00Z`) / 1000;
+          return { object: "bucket", start_time: start, end_time: start + 86400, results: [{ object: "organization.costs.result", amount: { value: usd, currency: "usd" }, line_item: null, project_id: "proj_x", api_key_id: key.id }] };
+        }),
+        has_more: false,
+        next_page: null,
+      };
+    }
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const oaKey = (over: Record<string, unknown>) => ({ object: "organization.project.api_key", id: "key_young", name: "young-key", redacted_value: "sk-...", created_at: Date.parse("2026-11-01T00:00:00Z") / 1000, owner: { type: "service_account", service_account: { id: "svc_x", name: "svc" } }, spend_limit: null, ...over });
+  const oaRead = async (k: Record<string, unknown>, days: Record<string, number>) => {
+    const r = await collectOpenAI({ fetchImpl: oaFetch(k, days), apiKey: "test", now: NOW, ...openaiDeps(fixtureConfig()) });
+    const w = r.watches.find((x) => x.id === "openai#key#key_young")!;
+    return { w, e: evaluate(w, NOW) };
+  };
+  // Made Tue 11:05 UTC (30 h before NOW): $50 Tue 11:05-17:05, then $100 evenly over the last 24 h ($28.82 of it on Tue).
+  const youngDays = { "2026-12-08": 78.82, "2026-12-09": 71.18 };
+  const thirtyHoursAgo = Date.parse("2026-12-08T11:05:00Z") / 1000;
+
+  it("OpenAI: no spike for a key made 30 h ago ($50 in its first 6 h, $100 in the last 24 h)", async () => {
+    const { w, e } = await oaRead(oaKey({ created_at: thirtyHoursAgo }), youngDays);
+    near(w.spend7dUsd, 150);
+    near(w.spend24hUsd, 93.9, 0.1);
+    assert.equal(e.level, Level.OK, why(e));
+    assert.ok(!ratio(e), why(e));
+  });
+
+  it("OpenAI: an old key with a real spike still alerts ($10 a day, then $150 today)", async () => {
+    const { e } = await oaRead(oaKey({}), { "2026-12-03": 10, "2026-12-04": 10, "2026-12-05": 10, "2026-12-06": 10, "2026-12-07": 10, "2026-12-08": 10, "2026-12-09": 150 });
+    assert.equal(e.level, Level.URGENT, why(e));
+    assert.ok(ratio(e), why(e));
+  });
+
+  it("OpenAI: a key with no created_at has no age signal and keeps the history check (the same spend alerts)", async () => {
+    const { e } = await oaRead(oaKey({ created_at: undefined }), youngDays);
+    assert.equal(e.level, Level.URGENT, why(e));
+    assert.ok(ratio(e), why(e));
+  });
+
+  it("OpenAI: a young key over its enforced spend limit is still CRITICAL", async () => {
+    const { e } = await oaRead(oaKey({ created_at: thirtyHoursAgo, spend_limit: { threshold_amount: 5000, interval: "month", enforcement: { status: "enforcing" } } }), youngDays);
+    assert.equal(e.level, Level.CRITICAL, why(e));
+    assert.ok(e.reasons.some((r) => r.text === "limit reached, requests are blocked"), why(e));
+    assert.ok(!ratio(e), why(e));
+  });
+
+  // OpenRouter: Sun 2026-12-13 17:05 UTC, 6.7 days into the week, so the week to date is close to a real 7 days.
+  const SUN = new Date("2026-12-13T17:05:00Z");
+  const orFetch = (keys: unknown): FetchLike => async (url) => {
+    const u = new URL(url);
+    const body = u.pathname.endsWith("/credits") ? { data: { total_credits: 10000, total_usage: 10 } } : keysFrom(u, keys);
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const orRead = async (over: Record<string, unknown>) => {
+    const state = new MemoryState();
+    await state.putSnapshot("openrouter#key#hyoung", "2026-12-12T17:00:00.000Z", { usageUsd: 50, at: "2026-12-12T17:05:00Z" });
+    const k = { hash: "hyoung", name: "young", label: null, disabled: false, limit: null, limit_remaining: null, limit_reset: null, usage: 150, usage_daily: 70, usage_weekly: 150, usage_monthly: 150, created_at: "2026-12-12T11:05:00Z", updated_at: null, ...over };
+    const r = await collectOpenRouter({ fetchImpl: orFetch({ data: [k] }), apiKey: "test", now: SUN, owners: fixtureConfig().owners, state });
+    const w = r.watches.find((x) => x.kind === "key")!;
+    return { w, e: evaluate(w, SUN) };
+  };
+
+  it("OpenRouter: no spike for a key made 30 h ago ($50 in its first 6 h, $100 in the last 24 h)", async () => {
+    const { w, e } = await orRead({});
+    assert.equal(w.spend24hUsd, 100);
+    assert.equal(e.level, Level.OK, why(e));
+    assert.ok(!ratio(e), why(e));
+  });
+
+  it("OpenRouter: the same spend on an old key is a spike", async () => {
+    const { e } = await orRead({ created_at: "2026-11-01T00:00:00Z" });
+    assert.equal(e.level, Level.URGENT, why(e));
+    assert.ok(ratio(e), why(e));
+  });
+
+  it("OpenRouter: a young disabled key with recent spend is still CRITICAL", async () => {
+    const { e } = await orRead({ disabled: true });
+    assert.equal(e.level, Level.CRITICAL, why(e));
+    assert.ok(e.reasons.some((r) => r.text === "key is disabled but had spend in the last 7 days"), why(e));
+  });
+});

@@ -5,6 +5,7 @@ Each release has a section here. The release workflow uses the section as the Gi
 ## Unreleased
 
 - **Spend spikes need real money to be URGENT or CRITICAL.** A spike at 5x its baseline is URGENT only when the day is also $250 over the baseline (`checks.spike.urgent_floor`), and at 10x it is CRITICAL only when it is $500 over (`checks.spike.critical_floor`). Under those it stays WARN. Before, a ratio alone set the level, so a contributor going from $15 to $155 a day was CRITICAL and mentioned people. $2,000 over the baseline is still CRITICAL at any ratio (`critical_over`).
+- **No spike ratio for any key under 48 hours old.** The rule from 0.11.2 now applies to every key source, not only OpenRouter. A key made under 48 hours ago has too little history for a 24 h vs 7 day ratio: an OpenAI key made 30 hours ago that spent $50 in its first 6 hours and $100 since raised a false URGENT (4.4x). The key age comes from the provider (`created_at` on OpenAI and OpenRouter keys). A key with no creation time keeps the old history check. The disabled-key, limit, runway and $300 in 24 h alerts still apply to a young key.
 
 ## 0.11.2 (2026-12-16)
 

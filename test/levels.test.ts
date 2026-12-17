@@ -179,3 +179,38 @@ describe("evaluate: a spike needs real money and some history (alert review, Dec
     assert.ok(e.reasons.some((r) => r.text === "limit reached, requests are blocked"));
   });
 });
+
+describe("evaluate: a key under 48 h old gets no spike ratio, whatever the provider", () => {
+  const hoursAgo = (h: number) => new Date(NOW.getTime() - h * 3_600_000);
+  const why = (e: ReturnType<typeof evaluate>) => e.reasons.map((r) => r.text).join("; ");
+  // $50 in the first 6 h, $100 in the last 24 h: history check passes, ~4.7x, ~$79 over the floor.
+  const shape = { spend24hUsd: 100, spend7dUsd: 150 };
+  for (const platform of ["openai", "openrouter", "anthropic"]) {
+    it(`${platform}: no ratio for a key made 30 h ago`, () => {
+      const e = evaluate(watch({ platform, ...shape, createdAt: hoursAgo(30) }), NOW);
+      assert.equal(e.level, Level.OK, why(e));
+      assert.ok(e.reasons.some((r) => r.text === "key is under 48 h old: no spike ratio"), why(e));
+    });
+  }
+  it("the same spend on a key 48 h old or older is a spike", () => {
+    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(48) }), NOW).level, Level.URGENT);
+  });
+  it("an unknown creation time keeps the history check (the same spend is a spike)", () => {
+    assert.equal(evaluate(watch({ ...shape, createdAt: null }), NOW).level, Level.URGENT);
+  });
+  it("a creation time a few minutes ahead is clock skew (young); a day ahead is bad data (old)", () => {
+    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(-0.05) }), NOW).level, Level.OK);
+    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(-24) }), NOW).level, Level.URGENT);
+  });
+  it("other rules still apply to a young key: disabled with spend, used-up limit, $300 in 24 h", () => {
+    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(30), disabled: true }), NOW).level, Level.CRITICAL);
+    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(30), limitUsd: 100, remainingUsd: 0 }), NOW).level, Level.CRITICAL);
+    const big = evaluate(watch({ spend24hUsd: 400, spend7dUsd: 450, createdAt: hoursAgo(30) }), NOW);
+    assert.equal(big.level, Level.URGENT);
+    assert.ok(big.reasons.some((r) => r.text === "$400 in 24 h (> $300 on one key)"), why(big));
+  });
+  it("only keys: a balance's creation time is ignored", () => {
+    const e = evaluate(watch({ kind: "balance", remainingUsd: 10_000, ...shape, createdAt: hoursAgo(30) }), NOW);
+    assert.ok(!e.reasons.some((r) => /48 h old/.test(r.text)), why(e));
+  });
+});

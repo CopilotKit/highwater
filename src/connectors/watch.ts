@@ -6,7 +6,7 @@ export type WatchSpec = Pick<Watch, "id" | "platform" | "kind" | "name" | "ref" 
 
 /**
  * One runway watch (a key, a project budget, an org limit, a balance) with the defaults: no owner, project or team, no
- * limit, nothing known about spend or reset, enforced, not disabled, spike ratio on, no notes. Fields keep the Watch order.
+ * limit, nothing known about spend or reset, enforced, not disabled, creation time unknown, no notes. Fields keep the Watch order.
  */
 export function watch(s: WatchSpec): Watch {
   return {
@@ -28,11 +28,16 @@ export function watch(s: WatchSpec): Watch {
     resetLabel: s.resetLabel ?? null,
     enforced: s.enforced ?? true,
     disabled: s.disabled ?? false,
-    noSpikeRatio: s.noSpikeRatio ?? false,
+    createdAt: s.createdAt ?? null,
     source: s.source,
     consoleUrl: s.consoleUrl,
     notes: s.notes ?? [],
   };
+}
+
+/** A provider timestamp (epoch ms) as `Watch.createdAt`: null when it is missing or does not parse (an old key). */
+export function createdAtFrom(ms: number): Date | null {
+  return Number.isFinite(ms) ? new Date(ms) : null;
 }
 
 /** A resolved owner (ai-config resolveOwner) as watch fields. */

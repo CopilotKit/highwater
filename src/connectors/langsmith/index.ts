@@ -210,9 +210,11 @@ export function billedMonths(plan: LangsmithPlan, from: string, to: string): str
 }
 
 /**
- * The vendor read: the plan, the billed meters of every month from the plan's first month to the window's end (not only
- * the window's months: a month counted before is split by its meters once they are stored), and every count, a month per
- * request. A month whose billed read fails is a gap; the rest is stored.
+ * The vendor read: the plan, the billed meters, and every count, a month per request. Billed meters are read for the
+ * window's months (the current month, and the last one until its meters close), and once for each earlier month from
+ * the plan's first that has none stored yet (a month counted before is split by its meters once they are stored). A
+ * closed month already stored is not read again; one waiting for its retry is read when the retry is due. A month whose
+ * billed read fails is a retry gap; the rest is stored.
  */
 export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Promise<FetchOutput> {
     const client = vendorClient({ source: SOURCE, base: ctx.options.host.replace(/\/+$/, ""), headers: { "X-API-Key": ctx.secrets.api_key_env }, fetchImpl: ctx.fetchImpl, log: ctx.log });
@@ -223,7 +225,13 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
     const billedGaps: ReadGap[] = [];
     let billedRead = 0;
     const first = firstBilledMonth(plan);
-    const months = first ? billedMonths(plan, first, ctx.window.to) : [];
+    const stored = new Set((ctx.storedKeys ? await ctx.storedKeys(LANGSMITH_KINDS.billed) : []).filter((k) => k.endsWith(`|${READ_MARK}`)).map((k) => k.slice(0, 10)));
+    // Earlier months read by an earlier chunk of this read.
+    const done = (ctx.readCache?.get("langsmith.billed_months") as Set<string> | undefined) ?? new Set<string>();
+    ctx.readCache?.set("langsmith.billed_months", done);
+    const waiting = (m: string) => (ctx.retrying ?? []).some((r) => r.from <= monthEnd(m) && r.to >= m);
+    const months = (first ? billedMonths(plan, first, ctx.window.to) : []).filter((m) => monthEnd(m) >= ctx.window.from || (!stored.has(m) && !done.has(m) && !waiting(m)));
+    for (const m of months) done.add(m);
     for (const month of months) {
         const q = new URLSearchParams({ starting_on: `${month}T00:00:00Z`, ending_before: `${addMonths(month, 1)}T00:00:00Z` });
         try {

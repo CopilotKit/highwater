@@ -86,6 +86,11 @@ export async function writeRaw(db: Db, connector: string, read: RawRead, log: Db
   return res;
 }
 
+/** The keys of a connector's stored records of one kind. */
+export async function rawKeys(db: Db, connector: string, kind: string): Promise<string[]> {
+  return (await db.query<{ key: string }>("select key from raw_record where connector = $1 and kind = $2", [connector, kind])).rows.map((r) => r.key);
+}
+
 /** A connector's stored records: metadata (no day) and every record dated in [from, to]. */
 export async function loadRaw(db: Db, connector: string, range: DayRange): Promise<RawRecord[]> {
   const r = await db.query<{ kind: string; key: string; day: string | null; payload: unknown }>(

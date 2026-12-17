@@ -34,10 +34,11 @@ const BILLED: Record<string, Json[]> = {
     "2026-12-01": [meter("Deployment", "2026-12-01", "2027-01-01", 40)],
 };
 
-function fake(plan: boolean, failing: string[] = []): FetchLike {
+function fake(plan: boolean, failing: string[] = [], started = "2026-10-01", billedCalls: string[] = []): FetchLike {
     return async (url) => {
         const u = new URL(url);
-        if (u.pathname === "/api/v1/orgs/current/billing") return ok({ current_plan: plan ? { tier: "plus", started_on: "2026-10-01T00:00:00+00:00" } : null });
+        if (u.pathname === "/api/v1/orgs/current/billing") return ok({ current_plan: plan ? { tier: "plus", started_on: `${started}T00:00:00+00:00` } : null });
+        if (u.pathname === "/api/v1/orgs/current/billing/usage") billedCalls.push(u.searchParams.get("starting_on")!.slice(0, 10));
         const m = u.searchParams.get("starting_on")?.slice(0, 10) ?? "";
         if (u.pathname === "/api/v1/orgs/current/billing/usage") return failing.includes(m) ? { ok: false, status: 404, json: async () => ({}) } : ok(BILLED[m] ?? []);
         const span = days(u.searchParams.get("start_time")!.slice(0, 10), u.searchParams.get("end_time")!.slice(0, 10)).slice(0, -1);
@@ -83,7 +84,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.equal(month(await loadFacts(db, "2026-10-01"), "2026-10"), 310);
 
         const env = { TEST_LANGSMITH: "k", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
-        const run = (now: string, failing: string[] = []) => collectOnce({ config, db, env, now: new Date(now), fetchImpl: fake(true, failing), log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["ls"], force: true });
+        const run = (now: string, failing: string[] = [], calls: string[] = []) => collectOnce({ config, db, env, now: new Date(now), fetchImpl: fake(true, failing, "2026-10-01", calls), log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["ls"], force: true });
         // The deploy, while October's meters fail to read: November and December take their meters, October keeps its
         // stored facts (never $0), and its failed read is a gap.
         const first = await run("2026-12-10T20:00:00Z", ["2026-10-01"]);
@@ -96,11 +97,40 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.ok(cov.rows[0].to_day >= "2026-12-01", JSON.stringify(cov.rows));
         const marks = await db.query<{ name: string }>("select name from marker where starts_with(name, 'gap-retry#ls#')");
         assert.deepEqual(marks.rows.map((r) => r.name.split("#").slice(2, 5).join(" ")), ["2026-10-01 2026-10-31 1"]);
+        // An hour on, October's retry is not due: its meters are not asked for, and it is still a gap.
+        const calls: string[] = [];
+        assert.deepEqual((await run("2026-12-10T21:00:00Z", [], calls)).sources.map((x) => `${x.state} ${x.gaps ?? 0}`), ["ok 1"]);
+        assert.ok(!calls.includes("2026-10-01"), calls.join(" "));
         // Its retry is due seven hours on: that run reads October's meters; the rebuild, not done while rows waited for meters, books them.
         assert.deepEqual((await run("2026-12-11T03:00:00Z")).sources.map((x) => `${x.state} ${x.gaps ?? 0}`), ["ok 0"]);
         facts = await loadFacts(db, "2026-10-01");
         assert.equal(month(facts, "2026-10"), 200);
         assert.equal(month(facts, "2026-11"), 150);
         assert.equal(month(facts, "2026-12"), 40);
+    });
+
+    it("reads a closed month's billed meters once: later runs read only the window's months", async () => {
+        const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-11-01 }
+connectors:
+  ls_old: { type: langsmith, auth: { api_key_env: TEST_LANGSMITH } }
+services:
+  langsmith: { name: LangSmith, vendor: langsmith, category: ai-tooling }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+        const env = { TEST_LANGSMITH: "k", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+        const run = async (now: string) => {
+            const calls: string[] = [];
+            const r = await collectOnce({ config, db, env, now: new Date(now), fetchImpl: fake(true, [], "2024-01-01", calls), log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["ls_old"], force: true });
+            assert.deepEqual(r.sources.map((x) => x.state), ["ok"]);
+            return calls;
+        };
+        // The first run reads every month of the plan once (Jan 2024 to Dec 2026).
+        assert.equal(new Set(await run("2026-12-10T20:00:00Z")).size, 36);
+        // The next run reads only December, the window's month.
+        assert.deepEqual(await run("2026-12-10T21:00:00Z"), ["2026-12-01"]);
     });
 });

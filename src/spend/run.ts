@@ -23,7 +23,7 @@ import {
 import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
 import { rawPair } from "../connectors/raw.ts";
 import { errorDetail, errorFields, safeError } from "../errors.ts";
-import { loadCoverage, mergeRanges, writeRaw } from "../raw-store.ts";
+import { loadCoverage, mergeRanges, rawKeys, writeRaw } from "../raw-store.ts";
 import type { NotionApi } from "../notion-http.ts";
 import { rewritePage, updateServiceRow, upsertAlerts } from "../outputs/notion.ts";
 import { digestChartSvg, readDigestChart, renderPng } from "../outputs/chart.ts";
@@ -235,7 +235,8 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     try {
       for (const range of chunks) {
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
-        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache });
+        const retrying = retries.filter((r) => r.next > nowIso).map((r) => ({ from: r.from, to: r.to }));
+        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => rawKeys(o.db, k.id, kind), retrying });
         // The connector's covered days: from earlier when it reads whole months, to earlier when its last days can still
         // change (they are not marked read, so the next run reads them again).
         const read = f.covered ? { from: f.covered.from < range.from ? f.covered.from : range.from, to: f.covered.to < range.to ? f.covered.to : range.to } : range;

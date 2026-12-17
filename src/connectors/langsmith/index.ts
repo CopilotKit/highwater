@@ -1,11 +1,12 @@
 import { envName, object, string } from "../../config/schema.ts";
+import { safeError } from "../../errors.ts";
 import { listField } from "../../http.ts";
-import { addDays, addMonths, daySpans, monthStart, monthStarts } from "../../time.ts";
+import { addDays, addMonths, daySpans, monthEnd, monthStart, monthStarts } from "../../time.ts";
 import { vendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, pathKey } from "../facts.ts";
 import { readSpans, sideKind } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
-import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord, type ReadGap } from "../types.ts";
 import { historyCap } from "../history.ts";
 
 /**
@@ -115,6 +116,9 @@ export function billedRows(month: string, body: OrgUsage[]): LangsmithBilledRow[
         .map((u) => ({ month, meter: u.billable_metric_name!.slice(LSU.length), value: u.value as number, groups: u.groups ?? null }));
 }
 
+/** Stored with every month's billed read, meters or none: the month was read (no meter is $0, not "not read yet"). */
+export const READ_MARK = "";
+
 const NO_WORKSPACE = "(no workspace)";
 
 const usageRow = (read: LangsmithUsageRow["read"], u: UsageRecord): LangsmithUsageRow => ({
@@ -161,6 +165,7 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
     const wsNames = new Map(rows.map((r) => [r.workspace_id, r.workspace_name]));
     let unsplit = 0;
     for (const m of billed) {
+        if (m.meter === READ_MARK) continue;
         const by = SPLIT_BY[m.meter];
         // Per workspace when the groups add up to the meter; else the whole meter over every workspace.
         const groups = Object.entries(m.groups ?? {}).filter((e): e is [string, number] => typeof e[1] === "number");
@@ -191,31 +196,50 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
     return { ...b.result(), unsplit: Math.round(unsplit * 100) / 100 };
 }
 
-/** The months of [from, to] whose billed meters are dollars: from the current plan's first whole month. */
-export function billedMonths(plan: LangsmithPlan, from: string, to: string): string[] {
+/** The current plan's first whole month: billed meters are dollars from it on. Null: no plan. */
+export function firstBilledMonth(plan: LangsmithPlan): string | null {
     const start = plan.started_on?.slice(0, 10);
-    if (!start) return [];
-    const first = start === monthStart(start) ? start : addMonths(start, 1);
-    return monthStarts(from, to).filter((m) => m >= first);
+    if (!start) return null;
+    return start === monthStart(start) ? start : addMonths(start, 1);
 }
 
-/** The vendor read: the plan, each month's billed meters from the plan's start, and every count, a month per request. */
+/** The months of [from, to] whose billed meters are dollars: from the current plan's first whole month. */
+export function billedMonths(plan: LangsmithPlan, from: string, to: string): string[] {
+    const first = firstBilledMonth(plan);
+    return first ? monthStarts(from, to).filter((m) => m >= first) : [];
+}
+
+/**
+ * The vendor read: the plan, the billed meters of every month from the plan's first month to the window's end (not only
+ * the window's months: a month counted before is split by its meters once they are stored), and every count, a month per
+ * request. A month whose billed read fails is a gap; the rest is stored.
+ */
 export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Promise<FetchOutput> {
     const client = vendorClient({ source: SOURCE, base: ctx.options.host.replace(/\/+$/, ""), headers: { "X-API-Key": ctx.secrets.api_key_env }, fetchImpl: ctx.fetchImpl, log: ctx.log });
     const info = (await client.get(PLAN_PATH, { path: PLAN_PATH })) as { current_plan?: { started_on?: unknown; tier?: unknown } | null } | null;
     const cp = info?.current_plan;
     const plan: LangsmithPlan = { started_on: typeof cp?.started_on === "string" ? cp.started_on : null, tier: typeof cp?.tier === "string" ? cp.tier : null };
     const billed: LangsmithBilledRow[] = [];
+    const billedGaps: ReadGap[] = [];
     let billedRead = 0;
-    for (const month of billedMonths(plan, ctx.window.from, ctx.window.to)) {
+    const first = firstBilledMonth(plan);
+    const months = first ? billedMonths(plan, first, ctx.window.to) : [];
+    for (const month of months) {
         const q = new URLSearchParams({ starting_on: `${month}T00:00:00Z`, ending_before: `${addMonths(month, 1)}T00:00:00Z` });
-        const body = await client.get(`${BILLED_PATH}?${q}`, { path: BILLED_PATH });
-        if (!Array.isArray(body)) throw new Error(`${SOURCE}: ${BILLED_PATH} did not answer a list`);
-        billedRead += body.length;
-        for (const r of billedRows(month, body as OrgUsage[])) billed.push(r);
+        try {
+            const body = await client.get(`${BILLED_PATH}?${q}`, { path: BILLED_PATH });
+            if (!Array.isArray(body)) throw new Error(`${SOURCE}: ${BILLED_PATH} did not answer a list`);
+            billedRead += body.length;
+            for (const r of billedRows(month, body as OrgUsage[])) billed.push(r);
+            billed.push({ month, meter: READ_MARK, value: 0, groups: null });
+        } catch (err) {
+            const error = safeError(err);
+            ctx.log({ event: "langsmith_billed_gap", month, error, reason: "this month's billed meters were not read: its stored facts stay, and the next run reads it again" });
+            billedGaps.push({ from: month, to: monthEnd(month), what: "billed meters", error });
+        }
     }
-    ctx.log({ event: "langsmith_billed_read", plan_started_on: plan.started_on?.slice(0, 10) ?? null, months: billedMonths(plan, ctx.window.from, ctx.window.to).length, meters: billed.length, usd: Math.round(billed.reduce((t, r) => t + r.value, 0) * 100) / 100 });
-    return readSpans<LangsmithUsageRow>(ctx, {
+    ctx.log({ event: "langsmith_billed_read", plan_started_on: plan.started_on?.slice(0, 10) ?? null, months: months.length, meters: billed.filter((r) => r.meter !== READ_MARK).length, usd: Math.round(billed.reduce((t, r) => t + r.value, 0) * 100) / 100 });
+    const out = await readSpans<LangsmithUsageRow>(ctx, {
         meta: entityRecords(LANGSMITH_KINDS.plan, [plan], () => "current"),
         side: [{ ...sideKind(LANGSMITH_KINDS.billed, billed, (r) => r.month, (rows) => bucketRecords(LANGSMITH_KINDS.billed, rows, (r) => r.month, (r) => `${r.month}|${r.meter}`)), rows: billedRead }],
         source: SOURCE,
@@ -238,15 +262,34 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
         clip: true,
         records: (rows) => bucketRecords(LANGSMITH_KINDS.usage, rows, (r) => r.day, (r) => `${r.day}|${r.read}|${r.workspace_id}|${r.project_id}`),
     });
+    return billedGaps.length ? { ...out, gaps: [...billedGaps, ...(out.gaps ?? [])] } : out;
+}
+
+/**
+ * The months of the counts that have no billed read stored although their meters are dollars (from the plan's first
+ * month; every month when no plan is stored yet). Their facts are not derived, so what is stored for them stays.
+ */
+export function unbilledMonths(rows: LangsmithUsageRow[], billed: LangsmithBilledRow[], plan: LangsmithPlan | undefined): string[] {
+    const read = new Set(billed.map((b) => b.month));
+    const first = plan ? firstBilledMonth(plan) : "";
+    const months = new Set(rows.map((r) => (isDay(r.day) ? monthStart(r.day) : "")).filter((m) => m && first != null && m >= first && !read.has(m)));
+    return [...months].sort();
 }
 
 /** Stored counts and billed meters -> facts at workspace > project > meter. No vendor call. */
 export function deriveLangsmith(records: RawRecord[], ctx: DeriveContext<LangsmithOptions>): CollectOutput {
     const billed = bucketRows<LangsmithBilledRow>(records, LANGSMITH_KINDS.billed);
-    const r = langsmithFacts(bucketRows<LangsmithUsageRow>(records, LANGSMITH_KINDS.usage), billed, ctx.options, ctx.window.from, ctx.window.to);
-    if (r.unsplit) ctx.log({ event: "langsmith_billed_unsplit", usd: r.unsplit, reason: "billed meters with no count to split them: one workspace line on the month's 1st" });
     const plan = payloads<LangsmithPlan>(records, LANGSMITH_KINDS.plan)[0];
-    return derived(ctx, "langsmith_derived", r, { workspaces: distinct(r.facts, 0), projects: distinct(r.facts, 1), billed_months: new Set(billed.map((b) => b.month)).size, plan_started_on: plan?.started_on?.slice(0, 10) ?? null });
+    const all = bucketRows<LangsmithUsageRow>(records, LANGSMITH_KINDS.usage);
+    // A month whose meters are not stored yet (a rebuild from records read before the meters were): never booked at $0.
+    // Its stored facts are kept (keep); the next read stores its meters.
+    const missing = unbilledMonths(all, billed, plan).filter((m) => monthEnd(m) >= ctx.window.from && m <= ctx.window.to);
+    const rows = missing.length ? all.filter((x) => !missing.includes(monthStart(x.day))) : all;
+    const r = langsmithFacts(rows, billed, ctx.options, ctx.window.from, ctx.window.to);
+    if (missing.length) ctx.log({ event: "langsmith_billed_missing", months: missing, reason: "counts with no billed meters stored for their month: not derived, what is stored stays, and the next read stores the meters" });
+    if (r.unsplit) ctx.log({ event: "langsmith_billed_unsplit", usd: r.unsplit, reason: "billed meters with no count to split them: one workspace line on the month's 1st" });
+    const out = derived(ctx, "langsmith_derived", r, { workspaces: distinct(r.facts, 0), projects: distinct(r.facts, 1), billed_months: new Set(billed.map((b) => b.month)).size, plan_started_on: plan?.started_on?.slice(0, 10) ?? null, unbilled_months: missing.length });
+    return missing.length ? { ...out, keep: missing.map((m) => ({ from: m, to: monthEnd(m) })) } : out;
 }
 
 /** Facts for the window (fetch, then derive). Read-only and safe to re-run. */

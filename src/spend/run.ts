@@ -304,7 +304,9 @@ export const DERIVE_REBUILD_TRIES = 3;
  * whole raw coverage once, from the raw store alone (no vendor call), then remember the version. One connector's failed
  * rebuild is logged (derive_version_rebuild_failed) and never stops the others or the run's alerts, digest and Notion;
  * the next run tries again, and after DERIVE_REBUILD_TRIES failed runs it is given up (derive_version_rebuild_abandoned,
- * the version marked done): it does not retry forever. The next reads still re-derive their own days.
+ * the version marked done): it does not retry forever. The next reads still re-derive their own days. A rebuild with
+ * rows it could not use (records the new derive needs are not stored yet, e.g. LangSmith's billed meters) kept what was
+ * stored for them; it counts as a failed try, so a later run, after the read has stored them, rebuilds again.
  */
 async function rebuildNewDerives(o: CollectOptions): Promise<void> {
   for (const k of o.config.connectors) {
@@ -313,6 +315,7 @@ async function rebuildNewDerives(o: CollectOptions): Promise<void> {
     const t0 = Date.now();
     try {
       const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
+      if (r?.unreadable || r?.kept) throw new Error(`rebuild incomplete: ${r.unreadable} rows unreadable, ${r.kept} day ranges not bookable yet; their stored facts stay`);
       await putMarker(o.db, deriveVersionMarker(k.id, v));
       o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: r?.state ?? "skipped", ranges: r?.ranges.length ?? 0, facts: r?.facts ?? 0, revised: r?.revised ?? 0, removed: r?.removed ?? 0, ms: Date.now() - t0 });
     } catch (e) {

@@ -308,6 +308,11 @@ export interface CollectOutput {
    * costs is billed elsewhere (Claude Code's own usage report, against the claude.ai Team bill).
    */
   reported?: ReportedUsageInput[];
+  /**
+   * Days the derive could not book yet (records it needs are not stored: LangSmith's billed meters of a month). Their
+   * stored facts are kept, never zeroed; the rest of the window is replaced as usual.
+   */
+  keep?: { from: string; to: string }[];
 }
 
 /** One person's reported usage of one model on one day: cost (USD, the source's own price) or tokens of one type. */

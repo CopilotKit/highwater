@@ -40,7 +40,7 @@ export const openrouter: Connector<OpenRouterOptions> = {
     payments: { kind: "credits", feeRate: 0.055, feeMin: 0.8, tolerance: 0.002, graceDays: 3 },
   },
   options: optionsSchema as Connector<OpenRouterOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchOpenRouterSpend,
   derive: deriveOpenRouterSpend,
   collect: collectOpenRouterSpend,

@@ -291,7 +291,7 @@ export const depot: Connector<DepotOptions> = {
     lookback: { days: 2 },
   },
   options: optionsSchema,
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchDepot,
   derive: deriveDepot,
   collect: viaRaw(fetchDepot, deriveDepot),

@@ -168,6 +168,11 @@ export interface DeriveContext<O> {
    * sources. The derive's caller loads them, so a derive stays pure. Absent: none.
    */
   chargeReviews?: ReviewedCharge[];
+  /**
+   * The card charges to the connector's service (Connector.serviceChargesOf), every one stored, for a connector that
+   * books them as the dollars of a period its vendor reports none for. The derive's caller loads them. Absent: none.
+   */
+  serviceCharges?: { day: string; amount: number }[];
 }
 
 /** One node in a contributor path: org > repo > sku, account > sku, card, ... */
@@ -319,6 +324,8 @@ export interface CollectOutput {
    * stored facts are kept, never zeroed; the rest of the window is replaced as usual.
    */
   keep?: { from: string; to: string }[];
+  /** Days the derive has no dollars for and books no estimate for: shown as gaps on the run, as a read's gaps are. */
+  gaps?: ReadGap[];
 }
 
 /** One person's reported usage of one model on one day: cost (USD, the source's own price) or tokens of one type. */
@@ -443,16 +450,18 @@ export interface Connector<O = unknown> {
   /** Validates the connector's own config block (everything except the common keys). */
   options: Schema<O>;
   /**
-   * Service ids the config names in this connector's options, with their path inside the block.
-   * They must be declared under `services`. Built-in defaults are left out: undeclared services from
-   * defaults land in the uncategorized category by design.
+   * Service ids this connector books facts under, with their path inside the block. Those the config names must be
+   * declared under `services`; a built-in default (`builtIn`) need not be (an undeclared one lands in the uncategorized
+   * category by design). Every one counts for the spend source (config: a service's one enabled vendor connector).
    */
-  serviceRefs?(options: O): { path: string; id: string }[];
+  serviceRefs?(options: O): { path: string; id: string; builtIn?: boolean }[];
   /**
    * The SpendSource capability (a card or payment ledger, spend-source/index.ts): the transaction ids its options review
    * (reviewed_charges), each with whether it is cleared as business. Only ledgers have it; the core never asks which vendor a ledger is.
    */
   reviewedCharges?(options: O): { id: string; business: boolean }[];
+  /** The service whose stored card charges the derive gets (DeriveContext.serviceCharges). */
+  serviceChargesOf?(options: O): string;
   /** Spend facts, payment events and cards for a window. Read-only and safe to re-run. */
   collect?(ctx: CollectContext<O>): Promise<CollectOutput>;
   /** The vendor read alone: raw records for a window, no rules applied. With `derive`, collect stores them first. */

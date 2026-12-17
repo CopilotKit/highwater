@@ -87,11 +87,15 @@ describe("langsmith dollars come from the billed meters", () => {
         assert.equal(total(out.facts), 231.35);
         // The deployment meter is split over the deployments by their uptime: 2 : 2 : 1 (the free one ran half the day).
         const dep = (p: string) => total(out.facts, (f) => f.path[1]?.id === p && f.path[2]?.id === "agent_uptime_seconds");
-        assert.ok(Math.abs(dep("p-a") - (224.85 * 2) / 5) < 1e-6 && Math.abs(dep("p-free") - 224.85 / 5) < 1e-6, `deployment split ${dep("p-a")} ${dep("p-free")}`);
-        // Base traces go to the project that traced; a meter with no usage to split is one workspace line on the 1st.
+        // Whole cents per row (allocate.split): within a few cents of the exact share.
+        assert.ok(Math.abs(dep("p-a") - (224.85 * 2) / 5) < 0.05 && Math.abs(dep("p-free") - 224.85 / 5) < 0.05, `deployment split ${dep("p-a")} ${dep("p-free")}`);
+        // Base traces go to the project that traced; a meter with no usage to split is one workspace line, spread over
+        // the month's days (never lumped on the 1st), adding up to the meter.
         assert.equal(total(out.facts, (f) => f.path[2]?.id === "traces_shortlived"), 1.5);
         const fleet = out.facts.filter((f) => f.path.at(-1)?.name.startsWith("Fleet"));
-        assert.deepEqual(fleet.map((f) => `${f.date} ${f.path.map((p) => p.name).join(" > ")} ${f.net}`), ["2026-11-01 w-prod > Fleet (not split) 5"]);
+        assert.equal(new Set(fleet.map((f) => f.date)).size, 30);
+        assert.ok(fleet.every((f) => f.path.map((p) => p.name).join(" > ") === "w-prod > Fleet (not split)"));
+        assert.equal(total(fleet), 5);
         // The counts stay facts: uptime as reported (2,880 instance minutes a deployment a day), nodes, traces.
         const qty = (meterId: string) => out.facts.filter((f) => f.path[2]?.id === meterId).reduce((t, f) => t + (f.quantity ?? 0), 0);
         assert.equal(qty("agent_uptime_seconds"), 30 * (2880 + 2880 + 1440));
@@ -105,11 +109,18 @@ describe("langsmith dollars come from the billed meters", () => {
         assert.equal(Math.max(...out.facts.map((f) => f.date).map((d) => Number(d.slice(8)))), 16);
     });
 
-    it("a month before the plan's billed meters is counts only: the card charge is its dollars", async () => {
+    it("a month before the plan's billed meters takes the card charges posted the next month; with none, it is a gap", async () => {
         const calls: string[] = [];
         const out = await langsmith.collect!(ctx("2026-09-01", "2026-09-30", "2026-12-16T20:00:00Z", calls));
+        assert.ok(!calls.some((c) => c.startsWith("/api/v1/orgs/current/billing/usage")), calls.join("\n"));
+        // No card charge stored: counts only, and the month is a gap (never an estimate).
         assert.equal(total(out.facts), 0);
         assert.ok(out.facts.length > 0);
-        assert.ok(!calls.some((c) => c.startsWith("/api/v1/orgs/current/billing/usage")), calls.join("\n"));
+        assert.deepEqual(out.gaps?.map((g) => `${g.from}..${g.to}`), ["2026-09-01..2026-09-30"]);
+        // The charges posted in October (the usage charge and a seat fee) are September's dollars, split by uptime.
+        const records = (await langsmith.fetch!(ctx("2026-09-01", "2026-09-30", "2026-12-16T20:00:00Z", []))).records;
+        const d = langsmith.derive!(records, { id: "ls", options: OPTIONS, window: { from: "2026-09-01", to: "2026-09-30", backfill: false }, now: new Date("2026-12-16T20:00:00Z"), log: () => {}, serviceCharges: [{ day: "2026-10-03", amount: 980 }, { day: "2026-10-04", amount: 39 }, { day: "2026-11-02", amount: 500 }] });
+        assert.equal(total(d.facts), 1019);
+        assert.equal(d.gaps, undefined);
     });
 });

@@ -2,6 +2,7 @@ import { envName, number, object, record, string } from "../../config/schema.ts"
 import { safeError } from "../../errors.ts";
 import { ApiError, unexpectedShape } from "../../http.ts";
 import { addDays, addMonths, isoDay, monthStart, tieredSpans } from "../../time.ts";
+import { overDays, split } from "../allocate.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
@@ -33,10 +34,17 @@ import { historyCap } from "../history.ts";
  */
 const SOURCE = "railway";
 /**
- * Project usage queries in flight at once. Railway refuses more than 16 usage queries at once per client ("Too many
- * usage queries are running at once"), and a query that failed seems to keep counting for a while: stay well under.
+ * Project usage queries in flight at once, for one day. Railway refuses more than 16 usage queries at once per client
+ * ("Too many usage queries are running at once"), and a query that failed seems to keep counting for a while: stay
+ * well under.
  */
 export const RAILWAY_USAGE_CONCURRENCY = 4;
+/**
+ * Project usage queries in flight at once, for a span of more than a day (a month, a billing period). Measured on
+ * Railway: such queries (3 to 11 s each) were all answered one at a time, and refused as "16 concurrent" as soon as
+ * two, three or four ran together; Railway seems to count one per part of the span.
+ */
+export const RAILWAY_LONG_SPAN_CONCURRENCY = 1;
 const DEFAULT_SERVICE = "railway";
 const PATH = "/graphql/v2";
 const WORKSPACE = { id: "workspace", name: "Workspace (plan and commitment)" };
@@ -71,7 +79,7 @@ export interface RailwayOptions {
 
 /** One usage value: a span (a day, or part of a month booked on its first day), a project, service, environment, measurement. */
 export interface RailwayUsage {
-  /** The span's first day (UTC); the value is booked on it. */
+  /** The span's first day (UTC). A span of more than a day is booked over its days by time (railwayFacts). */
   day: string;
   /** The span's last day (UTC). */
   to: string;
@@ -406,7 +414,7 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
     const live = active.filter((x) => known.has(x));
     const perProject = new Map<string, RailwayUsage[]>();
     const gaps: ReadGap[] = [];
-    await eachLimited(live, RAILWAY_USAGE_CONCURRENCY, async (p) => {
+    await eachLimited(live, days === 1 ? RAILWAY_USAGE_CONCURRENCY : RAILWAY_LONG_SPAN_CONCURRENCY, async (p) => {
       if (st.stopped) {
         gaps.push(stoppedGap(span, `project ${names.get(p) ?? p} (rate limited)`));
         return;
@@ -488,10 +496,9 @@ interface Billed {
   /** Its end instant, exclusive. */
   until: string;
   usd: number;
-  /** Where the dollars of a period with no usage read go, and on which day (closed invoices only). */
-  bookOn: string | null;
   source: "invoice" | "current";
 }
+
 
 /**
  * The days Railway put a dollar figure on: each closed invoice's period [start, end), then each period's last
@@ -502,14 +509,14 @@ function billedPeriods(invoices: RailwayInvoice[], current: RailwayCurrent[], to
   const out: Billed[] = invoices
     .filter(BILLED)
     .filter((i) => i.periodEnd.slice(0, 10) <= today)
-    .map((i) => ({ from: instant(i.periodStart), until: instant(i.periodEnd), usd: invoiceUsageDollars(i), bookOn: i.periodEnd.slice(0, 10), source: "invoice" as const }));
+    .map((i) => ({ from: instant(i.periodStart), until: instant(i.periodEnd), usd: invoiceUsageDollars(i), source: "invoice" as const }));
   const invoiced = out.reduce((m, b) => (b.until > m ? b.until : m), "");
   const figures = [...current].filter((c) => typeof c.currentUsage === "number" && isDay(c.periodStart?.slice(0, 10)) && isDay(c.periodEnd?.slice(0, 10))).sort((a, b) => a.periodStart.localeCompare(b.periodStart));
   for (const c of figures) {
     const start = instant(c.periodStart);
     const from = invoiced > start ? invoiced : start;
     if (from >= instant(c.periodEnd)) continue;
-    out.push({ from, until: instant(c.periodEnd), usd: c.currentUsage!, bookOn: null, source: "current" });
+    out.push({ from, until: instant(c.periodEnd), usd: c.currentUsage!, source: "current" });
   }
   return out;
 }
@@ -545,18 +552,35 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     if (p) weights.set(p, weights.get(p)! + weight(u));
   }
   let estimated = 0;
-  b.each(usage, (u) => u.day, (u, day) => {
+  // Each period's dollars over its rows by usage share (allocate.split: whole cents that add up to the period's figure).
+  const dollars = new Map<RailwayUsage, number>();
+  for (const p of periods) {
+    if (!(weights.get(p)! > 0)) continue;
+    const rows = usage.filter((u) => isDay(u.day) && periodOf(rowAt(u)) === p);
+    for (const x of split(p.usd, rows.map((u) => ({ key: u, weight: weight(u) })))) dollars.set(x.key, x.amount);
+  }
+  // A row of more than a day (a month or a period read whole) is spread over its days, ending at its period's end. A
+  // span read up to a period's end that is not midnight (Nov 13 23:09 to Dec 13 23:09) has its last whole day the day
+  // before (Dec 12): its query ran on to the period's end, so the spread does too.
+  const rowParts = (u: RailwayUsage) => {
+    const amount = dollars.get(u) ?? weight(u);
+    if (!isDay(u.day) || !isDay(u.to) || u.to === u.day) return [{ u, day: u.day, share: 1, amount }];
+    const p = periodOf(rowAt(u));
+    const next = addDays(u.to, 1);
+    const end = `${next}T00:00:00.000Z`;
+    return overDays(amount, rowAt(u), p && (p.until < end || p.until.slice(0, 10) === next) ? p.until : end).map((d) => ({ u, ...d }));
+  };
+  b.each(usage.flatMap(rowParts), (x) => x.day, ({ u, share, amount }, day) => {
     const def = MEASUREMENTS[u.measurement];
     if (!def) {
       unpriced.add(u.measurement);
       return;
     }
-    const q = b.money.read(u.value);
-    if (q == null || q === 0) return;
-    const p = periodOf(rowAt(u));
-    const w = p ? weights.get(p)! : 0;
-    const net = p && w > 0 ? (p.usd * weight(u)) / w : weight(u);
-    if (!(p && w > 0)) estimated += net;
+    const whole = b.money.read(u.value);
+    if (whole == null || whole === 0) return;
+    const q = whole * share;
+    const net = amount;
+    if (!dollars.has(u)) estimated += net;
     const path: ContributorRef[] = [
       { kind: "project", id: u.project_id, name: projectName.get(u.project_id) ?? `${u.project_id.slice(0, 8)} (deleted)` },
       { kind: "other", id: u.service_id ?? "no-service", name: u.service_id ? (serviceName.get(u.service_id) ?? `${u.service_id.slice(0, 8)} (deleted)`) : "(no service)" },
@@ -567,16 +591,21 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     ];
     b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, quantity: q, unit: def.unit }));
   });
-  // A closed period with dollars but no usage read to split them by: the invoice's usage as one workspace line.
+  // A period with dollars but no usage read to split them by: its dollars as one workspace line, spread over its days
+  // by time (a closed period over all of them; the open one over its days so far, through today).
   const unsplit: { period: string; usd: number }[] = [];
+  const endOfToday = `${addDays(today, 1)}T00:00:00.000Z`;
   for (const p of periods) {
-    if (p.source !== "invoice" || p.usd === 0 || weights.get(p)! > 0 || !p.bookOn) continue;
+    if (p.usd === 0 || weights.get(p)! > 0) continue;
+    const closed = p.source === "invoice";
+    const until = closed || p.until < endOfToday ? p.until : endOfToday;
+    if (until <= p.from) continue;
     unsplit.push({ period: `${p.from.slice(0, 10)}..${p.until.slice(0, 10)}`, usd: Math.round(p.usd * 100) / 100 });
     const path: ContributorRef[] = [
       { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
-      { kind: "sku", id: "usage-unsplit", name: "Usage (no usage read to split it)" },
+      closed ? { kind: "sku", id: "usage-unsplit", name: "Usage (no usage read to split it)" } : { kind: "sku", id: "usage-current", name: "Usage so far (no usage read to split it)" },
     ];
-    b.each([p], (x) => x.bookOn, (x, day) => b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: x.usd, basis: "invoice" })));
+    b.each(overDays(p.usd, p.from, until), (x) => x.day, (x, day) => b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: x.amount, ...(closed ? { basis: "invoice" as const } : {}) })));
   }
   // A prepayment pays a later invoice: a payment, not spend.
   b.each(invoices.filter((i) => !i.spendCommitmentPrepayment && !/^(draft|void)$/i.test(i.status ?? "")), (i) => i.periodEnd?.slice(0, 10), (inv, day) => {
@@ -594,7 +623,7 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
 
 /**
  * Each closed invoice's metered lines against the priced usage of its period: the pricing check, logged. Only for a
- * period every day of which was read day by day (a month read whole is booked on its 1st, so it cannot be split).
+ * period every day of which was read day by day (a month read whole is one value: its days cannot be told apart).
  */
 export function invoiceChecks(usage: RailwayUsage[], invoices: RailwayInvoice[], prices: Record<string, number>): { period: string; invoice_usage: number; priced: number }[] {
   const daily = usage.filter((u) => u.day === u.to);
@@ -670,12 +699,13 @@ export const railway: Connector<RailwayOptions> = {
     // An invoice posts when its period (a month) ends: the derive re-books the last 40 days from the raw store, so the
     // closed period's days take the invoice's dollars, and loads 40 days before them, so each period it books is whole.
     rederiveDays: 40,
-    // Dollars from invoices and current usage (2): rebuild the stored history once, from the raw store.
-    deriveVersion: 2,
+    // Dollars from invoices and current usage (2); a period read whole, or with no usage read, spread over its own days
+    // (3): rebuild the stored history once, from the raw store.
+    deriveVersion: 3,
     onePerType: true,
   },
   options: optionsSchema as Connector<RailwayOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchRailway,
   derive: deriveRailway,
   collect: collectRailway,

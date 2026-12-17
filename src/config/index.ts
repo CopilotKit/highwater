@@ -377,7 +377,7 @@ export function parseConfig(text: string): SpendConfig {
 
   // Connectors: common keys here, the rest by the connector's own schema.
   const connectors: ConnectorConfig[] = [];
-  const serviceRefs: { path: string; id: string; connector: string }[] = [];
+  const serviceRefs: { path: string; id: string; connector: string; builtIn: boolean }[] = [];
   for (const [id, block] of Object.entries(root.connectors)) {
     const path = `connectors.${id}`;
     if (block == null || typeof block !== "object" || Array.isArray(block)) {
@@ -398,7 +398,7 @@ export function parseConfig(text: string): SpendConfig {
       if (name) auth[cred.option] = name;
     }
     issues.push(...credentialSetIssues(connector, auth, `${path}.auth`));
-    for (const r of connector.serviceRefs?.(options) ?? []) serviceRefs.push({ path: `${path}.${r.path}`, id: r.id, connector: id });
+    for (const r of connector.serviceRefs?.(options) ?? []) serviceRefs.push({ path: `${path}.${r.path}`, id: r.id, connector: id, builtIn: r.builtIn === true });
     connectors.push({
       id,
       type,
@@ -441,13 +441,21 @@ export function parseConfig(text: string): SpendConfig {
   const connectorRef = (c: string | null | undefined, path: string) => {
     if (c && !connectorIds.has(c) && !connectorTypeSet.has(c)) issues.push({ path, message: `no connector or connector type "${c}"` });
   };
-for (const r of serviceRefs) serviceRef(r.id, r.path);
-// A service two connectors feed needs its spend source (primary_connector), or both would be added up.
+for (const r of serviceRefs) if (!r.builtIn) serviceRef(r.id, r.path);
+// A service two connectors feed has one spend source (primary_connector), or both would be added up. With none named,
+// it is the one enabled vendor connector that books the service (its totals: invoices, billed meters); a card or payment
+// ledger feeding the same service is then its payment, never added. Only two vendor connectors need it named.
 const feeders = new Map<string, Set<string>>();
 for (const r of serviceRefs) feeders.set(r.id, (feeders.get(r.id) ?? new Set()).add(r.connector));
+const byId = new Map(connectors.map((k) => [k.id, k]));
 for (const s of services) {
   const from = feeders.get(s.id);
-  if (from && from.size > 1 && !s.primary_connector) issues.push({ path: `services.${s.id}.primary_connector`, message: `is required: connectors ${[...from].join(", ")} all feed this service; name the one whose facts are its spend (the others are its payment)` });
+  if (!from || from.size < 2 || s.primary_connector) continue;
+  const on = [...from].map((id) => byId.get(id)!).filter((k) => k.enabled);
+  const vendors = on.filter((k) => k.connector.describe.costType !== "card");
+  const implied = vendors.length === 1 ? vendors[0] : vendors.length === 0 && on.length === 1 ? on[0] : null;
+  if (implied) s.primary_connector = implied.id;
+  else issues.push({ path: `services.${s.id}.primary_connector`, message: `is required: connectors ${[...from].join(", ")} all feed this service; name the one whose facts are its spend (the others are its payment)` });
 }
   root.contributors.forEach((r, i) => {
     personRef(r.set.owner, `contributors[${i}].set.owner`);

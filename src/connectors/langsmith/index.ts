@@ -2,6 +2,7 @@ import { envName, object, string } from "../../config/schema.ts";
 import { safeError } from "../../errors.ts";
 import { listField } from "../../http.ts";
 import { addDays, addMonths, daySpans, monthEnd, monthStart, monthStarts } from "../../time.ts";
+import { overDays, split } from "../allocate.ts";
 import { vendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, pathKey } from "../facts.ts";
 import { readSpans, sideKind } from "../read-loop.ts";
@@ -20,7 +21,7 @@ import { historyCap } from "../history.ts";
  *       kind=langsmith_deployments (nodes executed, agent runs, uptime seconds).
  * Dollars are the billed meters only: each month's meter is split over its workspace's projects and days by the
  * matching count (deployment dollars by uptime, base traces by base traces, extended upgrades by extended traces); a
- * meter with no count to split it is one workspace line on the month's 1st. Counts are never priced: granular uptime
+ * meter with no count to split it is one workspace line spread over the month's days (allocate). Counts are never priced: granular uptime
  * counts instances (about two a deployment), includes the free deployment, and the plan bills compute and storage, not
  * minutes. A month before the plan's meters is counts only. Line items: workspace > project > meter.
  * Not the spend source: the card charges are; this is the langsmith service's breakdown, never added.
@@ -47,8 +48,15 @@ export const METERS: Record<string, { name: string; unit: string; per: number }>
     agent_uptime_seconds: { name: "Deployment uptime (instance minutes)", unit: "minute", per: 60 },
 };
 
+/**
+ * The dollars of a month before the plan: the billing API has no dollar meter for it (the older billing model), so the
+ * card charges to the service posted the next month (LangSmith charges a month in arrears) are its dollars, split by
+ * deployment uptime as the deployment meter is.
+ */
+export const CARD_METER = "Card charge (before the plan's billed meters)";
+
 /** The count each billed meter is split by (the part after "LangChain Standard Units - "). Others: one workspace line. */
-const SPLIT_BY: Record<string, string> = { Deployment: "agent_uptime_seconds", "Base Traces": "traces_shortlived", "Extended Trace Upgrades": "traces_longlived" };
+const SPLIT_BY: Record<string, string> = { Deployment: "agent_uptime_seconds", "Base Traces": "traces_shortlived", "Extended Trace Upgrades": "traces_longlived", [CARD_METER]: "agent_uptime_seconds" };
 
 export interface LangsmithOptions {
     service: string;
@@ -169,7 +177,8 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
         const by = SPLIT_BY[m.meter];
         // Per workspace when the groups add up to the meter; else the whole meter over every workspace.
         const groups = Object.entries(m.groups ?? {}).filter((e): e is [string, number] => typeof e[1] === "number");
-        const parts: [string | null, number][] = groups.length && Math.abs(groups.reduce((t, [, v]) => t + v, 0) - m.value) < 0.005 ? groups : [[null, m.value]];
+        // The meter is split over its groups first (whole cents that add up to it), then each share over its counts.
+        const parts: [string | null, number][] = groups.length && Math.abs(groups.reduce((t, [, v]) => t + v, 0) - m.value) < 0.005 ? split(m.value, groups.map(([ws, v]) => ({ key: ws, weight: v }))).map((x): [string, number] => [x.key, x.amount]) : [[null, m.value]];
         for (const [ws, usd] of parts) {
             const of = (w: string | null) => (by ? counts.filter((c) => c.meter === by && monthStart(c.day) === m.month && (w == null || c.ws === w)) : []);
             // Granular usage grouped by project names no workspace: a workspace's meter then splits over those counts.
@@ -177,16 +186,21 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
             if (ws != null && !over.length) over = of(NO_WORKSPACE);
             const weight = over.reduce((t, c) => t + c.qty, 0);
             if (weight > 0) {
-                for (const c of over) c.net += (usd * c.qty) / weight;
+                for (const x of split(usd, over.map((c) => ({ key: c, weight: c.qty })))) x.key.net += x.amount;
                 continue;
             }
+            // No count to split it by: one workspace line, spread over the month's days (through `to` for the month so far).
             unsplit += usd;
-            if (m.month < from || m.month > to) continue;
             const path: ContributorRef[] = [
                 { kind: "account", id: ws ?? "(organization)", name: (ws && wsNames.get(ws)) || ws || "(organization)" },
                 { kind: "sku", id: `lsu:${m.meter}`, name: `${m.meter} (not split)` },
             ];
-            b.add(pathKey(m.month, path), fact({ service: o.service, date: m.month, path, net: usd }));
+            const next = addMonths(m.month, 1);
+            const end = addDays(to, 1) < next && addDays(to, 1) > m.month ? addDays(to, 1) : next;
+            for (const d of overDays(usd, `${m.month}T00:00:00.000Z`, `${end}T00:00:00.000Z`)) {
+                if (d.day < from || d.day > to) continue;
+                b.add(pathKey(d.day, path), fact({ service: o.service, date: d.day, path, net: d.amount }));
+            }
         }
     }
     for (const c of counts) {
@@ -203,18 +217,16 @@ export function firstBilledMonth(plan: LangsmithPlan): string | null {
     return start === monthStart(start) ? start : addMonths(start, 1);
 }
 
-/** The months of [from, to] whose billed meters are dollars: from the current plan's first whole month. */
-export function billedMonths(plan: LangsmithPlan, from: string, to: string): string[] {
-    const first = firstBilledMonth(plan);
-    return first ? monthStarts(from, to).filter((m) => m >= first) : [];
-}
+/** Earlier months whose billed meters one read stores at most (the rest on later reads, newest first). */
+export const BILLED_BACKFILL_MONTHS = 6;
 
 /**
  * The vendor read: the plan, the billed meters, and every count, a month per request. Billed meters are read for the
- * window's months (the current month, and the last one until its meters close), and once for each earlier month from
- * the plan's first that has none stored yet (a month counted before is split by its meters once they are stored). A
- * closed month already stored is not read again; one waiting for its retry is read when the retry is due. A month whose
- * billed read fails is a retry gap; the rest is stored.
+ * window's months from the plan's first (the current month, and the last one until its meters close), and once for
+ * each earlier month of the plan with counts stored and no billed read stored yet, at most BILLED_BACKFILL_MONTHS per
+ * read, newest first: a month counted before is split by its meters once they are stored. A month before the plan has
+ * no dollar meter (its card charge is its dollars) and is not read. A closed month already stored is not read again;
+ * one waiting for its retry is read when the retry is due. A month whose billed read fails is a retry gap.
  */
 export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Promise<FetchOutput> {
     const client = vendorClient({ source: SOURCE, base: ctx.options.host.replace(/\/+$/, ""), headers: { "X-API-Key": ctx.secrets.api_key_env }, fetchImpl: ctx.fetchImpl, log: ctx.log });
@@ -226,11 +238,19 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
     let billedRead = 0;
     const first = firstBilledMonth(plan);
     const stored = new Set((ctx.storedKeys ? await ctx.storedKeys(LANGSMITH_KINDS.billed) : []).filter((k) => k.endsWith(`|${READ_MARK}`)).map((k) => k.slice(0, 10)));
+    const counted = new Set((ctx.storedKeys ? await ctx.storedKeys(LANGSMITH_KINDS.usage) : []).map((k) => k.slice(0, 10)).filter((d) => isDay(d)).map(monthStart));
     // Earlier months read by an earlier chunk of this read.
     const done = (ctx.readCache?.get("langsmith.billed_months") as Set<string> | undefined) ?? new Set<string>();
     ctx.readCache?.set("langsmith.billed_months", done);
     const waiting = (m: string) => (ctx.retrying ?? []).some((r) => r.from <= monthEnd(m) && r.to >= m);
-    const months = (first ? billedMonths(plan, first, ctx.window.to) : []).filter((m) => monthEnd(m) >= ctx.window.from || (!stored.has(m) && !done.has(m) && !waiting(m)));
+    const planned = (m: string) => first != null && m >= first;
+    const inWindow = monthStarts(ctx.window.from, ctx.window.to).filter(planned);
+    const earlier = [...counted].filter((m) => planned(m) && monthEnd(m) < ctx.window.from && !stored.has(m) && !done.has(m) && !waiting(m)).sort().reverse();
+    const backfilled = (ctx.readCache?.get("langsmith.billed_backfilled") as number | undefined) ?? 0;
+    const backfill = earlier.slice(0, Math.max(0, BILLED_BACKFILL_MONTHS - backfilled));
+    ctx.readCache?.set("langsmith.billed_backfilled", backfilled + backfill.length);
+    if (earlier.length > backfill.length) ctx.log({ event: "langsmith_billed_backfill", months: backfill, later: earlier.length - backfill.length, reason: `at most ${BILLED_BACKFILL_MONTHS} earlier months' billed meters per read: the rest on the next reads` });
+    const months = [...backfill.reverse(), ...inWindow];
     for (const m of months) done.add(m);
     for (const month of months) {
         const q = new URLSearchParams({ starting_on: `${month}T00:00:00Z`, ending_before: `${addMonths(month, 1)}T00:00:00Z` });
@@ -274,14 +294,28 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
 }
 
 /**
- * The months of the counts that have no billed read stored although their meters are dollars (from the plan's first
- * month; every month when no plan is stored yet). Their facts are not derived, so what is stored for them stays.
+ * The months of the counts on the plan (from its first month; every month when no plan is stored yet) that have no
+ * billed read stored. Their facts are not derived, so what is stored for them stays: never booked at $0 before it.
  */
 export function unbilledMonths(rows: LangsmithUsageRow[], billed: LangsmithBilledRow[], plan: LangsmithPlan | undefined): string[] {
     const read = new Set(billed.map((b) => b.month));
     const first = plan ? firstBilledMonth(plan) : "";
     const months = new Set(rows.map((r) => (isDay(r.day) ? monthStart(r.day) : "")).filter((m) => m && first != null && m >= first && !read.has(m)));
     return [...months].sort();
+}
+
+/**
+ * The months of the counts before the plan (every month with no plan), each with its card charges: those posted the
+ * next calendar month (charged in arrears, a retry after a decline and a separate seat fee included). Null: none posted.
+ */
+export function cardMonths(rows: LangsmithUsageRow[], plan: LangsmithPlan | undefined, charges: { day: string; amount: number }[]): { month: string; usd: number | null }[] {
+    if (!plan) return [];
+    const first = firstBilledMonth(plan);
+    const months = [...new Set(rows.map((r) => (isDay(r.day) ? monthStart(r.day) : "")).filter((m) => m && (first == null || m < first)))].sort();
+    return months.map((m) => {
+        const paid = charges.filter((c) => monthStart(c.day) === addMonths(m, 1));
+        return { month: m, usd: paid.length ? Math.round(paid.reduce((t, c) => t + c.amount, 0) * 100) / 100 : null };
+    });
 }
 
 /** Stored counts and billed meters -> facts at workspace > project > meter. No vendor call. */
@@ -293,11 +327,19 @@ export function deriveLangsmith(records: RawRecord[], ctx: DeriveContext<Langsmi
     // Its stored facts are kept (keep); the next read stores its meters.
     const missing = unbilledMonths(all, billed, plan).filter((m) => monthEnd(m) >= ctx.window.from && m <= ctx.window.to);
     const rows = missing.length ? all.filter((x) => !missing.includes(monthStart(x.day))) : all;
-    const r = langsmithFacts(rows, billed, ctx.options, ctx.window.from, ctx.window.to);
+    // Before the plan: the next month's card charges are the dollars, whatever partial meter the API shows for it.
+    const inWindow = (m: string) => monthEnd(m) >= ctx.window.from && m <= ctx.window.to;
+    const carded = cardMonths(rows, plan, ctx.serviceCharges ?? []).filter((c) => inWindow(c.month));
+    const cardSet = new Set(carded.map((c) => c.month));
+    const dollars = [...billed.filter((b) => !cardSet.has(b.month)), ...carded.flatMap((c) => (c.usd != null ? [{ month: c.month, meter: CARD_METER, value: c.usd, groups: null }] : []))];
+    const unpaid = carded.filter((c) => c.usd == null).map((c) => c.month);
+    const r = langsmithFacts(rows, dollars, ctx.options, ctx.window.from, ctx.window.to);
+    if (carded.length) ctx.log({ event: "langsmith_card_months", months: carded.map((c) => c.month), unpaid, reason: "months before the plan's billed meters: the card charges posted the next month are their dollars" });
     if (missing.length) ctx.log({ event: "langsmith_billed_missing", months: missing, reason: "counts with no billed meters stored for their month: not derived, what is stored stays, and the next read stores the meters" });
-    if (r.unsplit) ctx.log({ event: "langsmith_billed_unsplit", usd: r.unsplit, reason: "billed meters with no count to split them: one workspace line on the month's 1st" });
+    if (r.unsplit) ctx.log({ event: "langsmith_billed_unsplit", usd: r.unsplit, reason: "billed meters with no count to split them: one workspace line spread over the month's days" });
     const out = derived(ctx, "langsmith_derived", r, { workspaces: distinct(r.facts, 0), projects: distinct(r.facts, 1), billed_months: new Set(billed.map((b) => b.month)).size, plan_started_on: plan?.started_on?.slice(0, 10) ?? null, unbilled_months: missing.length });
-    return missing.length ? { ...out, keep: missing.map((m) => ({ from: m, to: monthEnd(m) })) } : out;
+    const gaps = unpaid.map((m) => ({ from: m, to: monthEnd(m), what: "dollars", error: "no billed meter and no card charge for this month: counts only" }));
+    return { ...out, ...(missing.length ? { keep: missing.map((m) => ({ from: m, to: monthEnd(m) })) } : {}), ...(gaps.length ? { gaps } : {}) };
 }
 
 /** Facts for the window (fetch, then derive). Read-only and safe to re-run. */
@@ -335,12 +377,14 @@ export const langsmith: Connector<LangsmithOptions> = {
         // A month's billed meters are split over the whole month: every read starts at the 1st, and the previous month
         // is re-read until the 3rd of the next (its meters close).
         lookback: { days: 3, monthClose: 3 },
-        // Dollars from the billed meters (2): rebuild the stored history once, from the raw store.
-        deriveVersion: 2,
+        // Dollars from the billed meters (2); every stored month from its own billed read (3): rebuild the stored history
+        // once, from the raw store, as the reads store the months' billed meters.
+        deriveVersion: 3,
         onePerType: true,
     },
     options: optionsSchema as Connector<LangsmithOptions>["options"],
-    serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+    serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
+    serviceChargesOf: (o) => o.service,
     fetch: fetchLangsmith,
     derive: deriveLangsmith,
     collect: collectLangsmith,

@@ -200,3 +200,37 @@ describe("railway queries still running from an earlier read", () => {
         assert.ok(v.c.slept >= 240_000, `slept ${v.c.slept} ms`);
     });
 });
+
+describe("railway usage queries over more than a day run one at a time", () => {
+    it("a month or billing period is read one project at a time, so Railway does not refuse it as too many at once", async () => {
+        // Measured on Railway (Dec 17, read-only): per-project queries over a period of about a month are answered one at a
+        // time, and refused ("running at once ... 16 concurrent") as soon as two run together, though the client sends
+        // two, three or four, not sixteen. The fake answers the same way; queries for one day may overlap.
+        const v = clock();
+        const f = fakeRailway(v.timing.now, { limit: 480 });
+        const busy = "Too many usage queries are running at once. Please retry in 120 seconds. Limit: 16 concurrent usage queries per client.";
+        let open = 0;
+        let peak = 0;
+        let refused = 0;
+        const fetchImpl: FetchLike = async (url, init) => {
+            const v2 = ((init?.body ? (JSON.parse(init.body) as Json) : {}).variables ?? {}) as Json;
+            const long = typeof v2.p === "string" && Date.parse(String(v2.e)) - Date.parse(String(v2.s)) > 86_400_000;
+            if (!long) return f.fetchImpl(url, init);
+            if (open > 0) {
+                refused++;
+                return ok({ errors: [{ message: busy }], data: null });
+            }
+            open++;
+            peak = Math.max(peak, open);
+            await new Promise((r) => setImmediate(r));
+            open--;
+            return f.fetchImpl(url, init);
+        };
+        const ctx: CollectContext<R.RailwayOptions> = { id: "rw", options: OPTIONS, secrets: { token_env: "t" }, window: { from: "2026-10-01", to: "2026-11-30", backfill: true }, now: new Date("2026-12-16T20:00:00Z"), fetchImpl, log: () => {}, readCache: new Map() };
+        const out = await R.railway.fetch!(ctx);
+        assert.equal(refused, 0, `refused ${refused}`);
+        assert.equal(out.gaps, undefined, JSON.stringify(out.gaps?.slice(0, 2)));
+        assert.equal(peak, 1);
+        assert.equal(f.s.perProject, PROJECTS.length * 2);
+    });
+});

@@ -14,7 +14,7 @@ The adapter (your connector) implements only the vendor-specific parts:
 
 | Member | What you write |
 |---|---|
-| `describe` | type, vendor, name, category, cost type, contributor kinds, `credentials`, `everyHours`, `settleDays`, `rereadDays`, `lookback`, `history` (a `vendor` limit, or a `cap` with why; cite the vendor doc); optional `deriveVersion` (bump it when a rule change must rebuild stored history) and `rederiveDays` (a vendor that books a closed bill back: every derive covers at least that many last days, from the raw store) |
+| `describe` | type, vendor, name, category, cost type, contributor kinds, `credentials`, `everyHours`, `settleDays`, `rereadDays`, `lookback`, `history` (a `vendor` limit, or a `cap` with why; cite the vendor doc); optional `deriveVersion` (bump it when a rule change must rebuild stored history: the rebuild runs after a run reads the connector, and waits while each read stores records it kept facts for) and `rederiveDays` (a vendor that books a closed bill back: every derive covers at least that many last days, from the raw store) |
 | `options` | the config schema of your block (`config/schema.ts`) |
 | `fetch(ctx)` | the vendor read for `ctx.window` -> `{ records, complete, unreadable }`. No rules here. |
 | `derive(records, ctx)` | raw records -> facts. Pure: no vendor call. Every rule lives here, so a rule change is a `rederive`. |
@@ -74,6 +74,10 @@ export async function fetchVercel(ctx: CollectContext<VercelOptions>): Promise<F
 - `fact({ service, date, path, net, list?, discount?, kind?, basis?, currency?, quantity?, unit? })`: defaults are usage, usage basis, USD, list = net, discount 0, quantity and unit null.
 - `FactMerger` + `pathKey(date, path)`: when a vendor sends two rows with one key, `merger.add(key, fact(...))` sums list, discount, net and quantity into the first.
 - Money: `AmountCounter` (`money.read(v)` returns null for missing or non-numeric amounts and counts them; return `money.invalid` as unreadable). Never store a bad amount as $0.
+
+### Provider totals: `src/connectors/allocate.ts`
+
+A total the provider reports for a period (an invoice, a period's cost, a billed meter, a card charge) is booked through `split` (over line items by usage share, in whole cents that add up to the total) and `overDays` (over the days of its period by time, when there is no usage to split it by). Never book a period total on one day, and never drop it: `test/allocate.test.ts` checks that the booked days add up to the totals.
 
 ### Raw records: `src/connectors/raw.ts`
 

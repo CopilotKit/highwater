@@ -699,6 +699,11 @@ export async function startRun(db: Db, connector: string, at: Date): Promise<num
 }
 
 /** `gaps`: the parts of a good read that failed (FetchOutput.gaps, as gapText writes them), else null. */
+/** Adds `text` to the gaps of the connector's latest run (a rebuild after the read found days with no dollars). */
+export async function appendRunGaps(db: Db, connector: string, text: string): Promise<void> {
+  await db.query("update collector_run set gaps = case when gaps is null or gaps = '' then $2 else gaps || '; ' || $2 end where id = (select max(id) from collector_run where connector = $1)", [connector, text]);
+}
+
 export async function finishRun(db: Db, id: number, ok: boolean, rows: number, unparsed: number, newestDay: string | null, error: string | null, gaps: string | null = null): Promise<void> {
   await db.query("update collector_run set finished_at = now(), ok = $2, rows = $3, unparsed = $4, newest_day = $5, error = $6, gaps = $7 where id = $1", [id, ok, rows, unparsed, newestDay, error, gaps]);
 }

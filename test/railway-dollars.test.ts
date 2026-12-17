@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
-import { railway, type RailwayOptions } from "../src/connectors/railway/index.ts";
+import { railway, railwayFacts, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
 import type { CollectContext, FactInput } from "../src/connectors/types.ts";
 import { connect, loadFacts, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
@@ -101,9 +101,13 @@ describe("railway dollars come from Railway", () => {
         const out = await railway.collect!(ctx({ ...R, daily_days: 3 }, fake, "2026-11-01", "2026-12-12", "2026-12-16T20:00:00Z"));
         const edge = "2026-11-13T23:09:58.000Z";
         assert.ok(asked.length > 0 && asked.every((q) => !(q.s < edge && q.e > edge)), JSON.stringify(asked));
-        // The period's usage is one read, dated on its first day: the invoice's $280 is booked there, none on Dec 1.
-        assert.equal(usd(out.facts, usage("2026-11-13", "2026-11-14")), 280);
-        assert.equal(usd(out.facts, usage("2026-11-14", "2026-12-13")), 0);
+        // The period's usage is one read (Nov 13 23:09 to Dec 13, the daily reads start there), spread over its days by
+        // time: November and December each get their own part, not all of it on Nov 13.
+        const nov = usd(out.facts, usage("2026-11-13", "2026-12-01"));
+        const dec = usd(out.facts, usage("2026-12-01", "2026-12-13"));
+        const ms = (a: string, b: string) => Date.parse(b) - Date.parse(a);
+        assert.ok(dec > 0 && Math.abs(nov / dec - ms(edge, "2026-12-01T00:00:00Z") / ms("2026-12-01T00:00:00Z", "2026-12-13T00:00:00Z")) < 0.01, `${nov} ${dec}`);
+        assert.ok(usd(out.facts, usage("2026-11-13", "2026-11-14")) < nov / 10);
     });
 
     it("a day with a period boundary is read in two parts, each booked to the period that bills it", async () => {
@@ -131,6 +135,40 @@ describe("railway dollars come from Railway", () => {
         assert.ok(Math.abs(usd(out.facts, usage("2026-12-13", "2026-12-14")) - (280 + 50 - after)) < 0.02);
     });
 
+    it("a period with no usage read is spread over its own days, not booked on its last day", () => {
+        // The production shape: every usage read of the closed period and of the open one failed (gaps). The closed
+        // invoice was booked whole on Dec 13, so November's spend showed in December, and the open period's
+        // current-usage dollars were not booked at all.
+        const closed = { ...CUSTOMER.invoices[0], total: 150_000 };
+        const r = railwayFacts([], [], [closed], [{ periodStart: "2026-12-13T23:09:58.000Z", periodEnd: "2027-01-13T23:09:58.000Z", currentUsage: 200 }], R, "2026-11-07", "2026-12-17", "2026-12-17");
+        const span = Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-11-13T23:09:58.000Z");
+        const inDecember = 1_480 * ((Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-12-01T00:00:00.000Z")) / span);
+        const unsplit = (from: string, to: string) => usd(r.facts, (f) => f.path.at(-1)?.id === "usage-unsplit" && f.date >= from && f.date < to);
+        // Each day is whole cents (allocate.split): a month's part is within a few cents, and the parts add up exactly.
+        assert.ok(Math.abs(unsplit("2026-12-01", "2027-01-01") - inDecember) < 0.1, String(unsplit("2026-12-01", "2027-01-01")));
+        assert.ok(Math.abs(unsplit("2026-11-01", "2026-12-01") - (1_480 - inDecember)) < 0.1);
+        assert.equal(unsplit("2026-11-01", "2027-01-01"), 1_480);
+        assert.ok(unsplit("2026-12-13", "2026-12-14") < 60);
+        // The open period's $200 goes over its days so far (Dec 13 23:09 to the end of today).
+        const open = usd(r.facts, (f) => f.path.at(-1)?.id === "usage-current" && f.date >= "2026-12-13");
+        assert.equal(open, 200);
+        // December: its share of the closed invoice, the plan line, and the open period so far.
+        assert.ok(Math.abs(usd(r.facts, (f) => f.date >= "2026-12-01") - (inDecember + 20 + 200)) < 0.1);
+    });
+
+    it("a period read as one span ends its spread at the period's end, not at midnight before it", () => {
+        // The closed period runs Nov 13 23:09:58 to Dec 13 23:09:58: read as one span, the row's last day is Dec 12 and
+        // the query ran to Dec 13 23:09:58. Dec 13 holds almost a whole day of the period.
+        const row: RailwayUsage = { day: "2026-11-13", to: "2026-12-12", at: "2026-11-13T23:09:58.000Z", project_id: "p-web", service_id: "s-web", environment_id: "e-prod", measurement: "MEMORY_USAGE_GB", value: 1_000 };
+        const r = railwayFacts([row], [], CUSTOMER.invoices, [], R, "2026-11-01", "2026-12-17", "2026-12-17");
+        const span = Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-11-13T23:09:58.000Z");
+        const perDay = 280 * (86_400_000 / span);
+        const dec13 = 280 * ((Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-12-13T00:00:00.000Z")) / span);
+        assert.equal(usd(r.facts, usage("2026-11-13", "2026-12-14")), 280);
+        assert.ok(Math.abs(usd(r.facts, usage("2026-12-13", "2026-12-14")) - dec13) < 0.02, String(usd(r.facts, usage("2026-12-13", "2026-12-14"))));
+        assert.ok(Math.abs(usd(r.facts, usage("2026-11-20", "2026-11-21")) - perDay) < 0.02, String(usd(r.facts, usage("2026-11-20", "2026-11-21"))));
+    });
+    
     it("the open period's usage dollars add up to Railway's current-usage dollars", async () => {
         const out = await railway.collect!(ctx(R, railwayFake(), "2026-12-14", "2026-12-16", "2026-12-16T20:00:00Z"));
         assert.equal(usd(out.facts, usage("2026-12-13", "2026-12-17")), 50);

@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import { cloudflare, type CloudflareOptions } from "../src/connectors/cloudflare/index.ts";
 import { expo, type ExpoOptions } from "../src/connectors/expo/index.ts";
-import { invoiceChecks, railway, RAILWAY_USAGE_CONCURRENCY, railwaySpans, type RailwayInvoice, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
+import { invoiceChecks, railway, RAILWAY_USAGE_CONCURRENCY, railwaySpans, railwayTiming, type RailwayInvoice, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
+import * as ReadLoop from "../src/connectors/read-loop.ts";
 import type { CollectContext, FactInput } from "../src/connectors/types.ts";
 import { connect, lastRuns, loadFacts, loadServices, migrate, type Db } from "../src/db.ts";
 import { ApiError } from "../src/http.ts";
@@ -472,6 +473,83 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal((await lastRuns(db)).get("rw_gap")?.gaps ?? null, null);
     const cov2 = await db.query<{ from_day: string; to_day: string }>("select from_day::text, to_day::text from raw_fetch where connector = 'rw_gap'");
     assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day >= "2026-11-30"), JSON.stringify(cov2.rows));
+  });
+
+  it("a first read slower than the time budget stops at it, stores what it read, and later hourly runs finish the backfill", async () => {
+    // In production 0.11.8's first Railway read took 12 minutes (a month or billing period ~4 minutes, one project at a
+    // time), the deploy check wants the whole collect within 15, and the deploy rolled back. This fake Railway answers
+    // each usage query 20 s later on a virtual clock (railwayTiming and readClock), so a month of 5 projects is 2 minutes.
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-06-01 }
+connectors:
+  rw_slow: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const projects = ["p-a", "p-b", "p-c", "p-d", "p-e"];
+    const node = (id: string) => ({ node: { id, name: id, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+    const clock = { t: 1_000_000_000 };
+    const vendor: FetchLike = async (_url, init) => {
+      const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+      const q = String(b?.query ?? "");
+      const v = (b?.variables ?? {}) as Json;
+      if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: projects.map(node) } } });
+      if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
+      if (!q.includes("usage(")) return missing;
+      clock.t += 20_000;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: projects.map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
+      if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: projects.map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+      return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+    };
+    // The read loop's clock (absent before the time budget: then nothing to swap, and the budget is never checked).
+    const readClock = (ReadLoop as { readClock?: { now: () => number } }).readClock ?? { now: () => 0 };
+    const savedRead = { ...readClock };
+    const savedRailway = { ...railwayTiming };
+    Object.assign(readClock, { now: () => clock.t });
+    Object.assign(railwayTiming, { now: () => clock.t, sleep: async (ms: number) => void (clock.t += ms) });
+    try {
+      const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+      const logs: Json[] = [];
+      const run = async (now: string) => {
+        const t0 = clock.t;
+        const s = await collectOnce({ config, db, env, now: new Date(now), fetchImpl: vendor, log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["rw_slow"] });
+        return { s, ms: clock.t - t0 };
+      };
+      const covered = async () => (await db.query<{ to_day: string }>("select max(to_day)::text to_day from raw_fetch where connector = 'rw_slow'")).rows[0].to_day;
+
+      // First run (nothing stored): June to Dec 11 is six months and the settled days, ~13 minutes of queries unbudgeted.
+      const first = await run("2026-12-12T21:00:00Z");
+      assert.deepEqual(first.s.sources.map((x) => `${x.connector} ${x.state}`), ["rw_slow ok"]);
+      // It starts no span that would not end within the 4-minute budget (the longest so far, a month, is 2 minutes).
+      assert.ok(first.ms <= 4 * 60_000, `the first read took ${first.ms / 60_000} minutes`);
+      assert.ok(logs.some((l) => l.event === "read_budget_stop"));
+      // What it read is stored, marked read, and derived: June.
+      const c1 = await covered();
+      assert.ok(c1 >= "2026-06-30" && c1 < "2026-12-11", `covered to ${c1}`);
+      assert.ok((await loadFacts(db, "2026-06-01")).some((f) => f.connector === "rw_slow" && f.day === "2026-06-15"));
+      assert.match((await lastRuns(db)).get("rw_slow")?.gaps ?? "", /read time budget/);
+
+      // The next hourly runs read on from there, each within the budget, until the backfill is done.
+      let now = Date.parse("2026-12-12T22:00:00Z");
+      let c = c1;
+      for (let i = 0; i < 16 && c < "2026-12-11"; i++, now += 3_600_000) {
+        const r = await run(new Date(now).toISOString());
+        assert.ok(r.ms <= 4 * 60_000, `run ${i + 2} took ${r.ms / 60_000} minutes`);
+        const next = await covered();
+        assert.ok(next > c, `run ${i + 2} did not move on from ${c}`);
+        c = next;
+      }
+      assert.ok(c >= "2026-12-11", `covered to ${c} after the hourly runs`);
+      const days = new Set((await loadFacts(db, "2026-06-01")).filter((f) => f.connector === "rw_slow").map((f) => f.day));
+      assert.ok(["2026-06-15", "2026-08-15", "2026-10-15", "2026-12-05"].every((d) => days.has(d)), "every month is booked");
+    } finally {
+      Object.assign(readClock, savedRead);
+      Object.assign(railwayTiming, savedRailway);
+    }
   });
 
   it("a project-month that always fails does not hold the backfill back: later months are read, and it stays a gap", async () => {

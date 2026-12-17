@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.1 (2026-12-16)
 
 - **Runway (AI key) spikes need real money and history.** A key alerts on a 24 h spike over its 7 day average only when the 24 h spend is also at least $25 over the daily average (`checks.runway.spike_floor_usd`, default 25) and the key spent something before the last 24 h. Before, a ratio alone raised WARN or URGENT, so keys spending cents posted, and a new key was always about 7x. Limit, runway, used-up and $300 in 24 h alerts are unchanged.
 

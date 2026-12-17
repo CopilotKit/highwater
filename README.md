@@ -161,7 +161,7 @@ The dashboard runs in **local mode**: no sign-in, for you on this machine only. 
 
 - Not included: the AI key runway monitor. Run it once with `docker compose run --rm --no-deps web runway`, and schedule that line with cron if you use it.
 - Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. To change the local database password, set `POSTGRES_PASSWORD` in `.env` before the first start. It goes into a URL, so use only letters, digits and `- . _ ~` (`openssl rand -hex 24`).
-- The image is `ghcr.io/copilotkit/highwater:0.11.0`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- The image is `ghcr.io/copilotkit/highwater:0.11.1`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 - `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
 - Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm --no-deps web config check`.
 - Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.

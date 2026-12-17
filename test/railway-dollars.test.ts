@@ -74,16 +74,17 @@ const usage = (from: string, to: string) => (f: FactInput) => f.basis === "usage
 
 describe("railway dollars come from Railway", () => {
     it("a closed period's usage dollars are its invoice's (total less the flat lines), whatever price is kept here", async () => {
-        const list = await railway.collect!(ctx(R, railwayFake(), "2026-11-13", "2026-12-13", "2026-12-16T20:00:00Z"));
+        const list = await railway.collect!(ctx(R, railwayFake(), "2026-11-14", "2026-12-12", "2026-12-16T20:00:00Z"));
         assert.equal(usd(list.facts, usage("2026-11-13", "2026-12-13")), 280);
         // Change the price kept here: the dollars do not move (usage only splits them).
-        const cheap = await railway.collect!(ctx({ ...R, prices: { CPU_USAGE: 1 } }, railwayFake(), "2026-11-13", "2026-12-13", "2026-12-16T20:00:00Z"));
+        const cheap = await railway.collect!(ctx({ ...R, prices: { CPU_USAGE: 1 } }, railwayFake(), "2026-11-14", "2026-12-12", "2026-12-16T20:00:00Z"));
         assert.equal(usd(cheap.facts, usage("2026-11-13", "2026-12-13")), 280);
         // The split moves with the price-weighted usage share, the total does not.
         const cpu = (r: typeof list) => usd(r.facts, (f) => f.basis === "usage" && f.path.at(-1)?.id === "CPU_USAGE");
         assert.ok(cpu(cheap) > cpu(list));
-        // The plan line stays as billed.
-        assert.equal(usd(list.facts, (f) => f.basis === "invoice"), 20);
+        // The plan line stays as billed, on the period's last day.
+        const end = await railway.collect!(ctx(R, railwayFake(), "2026-12-13", "2026-12-13", "2026-12-16T20:00:00Z"));
+        assert.equal(usd(end.facts, (f) => f.basis === "invoice"), 20);
     });
 
     it("older usage is read per billing period, so each invoice splits only its own period's usage", async () => {
@@ -105,10 +106,35 @@ describe("railway dollars come from Railway", () => {
         assert.equal(usd(out.facts, usage("2026-11-14", "2026-12-13")), 0);
     });
 
+    it("a day with a period boundary is read in two parts, each booked to the period that bills it", async () => {
+        // The closed period ends Dec 13 at 23:09:58 UTC. Usage scales with the time each query covers.
+        const asked: { s: string; e: string }[] = [];
+        const base = railwayFake();
+        const hours = (v: Json) => (Date.parse(String(v.e)) - Date.parse(String(v.s))) / 3_600_000;
+        const scaled = (rows: typeof WEB_DAY, v: Json) => rows.map((r) => ({ ...r, value: (r.value * hours(v)) / 24 }));
+        const fake: FetchLike = async (url, init) => {
+            const body = init?.body ? (JSON.parse(init.body) as Json) : null;
+            const v = (body?.variables ?? {}) as Json;
+            if (!String(body?.query ?? "").includes("usage(") || JSON.stringify(v.g) === '["PROJECT_ID"]') return base(url, init);
+            asked.push({ s: String(v.s), e: String(v.e) });
+            const rows = scaled(WEB_DAY, v);
+            return ok({ data: { usage: v.p ? rows : rows.map((r) => ({ ...r, tags: { projectId: "p-web", serviceId: r.tags.serviceId } })) } });
+        };
+        const out = await railway.collect!(ctx(R, fake, "2026-12-13", "2026-12-16", "2026-12-16T20:00:00Z"));
+        const edge = "2026-12-13T23:09:58.000Z";
+        assert.ok(asked.some((q) => q.e === edge) && asked.some((q) => q.s === edge), JSON.stringify(asked));
+        // The open period's $50 goes over its own usage only: Dec 13 after 23:09, then Dec 14-16. Booked by whole days,
+        // Dec 13's 23 hours before the boundary took a quarter of it, and the closed period got none of that day.
+        const after = 50 * (3 / (3 + (24 * 60 - (23 * 60 + 9 + 58 / 60)) / (24 * 60)));
+        assert.ok(Math.abs(usd(out.facts, usage("2026-12-14", "2026-12-17")) - after) < 0.02, String(usd(out.facts, usage("2026-12-14", "2026-12-17"))));
+        // The part before the boundary is the closed period's: with no other day of it in this window, its $280.
+        assert.ok(Math.abs(usd(out.facts, usage("2026-12-13", "2026-12-14")) - (280 + 50 - after)) < 0.02);
+    });
+
     it("the open period's usage dollars add up to Railway's current-usage dollars", async () => {
-        const out = await railway.collect!(ctx(R, railwayFake(), "2026-12-13", "2026-12-16", "2026-12-16T20:00:00Z"));
+        const out = await railway.collect!(ctx(R, railwayFake(), "2026-12-14", "2026-12-16", "2026-12-16T20:00:00Z"));
         assert.equal(usd(out.facts, usage("2026-12-13", "2026-12-17")), 50);
-        const cheap = await railway.collect!(ctx({ ...R, prices: { MEMORY_USAGE_GB: 0 } }, railwayFake(), "2026-12-13", "2026-12-16", "2026-12-16T20:00:00Z"));
+        const cheap = await railway.collect!(ctx({ ...R, prices: { MEMORY_USAGE_GB: 0 } }, railwayFake(), "2026-12-14", "2026-12-16", "2026-12-16T20:00:00Z"));
         assert.equal(usd(cheap.facts, usage("2026-12-13", "2026-12-17")), 50);
     });
 });
@@ -154,12 +180,14 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.equal(await sum("2026-11-13", "2026-12-11"), 100);
         // The period has ended, its invoice has not posted: it keeps its last current-usage figure, not the list rates.
         const between = { currentUsage: 10, billingPeriod: posted.billingPeriod, invoices: [] };
+        // Dec 13 is read in two parts at the 23:09 UTC boundary: the part before it is the ended period's, so both
+        // periods book on that day.
         assert.deepEqual((await run(between, "2026-12-14T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
-        assert.equal(await sum("2026-11-13", "2026-12-13"), 100);
-        assert.equal(await sum("2026-12-13", "2026-12-15"), 10);
+        assert.equal(await sum("2026-11-13", "2026-12-15"), 110);
+        assert.ok((await sum("2026-11-13", "2026-12-13")) < 100);
         // Six days later the invoice has posted: the read covers the last days only, the derive re-books the period.
         assert.deepEqual((await run(posted, "2026-12-16T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
-        assert.equal(await sum("2026-11-13", "2026-12-13"), 280);
-        assert.equal(await sum("2026-12-13", "2026-12-17"), 10);
+        assert.equal(await sum("2026-11-13", "2026-12-17"), 290);
+        assert.equal(await sum("2026-12-14", "2026-12-17") < 10, true);
     });
 });

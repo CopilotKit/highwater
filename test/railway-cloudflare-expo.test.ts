@@ -132,25 +132,26 @@ describe("railway usage connector", () => {
     const logs: Json[] = [];
     const out = await railway.collect!(ctx(R_OPTIONS, fakeVendors(calls), logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
     assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
-    // Only read queries; the deleted and the idle projects are never queried by id.
+    // Only read queries; the deleted and the idle projects are never queried by id. Nov 13 holds a period boundary
+    // (23:09 UTC): the day is read in two parts.
     assert.ok(calls.every((c) => !/mutation/i.test(String(c.body?.query))));
-    assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web"]);
+    assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web", "p-web"]);
     assert.deepEqual(out.facts.map(line).sort(), [
       "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 163.54 list 163.54",
       "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 20.00 list 20.00",
-      // The closed period (Oct 13 to Nov 13) has no usage read in this window: its usage dollars (the $2,000 total less
-      // the $183.54 of flat lines) are one workspace line. The usage of Nov 13 (the open period, no current figure) is at the rates.
-      "2026-11-13 usage invoice Workspace (plan and commitment) > Usage (no usage read to split it) net 1816.46 list 1816.46",
-      "2026-11-13 usage usage p-gone (deleted) > (no service) > (no environment) > Memory net 10.00 list 10.00 qty 43200",
-      "2026-11-13 usage usage website > Postgres > production > Volume storage net 0.15 list 0.15 qty 43200",
-      "2026-11-13 usage usage website > api > production > Memory net 1.00 list 1.00 qty 4320",
-      "2026-11-13 usage usage website > api > production > vCPU net 20.00 list 20.00 qty 43200",
-      "2026-11-13 usage usage website > s-old (deleted) > staging > Network egress net 0.10 list 0.10 qty 2",
+      // Nov 13 is read in two parts (the fake answers each with a whole day's usage). The part before 23:09 UTC is the
+      // closed period's (Oct 13 to Nov 13): its usage dollars, the $2,000 total less the $183.54 of flat lines, are split
+      // over it. The part after is the open period's, with no current figure: at the rates ($31.25).
+      "2026-11-13 usage usage p-gone (deleted) > (no service) > (no environment) > Memory net 591.27 list 591.27 qty 86400",
+      "2026-11-13 usage usage website > Postgres > production > Volume storage net 8.87 list 8.87 qty 86400",
+      "2026-11-13 usage usage website > api > production > Memory net 59.13 list 59.13 qty 8640",
+      "2026-11-13 usage usage website > api > production > vCPU net 1182.53 list 1182.53 qty 86400",
+      "2026-11-13 usage usage website > s-old (deleted) > staging > Network egress net 5.91 list 5.91 qty 4",
     ]);
     assert.equal(out.unreadable, 0);
     assert.ok(logs.some((l) => l.event === "railway_meta_read" && l.projects === 2 && l.invoices === 2));
     assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.projects === 2 && l.deleted_projects === 1));
-    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 8 && l.net === 2031.25 && l.estimated === 31.25));
+    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 2031.25 && l.estimated === 31.25));
   });
 
 it("checks an invoice's metered lines against the priced usage only when every day of its period was read day by day", () => {
@@ -182,13 +183,11 @@ it("checks an invoice's metered lines against the priced usage only when every d
     assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true }]);
     const usage = out.records.filter((r) => r.kind === "railway.usage").map((r) => r.key).sort();
     // Nothing for the failed project: a record a good read stored for it stays as it is (no stand-in that would replace it).
-    assert.deepEqual(usage, ["2026-11-13|2026-11-13|p-two", "2026-11-13|2026-11-13|p-web"]);
+    // Two parts of Nov 13 per project (a period boundary at 23:09 UTC); one gap for p-bad's two failed parts.
+    assert.deepEqual(usage, ["2026-11-13|2026-11-13|p-two", "2026-11-13|2026-11-13|p-two|2026-11-13T23:09:58.000Z", "2026-11-13|2026-11-13|p-web", "2026-11-13|2026-11-13|p-web|2026-11-13T23:09:58.000Z"]);
     assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-11-13" && /Problem processing request/.test(String(l.error))));
     const facts = (await railway.collect!(ctx(R_OPTIONS, f, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"))).facts.map(line).sort();
-    assert.deepEqual(facts.filter((x) => x.includes("vCPU")), [
-      "2026-11-13 usage usage second > api > production > vCPU net 20.00 list 20.00 qty 43200",
-      "2026-11-13 usage usage website > api > production > vCPU net 20.00 list 20.00 qty 43200",
-    ]);
+    assert.deepEqual(facts.filter((x) => x.includes("vCPU")).map((x) => x.split(" > ")[0].split(" ").at(-1)), ["second", "website"]);
   });
 
   it("the read fails when every project's usage query fails, or the workspace usage query fails", async () => {

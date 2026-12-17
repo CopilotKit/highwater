@@ -107,6 +107,7 @@ export function watch(over: Partial<Watch> = {}): Watch {
     resetLabel: null,
     enforced: true,
     disabled: false,
+    noSpikeRatio: false,
     source: "api",
     consoleUrl: "https://example.invalid",
     notes: [],

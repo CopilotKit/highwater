@@ -13,6 +13,14 @@ export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/settings/credits";
 /** How much of a key hash a log names: the same short id the alert shows. */
 const KEY_REF_CHARS = 12;
 
+/**
+ * A key younger than this has no history for a spike ratio. Its 7 day figure is the week to date scaled up (estimate7d),
+ * so a key made today with real spend would show spend before the last 24 h that never happened.
+ */
+const NEW_KEY_MS = 48 * HOUR_MS;
+/** A created_at at most this far in the future is clock skew (a new key); further ahead it is bad data (an old key). */
+const CREATED_SKEW_MS = 5 * 60 * 1000;
+
 /** What the OpenRouter runway read uses of the monitor context. */
 export type OpenRouterMonitorContext = Pick<MonitorContext, "fetchImpl" | "apiKey" | "now" | "owners" | "state" | "log" | "sleep">;
 
@@ -111,6 +119,11 @@ export async function collectOpenRouter(ctx: OpenRouterMonitorContext): Promise<
     if (fallback) fallbacks++;
     // No full day in the week or month yet: assume the last 24 h is a normal day (no spike signal).
     const spend7d = Math.max(estimate7d(k, now) ?? spend24h * 7, spend24h);
+    // A key under 48 h old (created_at) has under a day of real history: no spike ratio (levels.ts). Its 7 day spend
+    // stays as read, for the disabled-key, runway and balance rules. A created_at that does not parse, or is more than
+    // a few minutes in the future, is treated as an old key.
+    const age = now.getTime() - Date.parse(k.created_at);
+    const isNew = age >= -CREATED_SKEW_MS && age < NEW_KEY_MS;
     snapshots.push({ watchId: id, hourIso: nowHour, snap: { usageUsd: k.usage, at: now.toISOString() } });
     total24h += spend24h;
     total7d += spend7d;
@@ -133,9 +146,10 @@ export async function collectOpenRouter(ctx: OpenRouterMonitorContext): Promise<
       resetAt: hasLimit && k.limit_reset ? nextReset(k.limit_reset, now) : null,
       resetLabel: hasLimit ? k.limit_reset ?? "never" : null,
       disabled: k.disabled,
+      noSpikeRatio: isNew,
       source: "api",
       consoleUrl: OPENROUTER_KEYS_URL,
-      notes: fallback ? [`24 h spend from usage_daily (${fallback})`] : [],
+      notes: [...(fallback ? [`24 h spend from usage_daily (${fallback})`] : []), ...(isNew ? ["key is under 48 h old: no spike ratio"] : [])],
     }));
   }
 

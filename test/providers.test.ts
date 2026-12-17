@@ -345,3 +345,83 @@ describe("AI provider fixes (CR round 1)", () => {
     assert.equal(typeof or.ms, "number");
   });
 });
+
+describe("OpenRouter: a new key has no history for a spike ratio (its 7 day figure is projected from week to date)", () => {
+  // NOW is Wednesday 17:05 UTC, 2.7 days into the week: the week-to-date figure is scaled up by 7 / 2.7.
+  const orFetch = (keys: unknown): FetchLike => async (url) => {
+    const u = new URL(url);
+    const body = u.pathname.endsWith("/credits") ? { data: { total_credits: 10000, total_usage: 10 } } : keysFrom(u, keys);
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const key = (over: Record<string, unknown>) => ({ hash: "hnew", name: "fresh", label: null, disabled: false, limit: null, limit_remaining: null, limit_reset: null, usage: 0, usage_daily: 0, usage_weekly: 0, usage_monthly: 0, created_at: "2026-11-01T00:00:00Z", updated_at: null, ...over });
+  const read = async (k: Record<string, unknown>, state = new MemoryState()) => {
+    const r = await collectOpenRouter({ fetchImpl: orFetch({ data: [k] }), apiKey: "test", now: NOW, owners: fixtureConfig().owners, state });
+    const w = r.watches.find((x) => x.kind === "key")!;
+    return { w, e: evaluate(w, NOW) };
+  };
+  const why = (e: ReturnType<typeof evaluate>) => e.reasons.map((r) => r.text).join("; ");
+
+  it("no spike: a key made 12 h ago that spent $100, all of it today", async () => {
+    const { w, e } = await read(key({ created_at: "2026-12-09T05:05:00Z", usage: 100, usage_daily: 100, usage_weekly: 100, usage_monthly: 100 }));
+    assert.equal(w.spend24hUsd, 100);
+    assert.equal(e.level, Level.OK, why(e));
+    assert.ok(!e.reasons.some((r) => /7 day average/.test(r.text)), why(e));
+  });
+
+  it("no spike: a key made 30 h ago that spends a steady $100 a day", async () => {
+    const state = new MemoryState();
+    await state.putSnapshot("openrouter#key#hnew", "2026-12-08T17:00:00.000Z", { usageUsd: 25, at: "2026-12-08T17:05:00Z" });
+    const { w, e } = await read(key({ created_at: "2026-12-08T11:05:00Z", usage: 125, usage_daily: 71, usage_weekly: 125, usage_monthly: 125 }), state);
+    assert.equal(w.spend24hUsd, 100);
+    assert.equal(e.level, Level.OK, why(e));
+  });
+
+  it("still alerts on a real spike on an old key: $250 today after $40 earlier in the week", async () => {
+    const state = new MemoryState();
+    await state.putSnapshot("openrouter#key#hnew", "2026-12-08T17:00:00.000Z", { usageUsd: 1000, at: "2026-12-08T17:05:00Z" });
+    const { e } = await read(key({ usage: 1250, usage_daily: 200, usage_weekly: 290, usage_monthly: 400 }), state);
+    assert.equal(e.level, Level.WARN, why(e));
+    assert.ok(e.reasons.some((r) => /x the 7 day average/.test(r.text)), why(e));
+  });
+
+  it("a new key with its limit used up is still CRITICAL", async () => {
+    const { e } = await read(key({ created_at: "2026-12-09T05:05:00Z", limit: 50, limit_remaining: 0, usage: 100, usage_daily: 100, usage_weekly: 100, usage_monthly: 100 }));
+    assert.equal(e.level, Level.CRITICAL, why(e));
+    assert.ok(e.reasons.some((r) => r.text === "limit reached, requests are blocked"));
+  });
+
+  it("a new key keeps its real 7 day spend: made 40 h ago, $100 in its first 16 h, then disabled is CRITICAL", async () => {
+    const state = new MemoryState();
+    await state.putSnapshot("openrouter#key#hnew", "2026-12-08T17:00:00.000Z", { usageUsd: 100, at: "2026-12-08T17:05:00Z" });
+    const k = key({ created_at: "2026-12-08T01:05:00Z", disabled: true, usage: 100, usage_daily: 0, usage_weekly: 100, usage_monthly: 100 });
+    const r = await collectOpenRouter({ fetchImpl: orFetch({ data: [k] }), apiKey: "test", now: NOW, owners: fixtureConfig().owners, state });
+    const w = r.watches.find((x) => x.kind === "key")!;
+    const e = evaluate(w, NOW);
+    assert.equal(w.spend24hUsd, 0);
+    assert.ok((w.spend7dUsd ?? 0) > 0, `spend7d ${w.spend7dUsd}`);
+    assert.ok((r.watches.find((x) => x.kind === "balance")!.spend7dUsd ?? 0) > 0, "the balance watch counts the key's 7 day spend");
+    assert.equal(e.level, Level.CRITICAL, why(e));
+    assert.ok(e.reasons.some((r) => r.text === "key is disabled but had spend in the last 7 days"), why(e));
+  });
+
+  it("a created_at a day in the future is not a new key: a real spike still alerts", async () => {
+    const state = new MemoryState();
+    await state.putSnapshot("openrouter#key#hnew", "2026-12-08T17:00:00.000Z", { usageUsd: 1000, at: "2026-12-08T17:05:00Z" });
+    const { e } = await read(key({ created_at: "2026-12-10T17:05:00Z", usage: 1250, usage_daily: 200, usage_weekly: 290, usage_monthly: 400 }), state);
+    assert.equal(e.level, Level.WARN, why(e));
+    assert.ok(e.reasons.some((r) => /x the 7 day average/.test(r.text)), why(e));
+  });
+
+  it("a created_at a few minutes in the future (clock skew) is still a new key: no spike", async () => {
+    const { e } = await read(key({ created_at: "2026-12-09T17:08:00Z", usage: 100, usage_daily: 100, usage_weekly: 100, usage_monthly: 100 }));
+    assert.equal(e.level, Level.OK, why(e));
+  });
+
+  it("a key exactly 48 h old is not new: a real spike alerts", async () => {
+    const state = new MemoryState();
+    await state.putSnapshot("openrouter#key#hnew", "2026-12-08T17:00:00.000Z", { usageUsd: 1000, at: "2026-12-08T17:05:00Z" });
+    const { e } = await read(key({ created_at: "2026-12-07T17:05:00Z", usage: 1250, usage_daily: 200, usage_weekly: 290, usage_monthly: 400 }), state);
+    assert.equal(e.level, Level.WARN, why(e));
+    assert.ok(e.reasons.some((r) => /x the 7 day average/.test(r.text)), why(e));
+  });
+});

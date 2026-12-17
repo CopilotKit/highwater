@@ -65,7 +65,8 @@ export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAUL
     // A ratio needs history and real money: some spend before the last 24 h (else 24 h is the whole 7 days and the
     // ratio is ~7x by construction), and 24 h at least `spike_floor_usd` over the daily average (else it is pennies).
     const prior = w.spend7dUsd != null ? w.spend7dUsd - w.spend24hUsd : 0;
-    if (avg != null && avg > 0 && prior > 0 && w.spend24hUsd - avg >= T.spikeFloorUsd) {
+    // `noSpikeRatio`: the connector knows the key is too new for its 7 day figure to be history (OpenRouter, < 48 h old).
+    if (!w.noSpikeRatio && avg != null && avg > 0 && prior > 0 && w.spend24hUsd - avg >= T.spikeFloorUsd) {
       const x = w.spend24hUsd / avg;
       if (x > T.urgentSpikeX) add(Level.URGENT, `24 h spend is ${x.toFixed(1)}x the 7 day average`);
       else if (x > T.warnSpikeX) add(Level.WARN, `24 h spend is ${x.toFixed(1)}x the 7 day average`);

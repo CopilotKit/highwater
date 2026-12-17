@@ -14,7 +14,7 @@ The adapter (your connector) implements only the vendor-specific parts:
 
 | Member | What you write |
 |---|---|
-| `describe` | type, vendor, name, category, cost type, contributor kinds, `credentials`, `everyHours`, `settleDays`, `rereadDays`, `lookback`, `history` (a `vendor` limit, or a `cap` with why; cite the vendor doc); optional `deriveVersion` (bump it when a rule change must rebuild stored history) and `rederiveDays` (a vendor that books a closed bill back: every derive covers at least that many last days, from the raw store) |
+| `describe` | type, vendor, name, category, cost type, contributor kinds, `credentials`, `everyHours`, `settleDays`, `rereadDays`, `lookback`, `history` (a `vendor` limit, or a `cap` with why; cite the vendor doc); optional `deriveVersion` (bump it when a rule change must rebuild stored history: the rebuild runs after a run reads the connector, and waits while each read stores records it kept facts for) and `rederiveDays` (a vendor that books a closed bill back: every derive covers at least that many last days, from the raw store) |
 | `options` | the config schema of your block (`config/schema.ts`) |
 | `fetch(ctx)` | the vendor read for `ctx.window` -> `{ records, complete, unreadable }`. No rules here. |
 | `derive(records, ctx)` | raw records -> facts. Pure: no vendor call. Every rule lives here, so a rule change is a `rederive`. |

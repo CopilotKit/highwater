@@ -2,6 +2,11 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Railway: a billing period is booked on its own days.** A period whose usage was not read (a rate-limit gap) was booked whole on its last day, so the Nov 13–Dec 13 invoice put November's spend in December, and the open period's current-usage dollars were not booked at all. Now a period with no usage read is spread over its days by time (the open one over its days so far, under "Usage so far"), and a usage row read for a whole month or billing period is spread over its days the same way, instead of being booked on its first day. `deriveVersion` 3: the next collect that reads Railway rebuilds its stored history once.
+- **LangSmith: the derive-version rebuild completes.** It used its three tries on the hourly runs before LangSmith's six-hourly read had stored any billed meters, and was given up, so the stored months kept the old usage-based estimate. Now a rebuild runs only in a run that read its connector, and a rebuild that kept stored facts for months still waiting for their billed read waits for the next read (not a failed try) while each read stores more of them. A read stores the billed read of every earlier month that has counts stored and none yet, at most 6 a read (`langsmith_billed_backfill`), newest first. A month is replaced only from its own billed read: its meters, or, before the plan (no dollar meter), counts only; until then its stored facts stay. `deriveVersion` 3.
+
 ## 0.11.7 (2026-12-17)
 
 - **Spend uses the dollars each provider reports; no usage times a price table where the provider gives a figure.**

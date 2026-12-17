@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { railwayFacts, type RailwayInvoice, type RailwayOptions } from "../src/connectors/railway/index.ts";
 import { dailyFacts, monthlyFacts, type CostRow } from "../src/connectors/datadog/index.ts";
+import { toPlanFacts, type DepotOptions } from "../src/connectors/depot/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
 import { fixture } from "./helpers.ts";
 
@@ -79,5 +80,29 @@ describe("datadog: month-to-date estimated cost with days missing", () => {
         assert.equal(byDay(r.facts).size, 30);
         const rest = r.facts.filter((f) => f.date > "2026-11-01");
         assert.ok(biggestDay(rest) < 0.05, `one day holds ${Math.round(biggestDay(rest) * 100)}% of Nov 2 to Nov 30`);
+    });
+});
+
+describe("depot: the plan's monthly fee", () => {
+    // GetOrganizationUsageSeries: one row per UTC day from the month's 1st (Connect JSON: seconds as strings or numbers).
+    const days = Array.from({ length: 30 }, (_, i) => ({
+        date: `2026-11-${String(i + 1).padStart(2, "0")}`,
+        githubActions: { billableSeconds: "600000" },
+        containerBuilds: { billableSeconds: 60_000 },
+        storage: { layerCacheGb: 80, remoteBuildCacheGb: 400 },
+    }));
+    const o: DepotOptions = { service: "depot", price_per_minute: { default: 0.006 }, build_per_minute: 0.04, storage_per_gb_month: 0.2, plan: { name: "Startup plan", monthly: 200, included: { github_actions_minutes: 20_000, build_minutes: 5_000, storage_gb: 250 } }, auth: { token_env: "T" } };
+    const plan = (facts: FactInput[]) => facts.filter((f) => f.path[0].id === "plan");
+
+    it("is spread over the month's days, not booked on its 1st", () => {
+        const month = plan(toPlanFacts(days, o, "2026-11-01", "2026-11-30").facts);
+        assert.equal(total(month), 200);
+        assert.equal(byDay(month).size, 30);
+        assert.ok(biggestDay(month) < 0.05, `one day holds ${Math.round(biggestDay(month) * 100)}% of the fee`);
+        // A window inside the month books its days' share; the windows of a month add up to the fee.
+        const a = plan(toPlanFacts(days, o, "2026-11-01", "2026-11-09").facts);
+        const b = plan(toPlanFacts(days, o, "2026-11-10", "2026-11-30").facts);
+        assert.equal(total([...a, ...b]), 200);
+        assert.ok(total(b) > 0);
     });
 });

@@ -230,12 +230,15 @@ describe("depot: the bill is rebuilt from published prices, not runner minutes a
     const credits = facts.filter((f) => f.kind === "credit" && f.path[0].id === "github-actions");
     assert.deepEqual(credits.map((f) => f.date), ["2026-11-01", "2026-11-02"]);
     assert.ok(Math.abs(credits.reduce((a, f) => a + f.net, 0) + 120) < 1e-9);
-    assert.deepEqual(facts.filter((f) => f.path[0].id === "plan").map((f) => [f.date, f.net]), [["2026-11-01", 200]]);
+    // The $200 fee is spread over November's 30 days, whole cents that add up to it.
+    const plan = facts.filter((f) => f.path[0].id === "plan");
+    assert.equal(plan.length, 30);
+    assert.equal(Math.round(plan.reduce((a, f) => a + f.net, 0) * 100), 20_000);
   });
   it("uses up the allowance from the 1st even when the window starts mid-month", () => {
     const { facts } = toPlanFacts(days, o, "2026-11-10", "2026-11-12");
     assert.equal(facts.filter((f) => f.kind === "credit" && f.path[0].id !== "storage").length, 0);
-    assert.equal(facts.filter((f) => f.path[0].id === "plan").length, 0);
+    assert.deepEqual(facts.filter((f) => f.path[0].id === "plan").map((f) => f.date), ["2026-11-10", "2026-11-11", "2026-11-12"]);
   });
   it("describes Depot's line-item groups", () => {
     assert.deepEqual(depot.describe.kinds, ["repo", "project", "sku", "other"]);
@@ -258,8 +261,8 @@ describe("depot collect: jobs, builds and the month's series together", () => {
     assert.equal(out.unreadable, 0);
     const read = logs.find((l) => l.event === "depot_derived")!;
     assert.equal(read.repos, 1);
-    // 10,000 runner minutes and 1,000 build minutes are inside the plan: both lines net to $0; storage 50 GB over; plan $200.
-    assert.deepEqual(read.net_by_group, { "github-actions": 0, "container-builds": 0, storage: 0.33, plan: 200 });
+    // 10,000 runner minutes and 1,000 build minutes are inside the plan: both lines net to $0; storage 50 GB over; Nov 1's share of the $200 plan.
+    assert.deepEqual(read.net_by_group, { "github-actions": 0, "container-builds": 0, storage: 0.33, plan: 6.67 });
   });
 });
 

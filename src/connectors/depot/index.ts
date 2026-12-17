@@ -1,8 +1,9 @@
 import { envName, number, object, optional, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
-import { addDays, daysInMonth, daySpans, monthEnd, monthStart, monthStarts } from "../../time.ts";
+import { addDays, addMonths, daysInMonth, daySpans, monthEnd, monthStart, monthStarts } from "../../time.ts";
+import { overDays } from "../allocate.ts";
 import { bearer, fieldCursor, vendorClient, type VendorClient } from "../client.ts";
-import { derived, fact, FactMerger } from "../facts.ts";
+import { derived, fact, FactMerger, isDay } from "../facts.ts";
 import { parseAmount } from "../money.ts";
 import { append, entityRecords, groupBy, payloads, viaRaw } from "../raw.ts";
 import { readSpans, sideKind } from "../read-loop.ts";
@@ -29,7 +30,10 @@ export interface DepotOptions {
   build_per_minute: number;
   /** Cache storage (layer cache and remote build cache), per GB-month, charged daily on the day's snapshot. */
   storage_per_gb_month: number;
-  /** The plan: its monthly fee (on the 1st) and the usage it includes (a credit as it is used up, month by month). */
+  /**
+   * The plan: its monthly fee (spread over the month's days) and the usage it includes (a credit as it is used up,
+   * month by month).
+   */
   plan: { name: string; monthly: number; included: { github_actions_minutes: number; build_minutes: number; storage_gb: number } } | null;
   auth: { token_env: string };
 }
@@ -137,8 +141,8 @@ export function toBuildFacts(date: string, rows: ProjectRow[], o: DepotOptions):
 
 /**
  * The month's series -> per day: cache storage (the day's snapshot at the GB-month price over the month's days), the
- * plan fee on the 1st, and the plan's included usage as credits, used up in date order. Only days in [from, to] are kept,
- * but the series must start on the 1st so earlier days use up the allowance first.
+ * plan fee spread over the month's days, and the plan's included usage as credits, used up in date order. Only days
+ * in [from, to] are kept, but the series must start on the 1st so earlier days use up the allowance first.
  */
 export function toPlanFacts(days: SeriesDay[], o: DepotOptions, from: string, to: string): { facts: FactInput[]; unreadable: number } {
   const facts: FactInput[] = [];
@@ -170,11 +174,19 @@ export function toPlanFacts(days: SeriesDay[], o: DepotOptions, from: string, to
     const freeBuilds = take("builds", cb / 60, inc?.build_minutes ?? 0);
     if (!inWindow) continue;
     if (gb > 0) facts.push(usage(o, date, [GROUPS.storage], gb * perDay, gb, "GB (daily snapshot)"));
-    if (o.plan && date.endsWith("-01") && o.plan.monthly > 0) facts.push(usage(o, date, [GROUPS.plan, { kind: "sku", id: o.plan.name, name: o.plan.name }], o.plan.monthly, 1, "Month"));
     if (freeActions > 0) credit(date, GROUPS.actions, freeActions * o.price_per_minute.default, freeActions, "Minutes included in plan");
     if (freeBuilds > 0) credit(date, GROUPS.builds, freeBuilds * o.build_per_minute, freeBuilds, "Minutes included in plan");
     const freeGb = Math.min(gb, inc?.storage_gb ?? 0);
     if (freeGb > 0) credit(date, GROUPS.storage, freeGb * perDay, freeGb, "GB included in plan");
+  }
+  // The plan fee pays for the month: spread over its days by time (allocate.overDays), whole cents that add up to it.
+  const month = days.map((d) => d.date?.slice(0, 10)).find((d): d is string => isDay(d));
+  if (o.plan && o.plan.monthly > 0 && month) {
+    const first = monthStart(month);
+    const path: ContributorRef[] = [GROUPS.plan, { kind: "sku", id: o.plan.name, name: o.plan.name }];
+    for (const d of overDays(o.plan.monthly, `${first}T00:00:00.000Z`, `${addMonths(first, 1)}T00:00:00.000Z`)) {
+      if (d.day >= from && d.day <= to) facts.push(usage(o, d.day, path, d.amount, d.share, "Month"));
+    }
   }
   return { facts, unreadable };
 }
@@ -289,6 +301,8 @@ export const depot: Connector<DepotOptions> = {
     // Job and build usage settles in ~2 days. The usage series (the plan's allowances) is read from the month's 1st every time,
     // so the month is restated until it closes without re-reading each day's jobs.
     lookback: { days: 2 },
+    // The plan fee spread over the month's days (1): rebuild the stored history once, from the raw store.
+    deriveVersion: 1,
   },
   options: optionsSchema,
   serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],

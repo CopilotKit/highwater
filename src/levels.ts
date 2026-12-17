@@ -87,8 +87,13 @@ export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAUL
     else add(Level.URGENT, "alert-only limit passed (requests still work)");
   }
 
-  if (w.kind === "balance" && w.remainingUsd != null && w.remainingUsd > 0 && w.remainingUsd < T.criticalBalanceUsd) {
-    add(Level.CRITICAL, `balance under $${T.criticalBalanceUsd}`);
+  // A prepaid balance is judged by time to empty, like every other runway: with spend known, the runway hour thresholds
+  // below decide its level, whatever the dollar amount. The dollar floor (`critical_balance_usd`) is only a fallback
+  // for a balance with no spend to forecast from (unknown, or none at all), and then at most WARN. A used-up balance
+  // is CRITICAL above (`hit`).
+  const burnKnown = burn != null && burn > 0;
+  if (w.kind === "balance" && !burnKnown && w.remainingUsd != null && w.remainingUsd > 0 && w.remainingUsd < T.criticalBalanceUsd) {
+    add(Level.WARN, `balance under $${T.criticalBalanceUsd}, no spend to forecast from`);
   }
 
   if (left != null && left > 0) {

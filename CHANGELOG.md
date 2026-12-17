@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Prepaid balances alert on days left, not on a dollar floor.** A prepaid balance (xAI, OpenRouter, OpenAI) with spend known now gets its level from the time until it runs out, with the runway thresholds every other watch uses: WARN under 7 days (`checks.runway.warn_hours`), URGENT under 48 hours (`urgent_hours`), CRITICAL under 12 hours (`critical_hours`). Before, any balance under $150 (`checks.runway.critical_balance_usd`) was CRITICAL, so a $99.44 balance with about 950 days left posted a CRITICAL. The dollar floor now applies only to a balance with no spend to forecast from (unknown, or none in the last 7 days), and then it is WARN, never higher. A balance at or below $0 is still CRITICAL. The config key keeps its name, so existing configs still load.
+
 ## 0.11.5 (2026-12-16)
 
 - **A disabled key alerts only on spend after it was disabled.** Before, a disabled, inactive or expired key with any spend in the last 7 days was CRITICAL, even when all of that spend came before the disable. That gave false CRITICALs: a key disabled 2 days ago after a $1,000 burst, with nothing spent since; a key last used 6 days ago and disabled 4 days ago, with $2.11; and a key with less than a cent. Now the rule counts only spend after the key was disabled, and only above $0.01. The disabled time is the provider's when it gives one (a past Anthropic `expires_at` or xAI `expireTime`). Otherwise it is the time highwater first saw the key disabled, kept across runs in the existing `kv` table (no migration) and cleared when the key is turned back on. Spend after it comes from hourly cost buckets (Anthropic, xAI), from OpenRouter's cumulative usage counter, or, with only 24 h and 7 day totals, from the 24 h spend once the key has been disabled for 24 h. Missing data never raises the alert. A key that keeps spending after it was disabled is still CRITICAL, for every provider.

@@ -81,6 +81,8 @@ const checksSchema = object({
     // A ratio spike (WARN or URGENT) also needs 24 h spend at least this many USD over the 7 day daily average.
     spike_floor_usd: number({ default: 25, min: 0 }),
     urgent_spike_usd: number({ default: 300, min: 0 }),
+    // A prepaid balance under this many USD is WARN, only when it has no spend to forecast from. With spend known, its
+    // level comes from the hours left (warn/urgent/critical_hours). The name is kept so existing configs still load.
     critical_balance_usd: number({ default: 150, min: 0 }),
     repeat_hours: number({ default: 24, min: 1 }),
   }),

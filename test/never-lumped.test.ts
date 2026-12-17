@@ -4,6 +4,7 @@ import { railwayFacts, type RailwayInvoice, type RailwayOptions } from "../src/c
 import { dailyFacts, monthlyFacts, type CostRow } from "../src/connectors/datadog/index.ts";
 import { toPlanFacts, type DepotOptions } from "../src/connectors/depot/index.ts";
 import { neonFacts, type NeonUsage } from "../src/connectors/neon/index.ts";
+import { expoFacts, type ExpoPeriod } from "../src/connectors/expo/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
 import { fixture } from "./helpers.ts";
 
@@ -131,5 +132,35 @@ describe("neon: a month older than the daily range (monthly granularity)", () =>
         assert.equal(byDay(before).size, 13);
         assert.equal(total(before), 17.76);
         assert.ok(biggestDay(before) < 0.1, `one day holds ${Math.round(biggestDay(before) * 100)}% of Oct 1 to Oct 13`);
+    });
+});
+
+describe("expo: a billing period's plan fee, overage and unsplit build cost", () => {
+    // billingPeriod / billingPeriodUsage / usageMetrics.byBillingPeriod: a period from 22:28:56 UTC to the same time a
+    // month later; cents; the plan's build credit as the BUILDS plan metric's limit.
+    const period: ExpoPeriod = {
+        start: "2026-11-02T22:28:56.000Z",
+        end: "2026-12-02T22:28:56.000Z",
+        planCode: "production_plus",
+        totalCostCents: 21_334,
+        usageCostCents: 1_934,
+        usageCostAfterCreditCents: 1_434,
+        recurringCostCents: 19_900,
+        planMetrics: [{ service: "BUILDS", serviceMetric: "BUILDS", value: 700, limit: 500 }],
+        overageMetrics: [
+            { service: "BUILDS", serviceMetric: "BUILDS", value: 1, totalCost: 200 },
+            { service: "UPDATES", serviceMetric: "UNIQUE_UPDATERS", value: 1_234, totalCost: 1_234 },
+        ],
+    };
+    const E = { service: "expo", account: "acme", build_prices: {}, charged_priorities: ["HIGH"] };
+
+    it("are spread over the period's days, not booked on its first", () => {
+        // No build in the period: the API's $2 of build cost has nothing to split it by.
+        const r = expoFacts([], [], [period], E, "2026-11-01", "2026-12-12");
+        assert.equal(total(r.facts), 213.34);
+        const days = [...byDay(r.facts).keys()].sort();
+        assert.equal(days[0], "2026-11-02");
+        assert.equal(days.at(-1), "2026-12-02");
+        assert.ok(biggestDay(r.facts) < 0.05, `one day holds ${Math.round(biggestDay(r.facts) * 100)}% of the period`);
     });
 });

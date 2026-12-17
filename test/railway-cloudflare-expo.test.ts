@@ -286,10 +286,8 @@ describe("expo connector", () => {
     const logs: Json[] = [];
     const out = await expo.collect!(ctx(E_OPTIONS, fakeVendors(calls), logs, "2026-11-01", "2026-12-12", "2026-12-12T20:00:00Z"));
     assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
-    assert.deepEqual(out.facts.map(line).sort(), [
+    assert.deepEqual(out.facts.filter((f) => f.path[1].id === "builds").map(line).sort(), [
       // $5 of build credit: the Android ($1) and the iOS medium ($2) are covered, $2 of the iOS large's $4 is not.
-      "2026-12-02 usage usage Account (@acme) > Plan > production_plus net 199.00 list 199.00",
-      "2026-12-02 usage usage Account (@acme) > Updates > unique updaters net 3.50 list 3.50 qty 700",
       "2026-12-04 usage usage @acme/mobile > Builds > Android medium net 0.00 list 1.00 qty 1",
       "2026-12-04 usage usage @acme/mobile > Builds > iOS medium net 0.00 list 2.00 qty 1",
       "2026-12-06 usage usage @acme/mobile > Builds > iOS large net 2.00 list 4.00 qty 1",
@@ -299,7 +297,18 @@ describe("expo connector", () => {
     assert.ok(logs.some((l) => l.event === "expo_periods_read" && l.periods === 2));
     // The priced builds after credit equal what the API says the period's usage costs after credit.
     assert.ok(logs.some((l) => l.event === "expo_period_check" && l.priced_after_credit === 2 && l.api_after_credit === 2));
-    assert.equal(total(out.facts), 204.5);
+    // The period (Dec 2 22:28:56 to Jan 2): the $199 plan fee over all its days, the updates overage so far ($3.50, 700
+    // updaters) over its days through today (Dec 12).
+    const plan = out.facts.filter((f) => f.path[1].id === "plan");
+    assert.deepEqual([plan[0].date, plan.at(-1)!.date, plan.length], ["2026-12-02", "2026-12-12", 11]);
+    const shareSoFar = (Date.parse("2026-12-13T00:00:00Z") - Date.parse("2026-12-02T22:28:56Z")) / (Date.parse("2027-01-02T22:28:56Z") - Date.parse("2026-12-02T22:28:56Z"));
+    assert.ok(Math.abs(total(plan) - 199 * shareSoFar) < 0.05, String(total(plan)));
+    const updates = out.facts.filter((f) => f.path[1].id === "updates");
+    assert.deepEqual([updates[0].date, updates.at(-1)!.date, total(updates)], ["2026-12-02", "2026-12-12", 3.5]);
+    assert.ok(Math.abs(updates.reduce((t, f) => t + (f.quantity ?? 0), 0) - 700) < 1e-9);
+    // The whole period, once it is over: the plan fee in full.
+    const later = await expo.collect!(ctx(E_OPTIONS, fakeVendors([]), [], "2026-11-01", "2027-01-03", "2027-01-03T20:00:00Z"));
+    assert.equal(total(later.facts.filter((f) => f.path[1].id === "plan")), 199);
   });
 
   it("walks billing periods through the shared pager: past its cap the read fails (page_cap_hit), never a silent partial read", async () => {
@@ -384,7 +393,9 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal(sum("expo", true), 199);
     assert.ok(sum("railway", false) > 0);
     assert.equal(sum("cloudflare", false), 235.85);
-    assert.equal(sum("expo", false), 204.5);
+    // Booked through today (Dec 12): Expo's plan fee is spread over the period it pays, and the days after today are
+    // booked as the later collects reach them (the unit tests add the period up whole).
+    assert.equal(sum("expo", false), 70.1);
 
     // Rederive from the raw store: the same facts.
     const mine = (rows: typeof facts) => rows.filter((f) => ["railway", "cloudflare", "expo"].includes(f.connector)).map((f) => `${f.connector} ${f.day} ${f.net.toFixed(6)}`).sort();

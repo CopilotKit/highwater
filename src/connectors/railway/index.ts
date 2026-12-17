@@ -1,7 +1,7 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { safeError } from "../../errors.ts";
 import { ApiError, unexpectedShape } from "../../http.ts";
-import { addDays, isoDay, monthStart, tieredSpans } from "../../time.ts";
+import { addDays, addMonths, isoDay, monthStart, tieredSpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
@@ -136,6 +136,9 @@ export interface RailwaySpan {
   to: string;
   month: boolean;
   open?: boolean;
+  /** The query's start and end (exclusive) when not UTC midnight: a billing period's boundary. */
+  s?: string;
+  e?: string;
 }
 
 /**
@@ -154,14 +157,39 @@ export function railwaySpans(from: string, to: string, today: string, dailyDays:
 }
 
 /**
- * The spans a read asks for. A month span starts on the month's 1st even when the window starts later (after a gap, or
- * a lookback across the month's end), so a month read again replaces its record (keyed by the span) instead of
- * adding one that overlaps it. `from`: the first day read.
+ * The spans a read asks for. Before the last `dailyDays` days, one span per billing period (`bounds`: the periods' start
+ * and end times Railway reports), so a span's usage is billed by one invoice: it starts and ends at the period's exact
+ * times, and its record is dated on the period's first day. Before the first known period, calendar months. Each span
+ * starts at its period's (or month's) start even when the window starts later (after a gap, or a lookback), so a span
+ * read again replaces its record (keyed by the span) instead of adding one that overlaps it. `from`: the first day read.
  */
-export function railwaySpanPlan(from: string, to: string, today: string, dailyDays: number): { from: string; spans: RailwaySpan[] } {
-  const start = from < addDays(today, -dailyDays) ? monthStart(from) : from;
-  const t = tieredSpans(start, to, addDays(today, -dailyDays));
-  return { from: start, spans: [...t.months.map((m) => ({ ...m, month: true })), ...t.days.map((d) => ({ from: d, to: d, month: false }))] };
+export function railwaySpanPlan(from: string, to: string, today: string, dailyDays: number, bounds: string[] = []): { from: string; spans: RailwaySpan[] } {
+  const cutoff = addDays(today, -dailyDays);
+  const at = new Map<string, string>();
+  for (const t of [...bounds].filter((x) => isDay(x?.slice(0, 10))).sort()) if (!at.has(t.slice(0, 10))) at.set(t.slice(0, 10), t);
+  const firstBound = [...at.keys()].sort()[0];
+  // The cut days: every month's 1st before the first period, then each period boundary.
+  const cuts = (lo: string, hi: string): string[] => {
+    const out: string[] = [];
+    for (let m = monthStart(lo); m < hi && (!firstBound || m < firstBound); m = addMonths(m, 1)) out.push(m);
+    for (const d of [...at.keys()].sort()) if (d < hi) out.push(d);
+    return [...new Set(out)].sort();
+  };
+  const end = to < cutoff ? addDays(to, 1) : cutoff;
+  const all = from < cutoff ? cuts(from, end) : [];
+  const start = from < cutoff ? (all.filter((c) => c <= from).at(-1) ?? from) : from;
+  const marks = [start, ...all.filter((c) => c > start && c < end), end];
+  const spans: RailwaySpan[] = [];
+  if (from < cutoff) {
+    for (let i = 0; i + 1 < marks.length; i++) {
+      const a = marks[i];
+      const b = marks[i + 1];
+      spans.push({ from: a, to: addDays(b, -1), month: true, ...(at.has(a) ? { s: at.get(a) } : {}), ...(at.has(b) && b !== cutoff ? { e: at.get(b) } : {}) });
+    }
+  }
+  const first = from < cutoff ? cutoff : from;
+  for (let d = first; d <= to; d = addDays(d, 1)) spans.push({ from: d, to: d, month: false });
+  return { from: start, spans };
 }
 
 /** Usage queries asked per 60 s at most, by one read: under Railway's 480 per 60 s per workspace, with room to spare. */
@@ -323,7 +351,8 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
   const known = new Set(projects.map((p) => p.id));
   const names = new Map(projects.map((p) => [p.id, p.name]));
   const cap = ctx.options.backfill_months_per_run;
-  const plan = railwaySpanPlan(ctx.window.from, ctx.window.to, isoDay(ctx.now), ctx.options.daily_days);
+  const bounds = [...invoices.flatMap((i) => (i.spendCommitmentPrepayment ? [] : [i.periodStart, i.periodEnd])), ...current.flatMap((c) => [c.periodStart, c.periodEnd])].filter((x): x is string => typeof x === "string");
+  const plan = railwaySpanPlan(ctx.window.from, ctx.window.to, isoDay(ctx.now), ctx.options.daily_days, bounds);
   const settled = lastSettledDay(ctx.now);
   for (const s of plan.spans) if (!s.month && s.from > settled) s.open = true;
   let queried = 0;
@@ -400,8 +429,8 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
     // is read again next run. None settled: nothing is marked (the run ignores a range that ends before it starts).
     covered: { from: plan.from < ctx.window.from ? plan.from : ctx.window.from, to: settled < ctx.window.to ? settled : ctx.window.to },
     read: async (span) => {
-      const s = `${span.from}T00:00:00.000Z`;
-      const e = `${addDays(span.to, 1)}T00:00:00.000Z`;
+      const s = span.s ?? `${span.from}T00:00:00.000Z`;
+      const e = span.e ?? `${addDays(span.to, 1)}T00:00:00.000Z`;
       if (st.stopped) return { rows: [], gaps: [stoppedGap(span, span.month ? "month (rate limited)" : "day (rate limited)")] };
       if (span.open) return openRead(span, s, e);
       if (!span.month) return perProjectRead(span, s, e, 1);

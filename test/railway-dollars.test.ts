@@ -86,6 +86,25 @@ describe("railway dollars come from Railway", () => {
         assert.equal(usd(list.facts, (f) => f.basis === "invoice"), 20);
     });
 
+    it("older usage is read per billing period, so each invoice splits only its own period's usage", async () => {
+        // The invoice bills Nov 13 23:09 UTC to Dec 13 23:09 UTC. Read as calendar months, Nov 13-30 went to November's
+        // row (dated Nov 1, before the period) and the whole $280 landed on the December row.
+        const asked: { s: string; e: string }[] = [];
+        const base = railwayFake();
+        const fake: FetchLike = async (url, init) => {
+            const body = init?.body ? (JSON.parse(init.body) as Json) : null;
+            const v = (body?.variables ?? {}) as Json;
+            if (String(body?.query ?? "").includes("usage(") && v.p === "p-web") asked.push({ s: String(v.s), e: String(v.e) });
+            return base(url, init);
+        };
+        const out = await railway.collect!(ctx({ ...R, daily_days: 3 }, fake, "2026-11-01", "2026-12-12", "2026-12-16T20:00:00Z"));
+        const edge = "2026-11-13T23:09:58.000Z";
+        assert.ok(asked.length > 0 && asked.every((q) => !(q.s < edge && q.e > edge)), JSON.stringify(asked));
+        // The period's usage is one read, dated on its first day: the invoice's $280 is booked there, none on Dec 1.
+        assert.equal(usd(out.facts, usage("2026-11-13", "2026-11-14")), 280);
+        assert.equal(usd(out.facts, usage("2026-11-14", "2026-12-13")), 0);
+    });
+
     it("the open period's usage dollars add up to Railway's current-usage dollars", async () => {
         const out = await railway.collect!(ctx(R, railwayFake(), "2026-12-13", "2026-12-16", "2026-12-16T20:00:00Z"));
         assert.equal(usd(out.facts, usage("2026-12-13", "2026-12-17")), 50);
@@ -131,10 +150,11 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         const sum = async (from: string, until: string) => Math.round((await loadFacts(db, "2026-11-01")).filter((f) => f.connector === "rw_true" && f.basis === "usage" && f.day >= from && f.day < until).reduce((t, f) => t + f.net, 0) * 100) / 100;
 
         assert.deepEqual((await run(open, "2026-12-10T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
-        assert.equal(await sum("2026-11-14", "2026-12-11"), 100);
+        // The period starts Nov 13 (23:09 UTC): its first read is dated on that day.
+        assert.equal(await sum("2026-11-13", "2026-12-11"), 100);
         // Six days later the invoice has posted: the read covers the last days only, the derive re-books the period.
         assert.deepEqual((await run(posted, "2026-12-16T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
-        assert.equal(await sum("2026-11-14", "2026-12-13"), 280);
+        assert.equal(await sum("2026-11-13", "2026-12-13"), 280);
         assert.equal(await sum("2026-12-13", "2026-12-17"), 10);
     });
 });

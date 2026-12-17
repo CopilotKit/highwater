@@ -196,25 +196,16 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
     return { ...b.result(), unsplit: Math.round(unsplit * 100) / 100 };
 }
 
-/** The current plan's first whole month: billed meters are dollars from it on. Null: no plan. */
-export function firstBilledMonth(plan: LangsmithPlan): string | null {
-    const start = plan.started_on?.slice(0, 10);
-    if (!start) return null;
-    return start === monthStart(start) ? start : addMonths(start, 1);
-}
-
-/** The months of [from, to] whose billed meters are dollars: from the current plan's first whole month. */
-export function billedMonths(plan: LangsmithPlan, from: string, to: string): string[] {
-    const first = firstBilledMonth(plan);
-    return first ? monthStarts(from, to).filter((m) => m >= first) : [];
-}
+/** Earlier months whose billed meters one read stores at most (the rest on later reads, newest first). */
+export const BILLED_BACKFILL_MONTHS = 6;
 
 /**
  * The vendor read: the plan, the billed meters, and every count, a month per request. Billed meters are read for the
- * window's months (the current month, and the last one until its meters close), and once for each earlier month from
- * the plan's first that has none stored yet (a month counted before is split by its meters once they are stored). A
- * closed month already stored is not read again; one waiting for its retry is read when the retry is due. A month whose
- * billed read fails is a retry gap; the rest is stored.
+ * window's months (the current month, and the last one until its meters close), and once for each earlier month with
+ * counts stored and no billed read stored yet, at most BILLED_BACKFILL_MONTHS per read, newest first: a month counted
+ * before is split by its meters once they are stored, and a month before the plan (no dollar meter) is counts only once
+ * its read says so. A closed month already stored is not read again; one waiting for its retry is read when the retry
+ * is due. A month whose billed read fails is a retry gap; the rest is stored.
  */
 export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Promise<FetchOutput> {
     const client = vendorClient({ source: SOURCE, base: ctx.options.host.replace(/\/+$/, ""), headers: { "X-API-Key": ctx.secrets.api_key_env }, fetchImpl: ctx.fetchImpl, log: ctx.log });
@@ -224,13 +215,19 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
     const billed: LangsmithBilledRow[] = [];
     const billedGaps: ReadGap[] = [];
     let billedRead = 0;
-    const first = firstBilledMonth(plan);
     const stored = new Set((ctx.storedKeys ? await ctx.storedKeys(LANGSMITH_KINDS.billed) : []).filter((k) => k.endsWith(`|${READ_MARK}`)).map((k) => k.slice(0, 10)));
+    const counted = new Set((ctx.storedKeys ? await ctx.storedKeys(LANGSMITH_KINDS.usage) : []).map((k) => k.slice(0, 10)).filter((d) => isDay(d)).map(monthStart));
     // Earlier months read by an earlier chunk of this read.
     const done = (ctx.readCache?.get("langsmith.billed_months") as Set<string> | undefined) ?? new Set<string>();
     ctx.readCache?.set("langsmith.billed_months", done);
     const waiting = (m: string) => (ctx.retrying ?? []).some((r) => r.from <= monthEnd(m) && r.to >= m);
-    const months = (first ? billedMonths(plan, first, ctx.window.to) : []).filter((m) => monthEnd(m) >= ctx.window.from || (!stored.has(m) && !done.has(m) && !waiting(m)));
+    const inWindow = monthStarts(ctx.window.from, ctx.window.to);
+    const earlier = [...counted].filter((m) => monthEnd(m) < ctx.window.from && !stored.has(m) && !done.has(m) && !waiting(m)).sort().reverse();
+    const backfilled = (ctx.readCache?.get("langsmith.billed_backfilled") as number | undefined) ?? 0;
+    const backfill = earlier.slice(0, Math.max(0, BILLED_BACKFILL_MONTHS - backfilled));
+    ctx.readCache?.set("langsmith.billed_backfilled", backfilled + backfill.length);
+    if (earlier.length > backfill.length) ctx.log({ event: "langsmith_billed_backfill", months: backfill, later: earlier.length - backfill.length, reason: `at most ${BILLED_BACKFILL_MONTHS} earlier months' billed meters per read: the rest on the next reads` });
+    const months = [...backfill.reverse(), ...inWindow];
     for (const m of months) done.add(m);
     for (const month of months) {
         const q = new URLSearchParams({ starting_on: `${month}T00:00:00Z`, ending_before: `${addMonths(month, 1)}T00:00:00Z` });
@@ -274,13 +271,12 @@ export async function fetchLangsmith(ctx: CollectContext<LangsmithOptions>): Pro
 }
 
 /**
- * The months of the counts that have no billed read stored although their meters are dollars (from the plan's first
- * month; every month when no plan is stored yet). Their facts are not derived, so what is stored for them stays.
+ * The months of the counts that have no billed read stored. Their facts are not derived, so what is stored for them
+ * stays: a month is replaced only from its billed read (its meters, or none: counts only), never booked at $0 before it.
  */
-export function unbilledMonths(rows: LangsmithUsageRow[], billed: LangsmithBilledRow[], plan: LangsmithPlan | undefined): string[] {
+export function unbilledMonths(rows: LangsmithUsageRow[], billed: LangsmithBilledRow[]): string[] {
     const read = new Set(billed.map((b) => b.month));
-    const first = plan ? firstBilledMonth(plan) : "";
-    const months = new Set(rows.map((r) => (isDay(r.day) ? monthStart(r.day) : "")).filter((m) => m && first != null && m >= first && !read.has(m)));
+    const months = new Set(rows.map((r) => (isDay(r.day) ? monthStart(r.day) : "")).filter((m) => m && !read.has(m)));
     return [...months].sort();
 }
 
@@ -291,7 +287,7 @@ export function deriveLangsmith(records: RawRecord[], ctx: DeriveContext<Langsmi
     const all = bucketRows<LangsmithUsageRow>(records, LANGSMITH_KINDS.usage);
     // A month whose meters are not stored yet (a rebuild from records read before the meters were): never booked at $0.
     // Its stored facts are kept (keep); the next read stores its meters.
-    const missing = unbilledMonths(all, billed, plan).filter((m) => monthEnd(m) >= ctx.window.from && m <= ctx.window.to);
+    const missing = unbilledMonths(all, billed).filter((m) => monthEnd(m) >= ctx.window.from && m <= ctx.window.to);
     const rows = missing.length ? all.filter((x) => !missing.includes(monthStart(x.day))) : all;
     const r = langsmithFacts(rows, billed, ctx.options, ctx.window.from, ctx.window.to);
     if (missing.length) ctx.log({ event: "langsmith_billed_missing", months: missing, reason: "counts with no billed meters stored for their month: not derived, what is stored stays, and the next read stores the meters" });
@@ -335,8 +331,9 @@ export const langsmith: Connector<LangsmithOptions> = {
         // A month's billed meters are split over the whole month: every read starts at the 1st, and the previous month
         // is re-read until the 3rd of the next (its meters close).
         lookback: { days: 3, monthClose: 3 },
-        // Dollars from the billed meters (2): rebuild the stored history once, from the raw store.
-        deriveVersion: 2,
+        // Dollars from the billed meters (2); every stored month from its own billed read (3): rebuild the stored history
+        // once, from the raw store, as the reads store the months' billed meters.
+        deriveVersion: 3,
         onePerType: true,
     },
     options: optionsSchema as Connector<LangsmithOptions>["options"],

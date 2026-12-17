@@ -108,16 +108,12 @@ describe("langsmith usage connector", () => {
         const logs: Json[] = [];
         const out = await langsmith.collect!(ctx(LS_OPTIONS, { api_key_env: "ls-placeholder" }, fakeVendors(calls), logs, "2026-11-01", "2026-11-02", "2026-11-03T20:00:00Z"));
         assert.deepEqual(
-            calls.slice(0, 3).map((c) => `${new URL(c.url).pathname}?${new URL(c.url).searchParams}`),
-            // Every month from the plan's first one: October is billed too, though the window is November.
-            [
-                "/api/v1/orgs/current/billing?",
-                "/api/v1/orgs/current/billing/usage?starting_on=2026-10-01T00%3A00%3A00Z&ending_before=2026-11-01T00%3A00%3A00Z",
-                "/api/v1/orgs/current/billing/usage?starting_on=2026-11-01T00%3A00%3A00Z&ending_before=2026-12-01T00%3A00%3A00Z",
-            ],
+            calls.slice(0, 2).map((c) => `${new URL(c.url).pathname}?${new URL(c.url).searchParams}`),
+            // The window's month only: no earlier month has counts stored.
+            ["/api/v1/orgs/current/billing?", "/api/v1/orgs/current/billing/usage?starting_on=2026-11-01T00%3A00%3A00Z&ending_before=2026-12-01T00%3A00%3A00Z"],
         );
         assert.deepEqual(
-            calls.slice(3).map((c) => new URL(c.url).searchParams).map((q) => [q.get("kind"), q.get("trace_tier"), q.get("group_by"), q.get("start_time"), q.get("end_time")]),
+            calls.slice(2).map((c) => new URL(c.url).searchParams).map((q) => [q.get("kind"), q.get("trace_tier"), q.get("group_by"), q.get("start_time"), q.get("end_time")]),
             [
                 ["traces", "shortlived", "project", "2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z"],
                 ["traces", "longlived", "project", "2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z"],
@@ -136,7 +132,7 @@ describe("langsmith usage connector", () => {
             "2026-11-02 account:Production > project:chat-agent > sku:Extended traces net 0.000 qty 1000 trace",
         ].sort());
         assert.equal(out.unreadable, 1);
-        assert.ok(logs.some((l) => l.event === "langsmith_derived" && l.facts === 6 && l.net === 23 && l.billed_months === 2));
+        assert.ok(logs.some((l) => l.event === "langsmith_derived" && l.facts === 6 && l.net === 23 && l.billed_months === 1));
     });
 });
 
@@ -196,7 +192,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         const raw = await db.query<{ connector: string; kind: string; n: string }>("select connector, kind, count(*) n from raw_record group by 1, 2 order by 1, 2");
         assert.deepEqual(
             raw.rows.filter((r) => r.connector !== "brex").map((r) => `${r.connector} ${r.kind} ${r.n}`),
-            ["langsmith langsmith.billed 4", "langsmith langsmith.plan 1", "langsmith langsmith.usage 5", "posthog posthog.spend 8"],
+            ["langsmith langsmith.billed 3", "langsmith langsmith.plan 1", "langsmith langsmith.usage 5", "posthog posthog.spend 8"],
         );
 
         const services = new Map((await loadServices(db)).map((x) => [x.id, x]));

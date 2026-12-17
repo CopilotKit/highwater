@@ -6,7 +6,7 @@ import { parseConfig } from "../src/config/index.ts";
 import { langsmith, LANGSMITH_KINDS, type LangsmithOptions } from "../src/connectors/langsmith/index.ts";
 import { fact } from "../src/connectors/facts.ts";
 import type { FactInput } from "../src/connectors/types.ts";
-import { connect, loadFacts, migrate, syncRegistry, upsertFacts, type Db } from "../src/db.ts";
+import { connect, finishRun, loadFacts, migrate, startRun, syncRegistry, upsertFacts, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
 import { writeRaw } from "../src/raw-store.ts";
 import { collectOnce } from "../src/spend/run.ts";
@@ -40,7 +40,8 @@ function fake(plan: boolean, failing: string[] = [], started = "2026-10-01", bil
         if (u.pathname === "/api/v1/orgs/current/billing") return ok({ current_plan: plan ? { tier: "plus", started_on: `${started}T00:00:00+00:00` } : null });
         if (u.pathname === "/api/v1/orgs/current/billing/usage") billedCalls.push(u.searchParams.get("starting_on")!.slice(0, 10));
         const m = u.searchParams.get("starting_on")?.slice(0, 10) ?? "";
-        if (u.pathname === "/api/v1/orgs/current/billing/usage") return failing.includes(m) ? { ok: false, status: 404, json: async () => ({}) } : ok(BILLED[m] ?? []);
+        // A month before the plan: LangSmith lists the dollar meters with no value (production shape).
+        if (u.pathname === "/api/v1/orgs/current/billing/usage") return failing.includes(m) ? { ok: false, status: 404, json: async () => ({}) } : ok(BILLED[m] ?? [{ ...meter("Deployment", m, m, 0), value: null }]);
         const span = days(u.searchParams.get("start_time")!.slice(0, 10), u.searchParams.get("end_time")!.slice(0, 10)).slice(0, -1);
         const usage = u.searchParams.get("kind") === "langsmith_deployments" ? span.map((d) => ({ time_bucket: `${d}T00:00:00Z`, dimensions: { project_id: "p-a", project_name: "agent-a" }, agent_uptime_seconds: 86_400, nodes_executed: 10 })) : [];
         return ok({ usage });
@@ -109,6 +110,54 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.equal(month(facts, "2026-12"), 40);
     });
 
+    it("after a deploy, the rebuild waits for the read, then books every stored month from its billed read, a few months per run", async () => {
+        // The 0.11.7 shape: counts stored by the earlier version for Mar to Nov, with their usage-times-price facts;
+        // the collector runs hourly and LangSmith is read every six hours. The rebuild used its tries on the hourly runs
+        // before the first read and was given up, so the months kept the old estimates.
+        const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-03-01 }
+connectors:
+  ls_prod: { type: langsmith, auth: { api_key_env: TEST_LANGSMITH } }
+services:
+  langsmith: { name: LangSmith, vendor: langsmith, category: ai-tooling }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+        const options = config.connectors[0].options as LangsmithOptions;
+        const read = await langsmith.fetch!({ id: "ls_prod", options, secrets: { api_key_env: "k" }, window: { from: "2026-03-01", to: "2026-11-30", backfill: true }, now: new Date("2026-12-01T20:00:00Z"), fetchImpl: fake(false), log: () => {} });
+        await writeRaw(db, "ls_prod", { records: read.records.filter((r) => r.kind === LANGSMITH_KINDS.usage), complete: [LANGSMITH_KINDS.usage], covered: { from: "2026-03-01", to: "2026-11-30" }, mode: "initial" });
+        const old = days("2026-03-01", "2026-11-30").map((d) => fact({ service: "langsmith", date: d, path: [{ kind: "account", id: "w-prod", name: "w-prod" }, { kind: "project", id: "p-a", name: "agent-a" }, { kind: "sku", id: "agent_uptime_seconds", name: "Deployment uptime" }], net: 10, quantity: 1440, unit: "minute" }));
+        await syncRegistry(db, config);
+        await upsertFacts(db, "ls_prod", "metered", old, 2, "2026-12-01");
+        await finishRun(db, await startRun(db, "ls_prod", new Date("2026-12-17T05:00:00Z")), true, 1, 0, "2026-11-30", null);
+        const prod = (facts: { connector: string; day: string; net: number }[], m: string) => Math.round(facts.filter((f) => f.connector === "ls_prod" && f.day.startsWith(m)).reduce((t, f) => t + f.net, 0) * 100) / 100;
+        const env = { TEST_LANGSMITH: "k", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+        const run = (now: string) => collectOnce({ config, db, env, now: new Date(now), fetchImpl: fake(true), log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["ls_prod"] });
+        // Hourly runs before LangSmith is due: nothing is read, and the rebuild does not use its tries.
+        for (const h of ["06", "07", "08"]) assert.deepEqual((await run(`2026-12-17T${h}:00:00Z`)).sources.map((x) => x.state), ["skipped"]);
+        // The first read: the billed reads of the six latest stored months (Jun to Nov) and December. October and
+        // November take their meters; Jun to Sep, before the plan, have no dollar meter (counts only); Mar to May are not
+        // read yet and keep their stored facts.
+        assert.deepEqual((await run("2026-12-17T11:10:00Z")).sources.map((x) => x.state), ["ok"]);
+        let facts = await loadFacts(db, "2026-03-01");
+        assert.equal(prod(facts, "2026-10"), 200, "October kept the usage-times-price estimate");
+        assert.equal(prod(facts, "2026-11"), 150);
+        assert.equal(prod(facts, "2026-12"), 40);
+        assert.equal(prod(facts, "2026-07"), 0);
+        assert.equal(prod(facts, "2026-04"), 300, "a month whose billed read is not stored yet lost its facts");
+        // The next read stores Mar to May: the rebuild is done.
+        assert.deepEqual((await run("2026-12-17T17:10:00Z")).sources.map((x) => x.state), ["ok"]);
+        facts = await loadFacts(db, "2026-03-01");
+        assert.equal(prod(facts, "2026-04"), 0);
+        const counts = await db.query<{ n: string }>("select count(*) as n from spend_fact where connector = 'ls_prod' and day between '2026-04-01' and '2026-04-30' and quantity > 0");
+        assert.ok(Number(counts.rows[0].n) > 0, "the counts stay");
+        const markers = (await db.query<{ name: string }>("select name from marker where name like 'derive-version%ls_prod%'")).rows.map((r) => r.name);
+        assert.deepEqual(markers.filter((n) => n.startsWith("derive-version-failed")), []);
+        assert.ok(markers.some((n) => n.startsWith("derive-version#ls_prod#")), markers.join(" "));
+    });
+
     it("reads a closed month's billed meters once: later runs read only the window's months", async () => {
         const config = parseConfig(`
 version: 1
@@ -128,8 +177,8 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
             assert.deepEqual(r.sources.map((x) => x.state), ["ok"]);
             return calls;
         };
-        // The first run reads every month of the plan once (Jan 2024 to Dec 2026).
-        assert.equal(new Set(await run("2026-12-10T20:00:00Z")).size, 36);
+        // The first run reads each month with counts once (Nov and Dec 2026), not every month of the plan.
+        assert.deepEqual(await run("2026-12-10T20:00:00Z"), ["2026-11-01", "2026-12-01"]);
         // The next run reads only December, the window's month.
         assert.deepEqual(await run("2026-12-10T21:00:00Z"), ["2026-12-01"]);
     });

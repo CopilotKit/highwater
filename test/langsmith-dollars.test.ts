@@ -110,6 +110,7 @@ describe("langsmith dollars come from the billed meters", () => {
         const out = await langsmith.collect!(ctx("2026-09-01", "2026-09-30", "2026-12-16T20:00:00Z", calls));
         assert.equal(total(out.facts), 0);
         assert.ok(out.facts.length > 0);
-        assert.ok(!calls.some((c) => c.startsWith("/api/v1/orgs/current/billing/usage")), calls.join("\n"));
+        // Its billed read is what says so: no dollar meter for the month.
+        assert.ok(calls.some((c) => c.startsWith("/api/v1/orgs/current/billing/usage?starting_on=2026-09-01")), calls.join("\n"));
     });
 });

@@ -364,6 +364,8 @@ async function deliver(o: CollectOptions, key: string, channels: string[], text:
 const deriveVersionMarker = (id: string, v: number) => `derive-version#${id}#${v}`;
 /** Marker of one failed try at that rebuild (`#<try>`), counted so a rebuild that keeps failing is given up. */
 const deriveVersionFailedPrefix = (id: string, v: number) => `derive-version-failed#${id}#${v}#`;
+/** Marker of a rebuild that kept `#<n>` months for records a later read stores: it waits, and is not a failed try. */
+const deriveVersionWaitingPrefix = (id: string, v: number) => `derive-version-waiting#${id}#${v}#`;
 /** Tries at a connector's rebuild, one per run, before it is given up. */
 export const DERIVE_REBUILD_TRIES = 3;
 
@@ -372,17 +374,30 @@ export const DERIVE_REBUILD_TRIES = 3;
  * whole raw coverage once, from the raw store alone (no vendor call), then remember the version. One connector's failed
  * rebuild is logged (derive_version_rebuild_failed) and never stops the others or the run's alerts, digest and Notion;
  * the next run tries again, and after DERIVE_REBUILD_TRIES failed runs it is given up (derive_version_rebuild_abandoned,
- * the version marked done): it does not retry forever. The next reads still re-derive their own days. A rebuild with
- * rows it could not use (records the new derive needs are not stored yet, e.g. LangSmith's billed meters) kept what was
- * stored for them; it counts as a failed try, so a later run, after the read has stored them, rebuilds again.
+ * the version marked done): it does not retry forever. The next reads still re-derive their own days.
+ *
+ * A rebuild runs only in a run that read its connector: the records a new derive needs (e.g. LangSmith's billed meters)
+ * are stored by reads, so a run between reads would only use a try. A rebuild that kept stored facts for months whose
+ * records are not stored yet waits for the next read while each read stores more of them (fewer kept than the last
+ * time: not a failed try); one that keeps as many as before, or has unreadable rows, is a failed try.
  */
-async function rebuildNewDerives(o: CollectOptions): Promise<void> {
+async function rebuildNewDerives(o: CollectOptions, sources: SourceResult[]): Promise<void> {
   for (const k of o.config.connectors) {
     const v = k.connector.describe.deriveVersion;
     if (!v || !k.enabled || !rawPair(k.connector) || (await getMarker(o.db, deriveVersionMarker(k.id, v)))) continue;
+    if (sources.find((s) => s.connector === k.id)?.state !== "ok") continue;
     const t0 = Date.now();
     try {
       const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
+      if (r?.kept && !r.unreadable) {
+        const prefix = deriveVersionWaitingPrefix(k.id, v);
+        const before = (await markerNames(o.db, prefix)).map((n) => Number(n.slice(prefix.length))).filter(Number.isFinite);
+        if (r.kept < Math.min(Infinity, ...before)) {
+          await putMarker(o.db, `${prefix}${r.kept}`);
+          o.log({ event: "derive_version_rebuild_waiting", connector: k.id, version: v, kept: r.kept, reason: "stored facts kept for months whose records later reads store: the rebuild runs again after the next read", ms: Date.now() - t0 });
+          continue;
+        }
+      }
       if (r?.unreadable || r?.kept) throw new Error(`rebuild incomplete: ${r.unreadable} rows unreadable, ${r.kept} day ranges not bookable yet; their stored facts stay`);
       await putMarker(o.db, deriveVersionMarker(k.id, v));
       o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: r?.state ?? "skipped", ranges: r?.ranges.length ?? 0, facts: r?.facts ?? 0, revised: r?.revised ?? 0, removed: r?.removed ?? 0, ms: Date.now() - t0 });
@@ -457,7 +472,7 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
 
   await syncRegistry(db, config, log);
   const sources = await collectSources(o, today);
-  await rebuildNewDerives(o);
+  await rebuildNewDerives(o, sources);
 
   // Evaluate on the spike lookback plus two months of stored facts. History start is the oldest fact ever (for "new spender").
   const lookFrom = addDays(today, -(config.checks.spike.lookback_days + 62));

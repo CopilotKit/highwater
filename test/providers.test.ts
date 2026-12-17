@@ -428,7 +428,7 @@ describe("OpenRouter: a new key has no history for a spike ratio (its 7 day figu
     assert.ok(e.reasons.some((r) => r.text === "limit reached, requests are blocked"));
   });
 
-  it("a new key keeps its real 7 day spend: made 40 h ago, $100 in its first 16 h, then disabled is CRITICAL", async () => {
+  it("a new key keeps its real 7 day spend: made 40 h ago, $100 in its first 16 h, then disabled: no alert for spend from before", async () => {
     const state = new MemoryState();
     await state.putSnapshot("openrouter#key#hnew", "2026-12-08T17:00:00.000Z", { usageUsd: 100, at: "2026-12-08T17:05:00Z" });
     const k = key({ created_at: "2026-12-08T01:05:00Z", disabled: true, usage: 100, usage_daily: 0, usage_weekly: 100, usage_monthly: 100 });
@@ -438,8 +438,8 @@ describe("OpenRouter: a new key has no history for a spike ratio (its 7 day figu
     assert.equal(w.spend24hUsd, 0);
     assert.ok((w.spend7dUsd ?? 0) > 0, `spend7d ${w.spend7dUsd}`);
     assert.ok((r.watches.find((x) => x.kind === "balance")!.spend7dUsd ?? 0) > 0, "the balance watch counts the key's 7 day spend");
-    assert.equal(e.level, Level.CRITICAL, why(e));
-    assert.ok(e.reasons.some((r) => r.text === "key is disabled but had spend in the last 7 days"), why(e));
+    assert.equal(w.usageUsd, 100, "the usage counter, for spend after a disable (disabled-keys.ts)");
+    assert.ok(!e.reasons.some((r) => /disabled/.test(r.text)), why(e));
   });
 
   it("a created_at a day in the future is not a new key: a real spike still alerts", async () => {
@@ -555,9 +555,11 @@ describe("Every key source: a key under 48 h old has too little history for a sp
     assert.ok(ratio(e), why(e));
   });
 
-  it("OpenRouter: a young disabled key with recent spend is still CRITICAL", async () => {
-    const { e } = await orRead({ disabled: true });
+  it("OpenRouter: a young disabled key still spending after it was first seen disabled is still CRITICAL", async () => {
+    const { w } = await orRead({ disabled: true });
+    // As the runner sets it (disabled-keys.ts): first seen disabled 3 h ago with the counter at $140; it is $150 now.
+    const e = evaluate({ ...w, disabledAt: new Date(SUN.getTime() - 3 * 3_600_000), disabledAtFrom: "first_seen", usageAtDisabledUsd: 140 }, SUN);
     assert.equal(e.level, Level.CRITICAL, why(e));
-    assert.ok(e.reasons.some((r) => r.text === "key is disabled but had spend in the last 7 days"), why(e));
+    assert.ok(e.reasons.some((r) => r.text === "key is disabled but spent $10.00 since it was first seen disabled 3.0 h ago"), why(e));
   });
 });

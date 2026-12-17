@@ -133,6 +133,8 @@ export async function collectOpenRouter(ctx: OpenRouterMonitorContext): Promise<
       resetAt: hasLimit && k.limit_reset ? nextReset(k.limit_reset, now) : null,
       resetLabel: hasLimit ? k.limit_reset ?? "never" : null,
       disabled: k.disabled,
+      // No hourly cost and no disabled time: spend after a disable is this counter's rise since highwater first saw it.
+      usageUsd: k.usage,
       createdAt: createdAtFrom(Date.parse(k.created_at)),
       source: "api",
       consoleUrl: OPENROUTER_KEYS_URL,

@@ -188,10 +188,19 @@ describe("Anthropic runway monitor: one watch per API key from the Admin API", (
 });
 
 describe("Anthropic keys through evaluate: the alerts the stub never raised", () => {
-  it("a disabled key with spend in the last 7 days is CRITICAL", async () => {
-    const e = evaluate(byId((await read(anthropicFetch())).watches)["anthropic#key#apikey_fake_paused"], NOW);
+  it("a disabled key is not CRITICAL for spend from before it was disabled (the API gives no disabled time)", async () => {
+    const w = byId((await read(anthropicFetch())).watches)["anthropic#key#apikey_fake_paused"];
+    assert.equal(w.disabledAt, undefined);
+    const e = evaluate(w, NOW);
+    assert.ok(!e.reasons.some((r) => /disabled/.test(r.text)), why(e));
+  });
+
+  it("a disabled key still spending after highwater first saw it disabled is CRITICAL", async () => {
+    const w = byId((await read(anthropicFetch())).watches)["anthropic#key#apikey_fake_paused"];
+    // As the runner sets it (disabled-keys.ts): first seen disabled at 10:05, and $3 spent from 12:00.
+    const e = evaluate({ ...w, disabledAt: new Date("2026-12-09T10:05:00Z"), disabledAtFrom: "first_seen", hourlySpend: [...w.hourlySpend!, { startMs: Date.parse("2026-12-09T12:00:00Z"), usd: 3 }] }, NOW);
     assert.equal(e.level, Level.CRITICAL, why(e));
-    assert.ok(e.reasons.some((r) => r.text === "key is disabled but had spend in the last 7 days"), why(e));
+    assert.ok(e.reasons.some((r) => r.text === "key is disabled but spent $3.00 since it was first seen disabled 7.0 h ago"), why(e));
   });
 
   it("an old key with a real spike is URGENT on the 24 h vs 7 day ratio", async () => {
@@ -245,7 +254,8 @@ describe("Anthropic in the runway run and the digest's AI keys line", () => {
     const r = await runOnce({ now: NOW, fetchImpl: anthropicFetch().fetch, secrets: { anthropic: "placeholder-anthropic-SECRET-3" }, config, state: new MemoryState(), sink, log: () => {}, sleep: noSleep });
     assert.equal(r.status.find((s) => s.platform === "anthropic")!.state, "ok");
     assert.equal(r.good, true);
-    assert.ok(sink.messages.some((m) => m.text.startsWith("*CRITICAL*") && m.text.includes("fake-paused-job")), JSON.stringify(sink.messages.map((m) => m.text.split("\n")[0])));
+    // The paused key's spend is from before highwater first saw it disabled: no alert (disabled-key.test.ts).
+    assert.ok(!sink.messages.some((m) => m.text.includes("fake-paused-job")), JSON.stringify(sink.messages.map((m) => m.text.split("\n")[0])));
     assert.ok(sink.messages.some((m) => m.text.startsWith("*URGENT*") && m.text.includes("fake-batch-job")));
   });
 
@@ -253,6 +263,6 @@ describe("Anthropic in the runway run and the digest's AI keys line", () => {
     const kv: KvLike = { get: async () => null, put: async () => {} };
     const lines = await aiKeysDigestLines({ config: anthropicOnly(), env: ENV, kv, now: NOW, fetchImpl: anthropicFetch().fetch, sleep: noSleep, log: () => {} });
     assert.equal(lines.length, 1, JSON.stringify(lines));
-    assert.match(lines[0], /^AI keys at WARN or above \(2 of 4\): CRITICAL Anthropic "fake-paused-job \(…e000\)".*; URGENT Anthropic "fake-batch-job \(…e000\)"/);
+    assert.match(lines[0], /^AI keys at WARN or above \(1 of 4\): URGENT Anthropic "fake-batch-job \(…e000\)"/);
   });
 });

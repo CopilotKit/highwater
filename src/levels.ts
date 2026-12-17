@@ -21,6 +21,27 @@ export function isYoungKey(w: Pick<Watch, "kind" | "createdAt">, now: Date): boo
   return age >= -CREATED_SKEW_MS && age < YOUNG_KEY_MS;
 }
 
+/** Spend after a key was disabled at or under this is not news: a rounding remainder, not a leak. */
+export const DISABLED_SPEND_FLOOR_USD = 0.01;
+
+/**
+ * Spend after a disabled key's `disabledAt`, from the best data the watch carries. null = unknown (no alert):
+ * - hourly buckets: the sum of buckets that start at or after `disabledAt`. The bucket the disable falls in is left out,
+ *   since it mixes spend from before.
+ * - a cumulative usage counter: its rise since highwater first saw the key disabled (a counter that went down is unknown).
+ * - only 24 h and 7 day totals: the 24 h spend, once the key has been disabled for at least 24 h, so the whole window
+ *   is after the disable. Until then: unknown.
+ */
+export function spendSinceDisabled(w: Watch, now: Date): number | null {
+  if (!w.disabled || w.disabledAt == null) return null;
+  const since = w.disabledAt.getTime();
+  if (!Number.isFinite(since)) return null;
+  if (w.hourlySpend) return w.hourlySpend.reduce((sum, b) => (b.startMs >= since ? sum + b.usd : sum), 0);
+  if (w.usageUsd != null && w.usageAtDisabledUsd != null && w.usageUsd >= w.usageAtDisabledUsd) return w.usageUsd - w.usageAtDisabledUsd;
+  if (w.spend24hUsd != null && now.getTime() - since >= 24 * HOUR_MS) return w.spend24hUsd;
+  return null;
+}
+
 function fmtPct(p: number): string {
   return `${Math.round(p * 100)}%`;
 }
@@ -49,10 +70,17 @@ export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAUL
       ? (w.limitUsd - w.remainingUsd) / w.limitUsd
       : null;
   const hit = w.remainingUsd != null && w.remainingUsd <= 0;
-  const recentSpend = (w.spend7dUsd ?? 0) > 0 || (w.spend24hUsd ?? 0) > 0;
-
-  // A disabled key only matters if it was in use. Old keys that someone turned off on purpose are not news.
-  if (w.disabled && recentSpend) add(Level.CRITICAL, "key is disabled but had spend in the last 7 days");
+  // A disabled key matters only if it still spends after it was disabled: spend from before the disable (the reason it
+  // was turned off, or old use) is not news. Providers rarely give a disabled time, so this needs `disabledAt` (the
+  // provider's, or highwater's first sighting: disabled-keys.ts); without it, no alert.
+  const afterDisable = spendSinceDisabled(w, now);
+  const leaking = afterDisable != null && afterDisable > DISABLED_SPEND_FLOOR_USD;
+  if (leaking) {
+    const spent = w.unit === "credits" ? `${Math.round(afterDisable).toLocaleString("en-US")} credits` : `$${afterDisable.toFixed(2)}`;
+    const ago = fmtHours((now.getTime() - w.disabledAt!.getTime()) / HOUR_MS);
+    const from = w.disabledAtFrom === "first_seen" ? "first seen disabled" : "disabled";
+    add(Level.CRITICAL, `key is disabled but spent ${spent} since it was ${from} ${ago} ago`);
+  }
 
   if (hit) {
     if (w.enforced) add(Level.CRITICAL, w.kind === "balance" ? "balance is used up" : "limit reached, requests are blocked");
@@ -94,9 +122,9 @@ export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAUL
   let level = max(reasons);
 
   // If the limit resets before it would run dry, it will not run dry: lower the runway reasons by one level.
-  // Spikes, a disabled key in use and a used-up limit stay as they are: a reset does not undo them.
+  // Spikes, a disabled key still spending and a used-up limit stay as they are: a reset does not undo them.
   const resetBeforeEmpty =
-    w.resetAt != null && left != null && left > 0 && !hit && !(w.disabled && recentSpend) && hoursUntil(w.resetAt, now) < left;
+    w.resetAt != null && left != null && left > 0 && !hit && !leaking && hoursUntil(w.resetAt, now) < left;
   const runwayLevel = max(runway);
   if (resetBeforeEmpty && runwayLevel > Level.OK) {
     level = Math.max(max(reasons.filter((r) => !runway.includes(r))), runwayLevel - 1) as LevelValue;

@@ -5,6 +5,7 @@ import { MemoryHistoryStore, NotionHttpStore, type HistoryStore } from "./histor
 import { defaultFetch } from "./http.ts";
 import { NotionHttp } from "./notion-http.ts";
 import { SlackOutputs } from "./outputs/sinks.ts";
+import { withDisabledSince } from "./disabled-keys.ts";
 import { evaluate } from "./levels.ts";
 import { MissingKeyError, runOnce, runwayMonitors, type ProviderSecrets, type RunResult } from "./run.ts";
 import { CaptureSink, ChannelSink, formatAiKeysLine } from "./slack.ts";
@@ -203,7 +204,7 @@ export async function aiKeysDigestLines(o: Omit<RunwayOptions, "live">): Promise
     try {
       if (typeof c.key !== "string") throw new MissingKeyError(c.key.missingEnv);
       const r = await c.monitor.run({ apiKey: c.key, now: o.now, fetchImpl: o.fetchImpl ?? defaultFetch, owners: config.owners, limits: platformLimits(config.limits, c.platform), state, log: o.log, sleep: o.sleep });
-      evals.push(...r.watches.map((w) => evaluate(w, o.now, config.runway)));
+      evals.push(...(await withDisabledSince(r.watches, state, o.now)).map((w) => evaluate(w, o.now, config.runway)));
     } catch (e) {
       unread.push(c.platform);
       o.log({ event: "ai_keys_provider_failed", platform: c.platform, error: safeError(e), ...errorDetail(e) });

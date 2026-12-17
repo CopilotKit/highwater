@@ -72,21 +72,26 @@ export async function collectAnthropic(ctx: AnthropicMonitorContext): Promise<Mo
   const lagHours = (now.getTime() - end) / HOUR_MS;
 
   const money = new AmountCounter();
-  const spend = new Map<string, { d1: number; d7: number }>();
+  const spend = new Map<string, { d1: number; d7: number; hours: { startMs: number; usd: number }[] }>();
   for (const r of rows) {
     const id = r.group?.api_key_id;
     const at = r.starting_at ? Date.parse(r.starting_at) : NaN;
     if (!id || !Number.isFinite(at) || at >= end || at < end - 7 * DAY_MS) continue;
     const usd = money.orZero(r.cost?.amount) / 100;
-    const s = spend.get(id) ?? { d1: 0, d7: 0 };
+    const s = spend.get(id) ?? { d1: 0, d7: 0, hours: [] };
     s.d7 += usd;
+    s.hours.push({ startMs: at, usd });
     if (at >= end - DAY_MS) s.d1 += usd;
     spend.set(id, s);
   }
 
   const notes = lagHours >= NOTE_LAG_HOURS ? [`cost data lags about ${Math.round(lagHours)} h: 24 h and 7 day spend end there`] : [];
   const watches: Watch[] = keys.map((k) => {
-    const s = spend.get(k.id) ?? { d1: 0, d7: 0 };
+    const s = spend.get(k.id) ?? { d1: 0, d7: 0, hours: [] };
+    // The API gives no time a key was made inactive; an expired key has its expiry. Without one, the runner uses the
+    // time highwater first saw the key disabled (disabled-keys.ts).
+    const expiresAt = k.status === "expired" && k.expires_at ? Date.parse(k.expires_at) : NaN;
+    const disabledAt = Number.isFinite(expiresAt) && expiresAt <= now.getTime() ? new Date(expiresAt) : undefined;
     return watch({
       id: `anthropic#key#${k.id}`,
       platform: "anthropic",
@@ -96,8 +101,10 @@ export async function collectAnthropic(ctx: AnthropicMonitorContext): Promise<Mo
       ...ownerFields(keyOwner(owners, k, users)),
       spend24hUsd: s.d1,
       spend7dUsd: s.d7,
-      // An inactive or expired key fails every request: like a disabled OpenRouter key, it matters only with recent spend.
+      // An inactive or expired key fails every request: like a disabled OpenRouter key, it matters only if it still spends.
       disabled: k.status === "inactive" || k.status === "expired",
+      disabledAt,
+      hourlySpend: s.hours,
       createdAt: createdAtFrom(k.created_at ? Date.parse(k.created_at) : NaN),
       source: "api",
       consoleUrl: ANTHROPIC_KEYS_URL,

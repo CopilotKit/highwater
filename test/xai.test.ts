@@ -216,10 +216,21 @@ describe("xAI runway monitor: keys, balance and spending limit from the manageme
 });
 
 describe("xAI watches through evaluate", () => {
-  it("a disabled key with spend in the last 7 days is CRITICAL", async () => {
+  it("a disabled key with no disabled time is not CRITICAL for its 7 day spend: that may all be from before", async () => {
     const e = evaluate(byId((await read(xaiFetch())).watches)["xai#key#key-fake-paused"], NOW);
-    assert.equal(e.level, Level.CRITICAL, why(e));
-    assert.ok(e.reasons.some((r) => r.text === "key is disabled but had spend in the last 7 days"), why(e));
+    assert.ok(!e.reasons.some((r) => /disabled/.test(r.text)), why(e));
+  });
+
+  it("an expired key uses its expireTime: spend in the hours after it is CRITICAL, spend before is not", async () => {
+    const keys = { [`/auth/teams/${TEAM}/api-keys`]: { apiKeys: [key({ apiKeyId: "key-fake-paused", name: "fake-expired", expireTime: "2026-12-09T10:00:00Z" })] } };
+    const w = byId((await read(xaiFetch({ body: keys }))).watches)["xai#key#key-fake-paused"];
+    assert.equal(w.disabledAt?.toISOString(), "2026-12-09T10:00:00.000Z");
+    assert.equal(w.disabledAtFrom, "provider");
+    const before = evaluate({ ...w, hourlySpend: [{ startMs: Date.parse("2026-12-09T08:00:00Z"), usd: 40 }] }, NOW);
+    assert.ok(!before.reasons.some((r) => /disabled/.test(r.text)), why(before));
+    const after = evaluate({ ...w, hourlySpend: [{ startMs: Date.parse("2026-12-09T12:00:00Z"), usd: 4 }] }, NOW);
+    assert.equal(after.level, Level.CRITICAL, why(after));
+    assert.ok(after.reasons.some((r) => r.text === "key is disabled but spent $4.00 since it was disabled 7.1 h ago"), why(after));
   });
 
   it("an old key with a real spike is URGENT on the 24 h vs 7 day ratio", async () => {
@@ -293,7 +304,8 @@ describe("xAI in the runway run and the digest's AI keys line", () => {
     assert.equal(r.status.find((s) => s.platform === "xai")?.state, "ok");
     assert.equal(r.good, true);
     const heads = sink.messages.map((m) => m.text.split("\n")[0]);
-    assert.ok(heads.some((t) => t.startsWith("*CRITICAL*") && t.includes("fake-paused-job")), JSON.stringify(heads));
+    // The paused key's spend is from before highwater first saw it disabled: no alert (disabled-key.test.ts).
+    assert.ok(!heads.some((t) => t.includes("fake-paused-job")), JSON.stringify(heads));
     assert.ok(heads.some((t) => t.startsWith("*URGENT*") && t.includes("fake-batch-job")), JSON.stringify(heads));
     assert.ok(heads.some((t) => t.startsWith("*CRITICAL*") && t.includes("xAI prepaid balance")), JSON.stringify(heads));
   });
@@ -302,7 +314,7 @@ describe("xAI in the runway run and the digest's AI keys line", () => {
     const kv: KvLike = { get: async () => null, put: async () => {} };
     const lines = await aiKeysDigestLines({ config: xaiOnly(), env: ENV, kv, now: NOW, fetchImpl: xaiFetch().fetch, sleep: noSleep, log: () => {} });
     assert.equal(lines.length, 1, JSON.stringify(lines));
-    assert.match(lines[0], /^AI keys at WARN or above \(2 of 4\): CRITICAL xAI "fake-paused-job \(…e000\)".*; URGENT xAI "fake-batch-job \(…e000\)"/);
+    assert.match(lines[0], /^AI keys at WARN or above \(1 of 4\): URGENT xAI "fake-batch-job \(…e000\)"/);
   });
 });
 

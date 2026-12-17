@@ -1,6 +1,7 @@
 import { connectorSecrets, type ConnectorConfig, type SpendConfig } from "../config/index.ts";
 import {
   deleteMarkers,
+  appendRunGaps,
   finishRun,
   getMarker,
   lastRuns,
@@ -260,7 +261,7 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       // Spans waiting for their next try stay visible as gaps until a read covers them cleanly.
       const waiting = await settleGapRetries(o, retries, chunks, gaps);
       const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
-      gaps.push(...waiting);
+      gaps.push(...waiting, ...d.gaps);
       const gapLine = gapText(gaps);
       await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null, gapLine);
       if (gapLine) o.log({ event: "source_read_gaps", connector: k.id, gaps: gaps.length, from: gapFrom, detail: gapLine, reason: "parts of the read failed; the rest is stored, and the next run reads from the first gap again" });
@@ -389,6 +390,8 @@ async function rebuildNewDerives(o: CollectOptions, sources: SourceResult[]): Pr
     const t0 = Date.now();
     try {
       const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
+      // Days the rebuild had no dollars for are shown on this run's read of the connector, as its own gaps are.
+      if (r?.gaps.length) await appendRunGaps(o.db, k.id, gapText(r.gaps)!);
       if (r?.kept && !r.unreadable) {
         const prefix = deriveVersionWaitingPrefix(k.id, v);
         const before = (await markerNames(o.db, prefix)).map((n) => Number(n.slice(prefix.length))).filter(Number.isFinite);

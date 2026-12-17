@@ -109,12 +109,18 @@ describe("langsmith dollars come from the billed meters", () => {
         assert.equal(Math.max(...out.facts.map((f) => f.date).map((d) => Number(d.slice(8)))), 16);
     });
 
-    it("a month before the plan's billed meters is counts only: the card charge is its dollars", async () => {
+    it("a month before the plan's billed meters takes the card charges posted the next month; with none, it is a gap", async () => {
         const calls: string[] = [];
         const out = await langsmith.collect!(ctx("2026-09-01", "2026-09-30", "2026-12-16T20:00:00Z", calls));
+        assert.ok(!calls.some((c) => c.startsWith("/api/v1/orgs/current/billing/usage")), calls.join("\n"));
+        // No card charge stored: counts only, and the month is a gap (never an estimate).
         assert.equal(total(out.facts), 0);
         assert.ok(out.facts.length > 0);
-        // Its billed read is what says so: no dollar meter for the month.
-        assert.ok(calls.some((c) => c.startsWith("/api/v1/orgs/current/billing/usage?starting_on=2026-09-01")), calls.join("\n"));
+        assert.deepEqual(out.gaps?.map((g) => `${g.from}..${g.to}`), ["2026-09-01..2026-09-30"]);
+        // The charges posted in October (the usage charge and a seat fee) are September's dollars, split by uptime.
+        const records = (await langsmith.fetch!(ctx("2026-09-01", "2026-09-30", "2026-12-16T20:00:00Z", []))).records;
+        const d = langsmith.derive!(records, { id: "ls", options: OPTIONS, window: { from: "2026-09-01", to: "2026-09-30", backfill: false }, now: new Date("2026-12-16T20:00:00Z"), log: () => {}, serviceCharges: [{ day: "2026-10-03", amount: 980 }, { day: "2026-10-04", amount: 39 }, { day: "2026-11-02", amount: 500 }] });
+        assert.equal(total(d.facts), 1019);
+        assert.equal(d.gaps, undefined);
     });
 });

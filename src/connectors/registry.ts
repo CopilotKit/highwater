@@ -21,10 +21,11 @@ import { railway } from "./railway/index.ts";
 import { ramp } from "./ramp/index.ts";
 import type { Connector } from "./types.ts";
 import { vercel } from "./vercel/index.ts";
+import { xai } from "./xai/index.ts";
 
 /** Every built-in connector, keyed by type. The core reaches vendors only through this table. Runway monitors run in this order. */
 const REGISTRY: Record<string, Connector> = Object.fromEntries(
-  [github, awsCostExplorer, depot, brex, ramp, billingMail, openrouter, openai, anthropic, datadog, vercel, neon, gcpBilling, azureCost, claudeCode, posthog, langsmith, railway, cloudflare, expo, plaid, mercury].map((c) => [c.describe.type, c]),
+  [github, awsCostExplorer, depot, brex, ramp, billingMail, openrouter, openai, anthropic, xai, datadog, vercel, neon, gcpBilling, azureCost, claudeCode, posthog, langsmith, railway, cloudflare, expo, plaid, mercury].map((c) => [c.describe.type, c]),
 );
 
 export function connectorFor(type: string): Connector | null {

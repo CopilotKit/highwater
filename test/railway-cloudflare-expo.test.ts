@@ -126,7 +126,7 @@ describe("railway usage connector", () => {
     assert.deepEqual(railwaySpans("2026-12-10", "2026-12-12", "2026-12-12", 7).length, 3);
   });
 
-  it("prices each project's usage per service and environment, keeps a deleted project whole, and books the invoice's plan and top-up", async () => {
+  it("books each project's usage per service and environment, keeps a deleted project whole, and books the invoice's plan, top-up and usage", async () => {
     const calls: Call[] = [];
     const logs: Json[] = [];
     const out = await railway.collect!(ctx(R_OPTIONS, fakeVendors(calls), logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
@@ -137,6 +137,9 @@ describe("railway usage connector", () => {
     assert.deepEqual(out.facts.map(line).sort(), [
       "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 163.54 list 163.54",
       "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 20.00 list 20.00",
+      // The closed period (Oct 13 to Nov 13) has no usage read in this window: its usage dollars (the $2,000 total less
+      // the $183.54 of flat lines) are one workspace line. The usage of Nov 13 (the open period, no current figure) is at the rates.
+      "2026-11-13 usage invoice Workspace (plan and commitment) > Usage (no usage read to split it) net 1816.46 list 1816.46",
       "2026-11-13 usage usage p-gone (deleted) > (no service) > (no environment) > Memory net 10.00 list 10.00 qty 43200",
       "2026-11-13 usage usage website > Postgres > production > Volume storage net 0.15 list 0.15 qty 43200",
       "2026-11-13 usage usage website > api > production > Memory net 1.00 list 1.00 qty 4320",
@@ -146,7 +149,7 @@ describe("railway usage connector", () => {
     assert.equal(out.unreadable, 0);
     assert.ok(logs.some((l) => l.event === "railway_meta_read" && l.projects === 2 && l.invoices === 2));
     assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.projects === 2 && l.deleted_projects === 1));
-    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 214.79));
+    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 8 && l.net === 2031.25 && l.estimated === 31.25));
   });
 
 it("checks an invoice's metered lines against the priced usage only when every day of its period was read day by day", () => {

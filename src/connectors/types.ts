@@ -67,6 +67,12 @@ export interface ConnectorDescription {
    */
   deriveVersion?: number;
   /**
+   * Days a vendor books back when a bill closes (Railway: an invoice for the month just ended). Every derive then covers
+   * at least the last `rederiveDays` days, from the raw store with no vendor call, and loads raw records `rederiveDays`
+   * before its window, so a billing period it books is whole. Omitted: the derive covers the read's days only.
+   */
+  rederiveDays?: number;
+  /**
    * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Collect logs it
    * (`connector_experimental`) once each time it reads the connector, after the credentials check (spend/run.ts
    * collectSources).

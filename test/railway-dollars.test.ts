@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseConfig } from "../src/config/index.ts";
+import { railway, type RailwayOptions } from "../src/connectors/railway/index.ts";
+import type { CollectContext, FactInput } from "../src/connectors/types.ts";
+import { connect, loadFacts, migrate, type Db } from "../src/db.ts";
+import { LogOutputs } from "../src/outputs/sinks.ts";
+import { collectOnce } from "../src/spend/run.ts";
+import type { FetchLike } from "../src/types.ts";
+import { fixture, refuseUnlessTestDatabase } from "./helpers.ts";
+
+/**
+ * Dollars come from what the provider reports, never from usage times a price kept here. Railway: a closed billing
+ * period's usage dollars are its invoice's, split over projects, services and environments by usage share; the open
+ * period scales to Railway's own current-usage dollars. Invented ids and amounts only.
+ */
+
+type Json = Record<string, unknown>;
+const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+const missing = { ok: false, status: 404, json: async () => ({}) };
+
+const BY_PROJECT = [{ measurement: "CPU_USAGE", value: 43_200, tags: { projectId: "p-web" } }];
+const WEB_DAY = [
+    { measurement: "CPU_USAGE", value: 43_200, tags: { serviceId: "s-api", environmentId: "e-prod" } },
+    { measurement: "MEMORY_USAGE_GB", value: 4_320, tags: { serviceId: "s-api", environmentId: "e-prod" } },
+    { measurement: "NETWORK_TX_GB", value: 2, tags: { serviceId: "s-pg", environmentId: "e-stg" } },
+];
+
+/** A closed period (Nov 13 to Dec 13, $300 billed: the $20 plan and $280 of usage) and the open one (Dec 13 on). */
+const CUSTOMER = {
+    currentUsage: 50,
+    billingPeriod: { start: "2026-12-13T23:09:58.000Z", end: "2027-01-13T23:09:58.000Z" },
+    invoices: [
+        {
+            invoiceId: "in_closed",
+            periodStart: "2026-11-13T23:09:58.000Z",
+            periodEnd: "2026-12-13T23:09:58.000Z",
+            total: 30_000,
+            status: "paid",
+            spendCommitmentPrepayment: false,
+            items: [
+                { productId: "prod_plan", priceDollars: 20, quantity: 1 },
+                { productId: "prod_mem", priceDollars: 2.3148148e-7, quantity: 1_000_000_000 },
+            ],
+        },
+    ],
+};
+
+function railwayFake(): FetchLike {
+    return async (url, init) => {
+        const body = init?.body ? (JSON.parse(init.body) as Json) : null;
+        const q = String(body?.query ?? "");
+        const v = (body?.variables ?? {}) as Json;
+        if (new URL(url).host !== "backboard.railway.com") return missing;
+        if (q.includes("projects(")) return ok(fixture("railway-projects.json"));
+        if (q.includes("workspace(")) return ok({ data: { workspace: { customer: CUSTOMER } } });
+        if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: BY_PROJECT } });
+        if (q.includes("usage(") && v.p === "p-web") return ok({ data: { usage: WEB_DAY } });
+        return missing;
+    };
+}
+
+const R: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan" }, daily_days: 60, auth: { token_env: "RAILWAY_USAGE_TOKEN" } } as RailwayOptions;
+
+function ctx<O>(options: O, fetchImpl: FetchLike, from: string, to: string, now: string): CollectContext<O> {
+    return { id: "x", options, secrets: { token_env: "placeholder-token" }, window: { from, to, backfill: false }, now: new Date(now), fetchImpl, log: () => {} };
+}
+
+const usd = (facts: FactInput[], pick: (f: FactInput) => boolean) => Math.round(facts.filter(pick).reduce((t, f) => t + f.net, 0) * 100) / 100;
+const usage = (from: string, to: string) => (f: FactInput) => f.basis === "usage" && f.date >= from && f.date < to;
+
+describe("railway dollars come from Railway", () => {
+    it("a closed period's usage dollars are its invoice's (total less the flat lines), whatever price is kept here", async () => {
+        const list = await railway.collect!(ctx(R, railwayFake(), "2026-11-13", "2026-12-13", "2026-12-16T20:00:00Z"));
+        assert.equal(usd(list.facts, usage("2026-11-13", "2026-12-13")), 280);
+        // Change the price kept here: the dollars do not move (usage only splits them).
+        const cheap = await railway.collect!(ctx({ ...R, prices: { CPU_USAGE: 1 } }, railwayFake(), "2026-11-13", "2026-12-13", "2026-12-16T20:00:00Z"));
+        assert.equal(usd(cheap.facts, usage("2026-11-13", "2026-12-13")), 280);
+        // The split moves with the price-weighted usage share, the total does not.
+        const cpu = (r: typeof list) => usd(r.facts, (f) => f.basis === "usage" && f.path.at(-1)?.id === "CPU_USAGE");
+        assert.ok(cpu(cheap) > cpu(list));
+        // The plan line stays as billed.
+        assert.equal(usd(list.facts, (f) => f.basis === "invoice"), 20);
+    });
+
+    it("the open period's usage dollars add up to Railway's current-usage dollars", async () => {
+        const out = await railway.collect!(ctx(R, railwayFake(), "2026-12-13", "2026-12-16", "2026-12-16T20:00:00Z"));
+        assert.equal(usd(out.facts, usage("2026-12-13", "2026-12-17")), 50);
+        const cheap = await railway.collect!(ctx({ ...R, prices: { MEMORY_USAGE_GB: 0 } }, railwayFake(), "2026-12-13", "2026-12-16", "2026-12-16T20:00:00Z"));
+        assert.equal(usd(cheap.facts, usage("2026-12-13", "2026-12-17")), 50);
+    });
+});
+
+const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+const URL_ = process.env.TEST_DATABASE_URL;
+
+describe("railway on Postgres: the invoice trues up the days it bills when it posts", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+    let db: Db;
+    before(async () => {
+        refuseUnlessTestDatabase(URL_!);
+        db = connect(URL_!);
+        await db.query("drop schema if exists public cascade; create schema public");
+        await migrate(db, MIGRATIONS);
+    });
+    after(async () => db?.end());
+
+    it("days booked from current usage take the invoice's dollars when it posts, though the read covers only the last days", async () => {
+        const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-11-14 }
+connectors:
+  rw_true: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+        const open = { currentUsage: 100, billingPeriod: { start: "2026-11-13T23:09:58.000Z", end: "2026-12-13T23:09:58.000Z" }, invoices: [] };
+        const posted = { currentUsage: 10, billingPeriod: { start: "2026-12-13T23:09:58.000Z", end: "2027-01-13T23:09:58.000Z" }, invoices: CUSTOMER.invoices };
+        const vendor = (customer: unknown): FetchLike => async (url, init) => {
+            const body = init?.body ? (JSON.parse(init.body) as Json) : null;
+            if (String(body?.query ?? "").includes("workspace(")) return ok({ data: { workspace: { customer } } });
+            return railwayFake()(url, init);
+        };
+        const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+        const run = (customer: unknown, now: string) => collectOnce({ config, db, env, now: new Date(now), fetchImpl: vendor(customer), log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["rw_true"], force: true });
+        const sum = async (from: string, until: string) => Math.round((await loadFacts(db, "2026-11-01")).filter((f) => f.connector === "rw_true" && f.basis === "usage" && f.day >= from && f.day < until).reduce((t, f) => t + f.net, 0) * 100) / 100;
+
+        assert.deepEqual((await run(open, "2026-12-10T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
+        assert.equal(await sum("2026-11-14", "2026-12-11"), 100);
+        // Six days later the invoice has posted: the read covers the last days only, the derive re-books the period.
+        assert.deepEqual((await run(posted, "2026-12-16T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
+        assert.equal(await sum("2026-11-14", "2026-12-13"), 280);
+        assert.equal(await sum("2026-12-13", "2026-12-17"), 10);
+    });
+});

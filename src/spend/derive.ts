@@ -3,7 +3,7 @@ import { rawPair } from "../connectors/raw.ts";
 import type { CollectOutput } from "../connectors/types.ts";
 import { loadChargeReviews, syncRegistry, upsertAccountPayments, upsertCardCharges, upsertCards, upsertFacts, upsertHeldCharges, upsertPaymentEvents, replaceReported, type Db, type UpsertResult } from "../db.ts";
 import { loadCoverage, loadRaw, pushedRange, type DayRange } from "../raw-store.ts";
-import { isoDay, monthStart } from "../time.ts";
+import { addDays, isoDay, monthStart } from "../time.ts";
 import type { LogFn } from "../types.ts";
 import { excludedSource, splitExcluded } from "./exclusions.ts";
 import { spendSourceCounts } from "./series.ts";
@@ -45,13 +45,17 @@ function clip(out: CollectOutput, w: DayRange): CollectOutput {
  * Rebuild one connector's facts, held charges, payment events and cards for `window` from the raw store, and store
  * them. `fetchUnreadable`: rows the read just before could not store; with any, nothing stored is zeroed.
  */
-export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, window: DayRange, fetchUnreadable = 0): Promise<Derived> {
+export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, asked: DayRange, fetchUnreadable = 0): Promise<Derived> {
   const pair = derivable(k);
   if (!pair) throw new Error(`connector ${k.id} does not collect`);
   const today = isoDay(d.now);
   const t0 = Date.now();
+  // A vendor that books a closed bill back (rederiveDays): the derive covers at least those last days, and loads records
+  // that many days before its window, so a billing period it books is whole (Railway: the invoice of the month just ended).
+  const back = k.connector.describe.rederiveDays ?? 0;
+  const window = back && addDays(today, -back) < asked.from ? { from: addDays(today, -back), to: asked.to } : asked;
   // From the 1st of the window's month: a derive can need the month so far (Depot's allowances are used up from the 1st).
-  const records = await loadRaw(d.db, k.id, { from: monthStart(window.from), to: window.to });
+  const records = await loadRaw(d.db, k.id, { from: monthStart(addDays(window.from, -back)), to: window.to });
   // A spend source also applies the reviews given in the dashboard (charge_review), after its config's reviewed_charges.
   const chargeReviews = k.connector.reviewedCharges ? await loadChargeReviews(d.db) : undefined;
   const res = clip(pair.derive(records, { id: k.id, options: k.options, timeZone: d.config.org.time_zone, window: { ...window, backfill: false }, now: d.now, log: d.log, chargeReviews }), window);

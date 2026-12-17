@@ -4,7 +4,7 @@ import { DAY_MS, isoDay } from "../../time.ts";
 import type { Watch } from "../../types.ts";
 import { AmountCounter } from "../money.ts";
 import type { MonitorContext, MonitorResult } from "../types.ts";
-import { ownerFields, watch } from "../watch.ts";
+import { createdAtFrom, ownerFields, watch } from "../watch.ts";
 import { listAll, openaiClient, readCosts, type OpenAIKey, type OpenAIProject } from "./api.ts";
 
 const MAX_LOOKBACK_DAYS = 180;
@@ -93,6 +93,7 @@ export async function collectOpenAI(ctx: OpenAIMonitorContext): Promise<MonitorR
         resetAt: limit != null ? monthEnd : null,
         resetLabel: limit != null ? "monthly" : null,
         enforced: k.spend_limit?.enforcement?.status === "enforcing",
+        createdAt: createdAtFrom(k.created_at * 1000),
         source: "api",
         consoleUrl: OPENAI_KEYS_URL,
       }));

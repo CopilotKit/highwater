@@ -1,9 +1,25 @@
 import { defaultChecks, type ChecksConfig } from "./config/index.ts";
 import { burnPerDay, hoursLeft, hoursUntil } from "./forecast.ts";
+import { HOUR_MS } from "./time.ts";
 import { Level, type Evaluation, type LevelValue, type Reason, type Watch } from "./types.ts";
 
 /** Runway thresholds come from config `checks.runway`; these are the defaults. */
 const DEFAULTS = defaultChecks().runway;
+
+/**
+ * A key younger than this has too little history for a 24 h vs 7 day spike ratio, from any provider: spend in its first
+ * hours passes the history check, and the 7 day average is a day or so of spend spread over 7 days.
+ */
+const YOUNG_KEY_MS = 48 * HOUR_MS;
+/** A creation time at most this far in the future is clock skew (a young key); further ahead it is bad data (an old key). */
+const CREATED_SKEW_MS = 5 * 60 * 1000;
+
+/** True for a key made under 48 h ago (`createdAt`). An unknown creation time counts as an old key. */
+export function isYoungKey(w: Pick<Watch, "kind" | "createdAt">, now: Date): boolean {
+  if (w.kind !== "key" || w.createdAt == null) return false;
+  const age = now.getTime() - w.createdAt.getTime();
+  return age >= -CREATED_SKEW_MS && age < YOUNG_KEY_MS;
+}
 
 function fmtPct(p: number): string {
   return `${Math.round(p * 100)}%`;
@@ -65,8 +81,9 @@ export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAUL
     // A ratio needs history and real money: some spend before the last 24 h (else 24 h is the whole 7 days and the
     // ratio is ~7x by construction), and 24 h at least `spike_floor_usd` over the daily average (else it is pennies).
     const prior = w.spend7dUsd != null ? w.spend7dUsd - w.spend24hUsd : 0;
-    // `noSpikeRatio`: the connector knows the key is too new for its 7 day figure to be history (OpenRouter, < 48 h old).
-    if (!w.noSpikeRatio && avg != null && avg > 0 && prior > 0 && w.spend24hUsd - avg >= T.spikeFloorUsd) {
+    // And a key under 48 h old (isYoungKey) has no ratio at all: its first hours are not history.
+    if (isYoungKey(w, now)) reasons.push({ level: Level.OK, text: "key is under 48 h old: no spike ratio" });
+    else if (avg != null && avg > 0 && prior > 0 && w.spend24hUsd - avg >= T.spikeFloorUsd) {
       const x = w.spend24hUsd / avg;
       if (x > T.urgentSpikeX) add(Level.URGENT, `24 h spend is ${x.toFixed(1)}x the 7 day average`);
       else if (x > T.warnSpikeX) add(Level.WARN, `24 h spend is ${x.toFixed(1)}x the 7 day average`);

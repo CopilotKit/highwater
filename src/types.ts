@@ -34,8 +34,8 @@ export interface Watch {
   /** false = alert-only limit: passing it does not stop requests. */
   enforced: boolean;
   disabled: boolean;
-  /** true = too little history for a 24 h vs 7 day spike ratio (a new key): the ratio rule is skipped. Other rules still use spend7dUsd. */
-  noSpikeRatio: boolean;
+  /** When the provider made the key. null = unknown (counts as an old key). A key under 48 h old gets no spike ratio (levels.ts). */
+  createdAt: Date | null;
   source: "api" | "config";
   consoleUrl: string;
   notes: string[];

@@ -79,6 +79,11 @@ describe("fetch windows", () => {
     assert.equal(lookbackFrom({ days: 3, monthClose: 5 }, "2027-01-03", "2027-01-03"), "2026-12-01");
   });
 
+  it("a connector that marks only settled days read starts the day after its high-water mark", () => {
+    assert.equal(lookbackFrom({ days: 0, fromNext: true }, "2026-12-15", "2026-12-17"), "2026-12-16");
+    assert.equal(lookbackFrom({ days: 0, fromNext: true }, "2026-12-17", "2026-12-17"), "2026-12-17");
+  });
+
   it("missing ranges and merged coverage", () => {
     assert.deepEqual(missingRanges([{ from: "2026-01-05", to: "2026-01-10" }, { from: "2026-01-15", to: "2026-01-20" }], "2026-01-01", "2026-01-25"), [
       { from: "2026-01-01", to: "2026-01-04" },

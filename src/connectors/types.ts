@@ -43,10 +43,12 @@ export interface ConnectorDescription {
   /**
    * How far back a vendor still changes its data (settlement): every read starts `days` before the high-water mark
    * (the newest day read). `monthClose`: the vendor restates the whole month to date, and the previous month until
-   * this day of the next month, so reads start at the month's 1st (AWS Cost Explorer, Depot).
+   * this day of the next month, so reads start at the month's 1st (AWS Cost Explorer, Depot). `fromNext`: the connector
+   * marks a day read only once it no longer changes (FetchOutput.covered ends before the window does), so a read starts
+   * the day after the high-water mark and `days` is not used (Railway).
    * Omitted: `rereadDays`.
    */
-  lookback?: { days: number; monthClose?: number };
+  lookback?: { days: number; monthClose?: number; fromNext?: boolean };
   /**
    * How far back a first read may go (collect.backfill_from: max, the default). Every connector declares it, with the
    * vendor doc it rests on in a comment:
@@ -66,6 +68,12 @@ export interface ConnectorDescription {
    * collector then rebuilds this connector's whole raw coverage once (spend/run.ts), without calling the vendor.
    */
   deriveVersion?: number;
+  /**
+   * Days a vendor books back when a bill closes (Railway: an invoice for the month just ended). Every derive then covers
+   * at least the last `rederiveDays` days, from the raw store with no vendor call, and loads raw records `rederiveDays`
+   * before its window, so a billing period it books is whole. Omitted: the derive covers the read's days only.
+   */
+  rederiveDays?: number;
   /**
    * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Collect logs it
    * (`connector_experimental`) once each time it reads the connector, after the credentials check (spend/run.ts
@@ -117,7 +125,11 @@ export interface FetchOutput {
    * does not have are removed. A kind left out (a side read that failed) keeps what is stored.
    */
   complete: string[];
-  /** The days the read covered (a connector that reads whole months covers more than it was asked). Default: the window. */
+  /**
+   * The days the read covered: a connector that reads whole months covers more than it was asked (an earlier `from`);
+   * one whose last days can still change covers less (an earlier `to`, so they are read again; with `to` before `from`
+   * nothing is marked read). Default: the window.
+   */
   covered?: { from: string; to: string };
   /** Rows the vendor returned that could not be stored (no key, no day). A read with any is not complete. */
   unreadable: number;
@@ -134,6 +146,12 @@ export interface ReadGap {
   to: string;
   what: string;
   error: string;
+  /**
+   * The read went past this span and reading it again later is enough (one project's query that fails): the days after
+   * it are still marked read, and the run retries the span on later runs with a growing wait (spend/run.ts). Without
+   * it, nothing from the gap's first day on is marked read, so the next run reads from there (the rate limit, the cap).
+   */
+  retry?: boolean;
 }
 
 /** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */
@@ -296,6 +314,11 @@ export interface CollectOutput {
    * costs is billed elsewhere (Claude Code's own usage report, against the claude.ai Team bill).
    */
   reported?: ReportedUsageInput[];
+  /**
+   * Days the derive could not book yet (records it needs are not stored: LangSmith's billed meters of a month). Their
+   * stored facts are kept, never zeroed; the rest of the window is replaced as usual.
+   */
+  keep?: { from: string; to: string }[];
 }
 
 /** One person's reported usage of one model on one day: cost (USD, the source's own price) or tokens of one type. */
@@ -335,6 +358,10 @@ export interface CollectContext<O> {
    * collect: then each fetch reads on its own.
    */
   readCache?: Map<string, unknown>;
+  /** The keys of this connector's stored raw records of a kind (what an earlier read already stored). Absent outside a collect. */
+  storedKeys?: (kind: string) => Promise<string[]>;
+  /** Spans that failed before and wait for their retry (ReadGap.retry): not to be read before it is due. */
+  retrying?: { from: string; to: string }[];
 }
 
 /** What a runway monitor gets: the provider key (never log it), the owners and console limits, and the snapshot state. */

@@ -85,6 +85,7 @@ function fakeVendors(calls: Call[], extra?: (u: URL, body: Json | null) => unkno
     if (u.host === "backboard.railway.com") {
       if (q.includes("projects(")) return ok(fixture("railway-projects.json"));
       if (q.includes("workspace(")) return ok(fixture("railway-invoices.json"));
+      if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: WEB_DAY.map((r) => ({ ...r, tags: { projectId: "p-web", serviceId: r.tags.serviceId } })) } });
       if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: BY_PROJECT } });
       if (q.includes("usage(") && v.p === "p-web") return ok({ data: { usage: WEB_DAY } });
       if (q.includes("usage(")) return ok({ errors: [{ message: "Project not found" }], data: null });
@@ -103,7 +104,7 @@ function fakeVendors(calls: Call[], extra?: (u: URL, body: Json | null) => unkno
   };
 }
 
-const R_OPTIONS: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan", prod_topup: "Committed spend top-up" }, daily_days: 7, auth: { token_env: "RAILWAY_USAGE_TOKEN" } };
+const R_OPTIONS: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan", prod_topup: "Committed spend top-up" }, daily_days: 7, backfill_months_per_run: 6, auth: { token_env: "RAILWAY_USAGE_TOKEN" } };
 const C_OPTIONS: CloudflareOptions = { service: "cloudflare", account_id: "0123456789abcdef0123456789abcdef", match_seconds: 120, auth: { token_env: "CLOUDFLARE_API_TOKEN" } };
 const E_OPTIONS: ExpoOptions = { service: "expo", account: "acme", build_prices: {}, charged_priorities: ["HIGH"], auth: { token_env: "EXPO_TOKEN" } };
 
@@ -126,27 +127,31 @@ describe("railway usage connector", () => {
     assert.deepEqual(railwaySpans("2026-12-10", "2026-12-12", "2026-12-12", 7).length, 3);
   });
 
-  it("prices each project's usage per service and environment, keeps a deleted project whole, and books the invoice's plan and top-up", async () => {
+  it("books each project's usage per service and environment, keeps a deleted project whole, and books the invoice's plan, top-up and usage", async () => {
     const calls: Call[] = [];
     const logs: Json[] = [];
     const out = await railway.collect!(ctx(R_OPTIONS, fakeVendors(calls), logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
     assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
-    // Only read queries; the deleted and the idle projects are never queried by id.
+    // Only read queries; the deleted and the idle projects are never queried by id. Nov 13 holds a period boundary
+    // (23:09 UTC): the day is read in two parts.
     assert.ok(calls.every((c) => !/mutation/i.test(String(c.body?.query))));
-    assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web"]);
+    assert.deepEqual(calls.filter((c) => c.body?.variables && (c.body.variables as Json).p).map((c) => (c.body!.variables as Json).p), ["p-web", "p-web"]);
     assert.deepEqual(out.facts.map(line).sort(), [
       "2026-11-13 usage invoice Workspace (plan and commitment) > Committed spend top-up net 163.54 list 163.54",
       "2026-11-13 usage invoice Workspace (plan and commitment) > Pro plan net 20.00 list 20.00",
-      "2026-11-13 usage usage p-gone (deleted) > (no service) > (no environment) > Memory net 10.00 list 10.00 qty 43200",
-      "2026-11-13 usage usage website > Postgres > production > Volume storage net 0.15 list 0.15 qty 43200",
-      "2026-11-13 usage usage website > api > production > Memory net 1.00 list 1.00 qty 4320",
-      "2026-11-13 usage usage website > api > production > vCPU net 20.00 list 20.00 qty 43200",
-      "2026-11-13 usage usage website > s-old (deleted) > staging > Network egress net 0.10 list 0.10 qty 2",
+      // Nov 13 is read in two parts (the fake answers each with a whole day's usage). The part before 23:09 UTC is the
+      // closed period's (Oct 13 to Nov 13): its usage dollars, the $2,000 total less the $183.54 of flat lines, are split
+      // over it. The part after is the open period's, with no current figure: at the rates ($31.25).
+      "2026-11-13 usage usage p-gone (deleted) > (no service) > (no environment) > Memory net 591.27 list 591.27 qty 86400",
+      "2026-11-13 usage usage website > Postgres > production > Volume storage net 8.87 list 8.87 qty 86400",
+      "2026-11-13 usage usage website > api > production > Memory net 59.13 list 59.13 qty 8640",
+      "2026-11-13 usage usage website > api > production > vCPU net 1182.53 list 1182.53 qty 86400",
+      "2026-11-13 usage usage website > s-old (deleted) > staging > Network egress net 5.91 list 5.91 qty 4",
     ]);
     assert.equal(out.unreadable, 0);
     assert.ok(logs.some((l) => l.event === "railway_meta_read" && l.projects === 2 && l.invoices === 2));
     assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.projects === 2 && l.deleted_projects === 1));
-    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 214.79));
+    assert.ok(logs.some((l) => l.event === "railway_derived" && l.facts === 7 && l.net === 2031.25 && l.estimated === 31.25));
   });
 
 it("checks an invoice's metered lines against the priced usage only when every day of its period was read day by day", () => {
@@ -175,16 +180,14 @@ it("checks an invoice's metered lines against the priced usage only when every d
     const logs: Json[] = [];
     const f = fakeVendors([], threeProjects((p) => (p === "p-bad" ? problem : projectDay("s-api"))));
     const out = await railway.fetch!(ctx(R_OPTIONS, f, logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
-    assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request" }]);
+    assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true }]);
     const usage = out.records.filter((r) => r.kind === "railway.usage").map((r) => r.key).sort();
     // Nothing for the failed project: a record a good read stored for it stays as it is (no stand-in that would replace it).
-    assert.deepEqual(usage, ["2026-11-13|2026-11-13|p-two", "2026-11-13|2026-11-13|p-web"]);
+    // Two parts of Nov 13 per project (a period boundary at 23:09 UTC); one gap for p-bad's two failed parts.
+    assert.deepEqual(usage, ["2026-11-13|2026-11-13|p-two", "2026-11-13|2026-11-13|p-two|2026-11-13T23:09:58.000Z", "2026-11-13|2026-11-13|p-web", "2026-11-13|2026-11-13|p-web|2026-11-13T23:09:58.000Z"]);
     assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-11-13" && /Problem processing request/.test(String(l.error))));
     const facts = (await railway.collect!(ctx(R_OPTIONS, f, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"))).facts.map(line).sort();
-    assert.deepEqual(facts.filter((x) => x.includes("vCPU")), [
-      "2026-11-13 usage usage second > api > production > vCPU net 20.00 list 20.00 qty 43200",
-      "2026-11-13 usage usage website > api > production > vCPU net 20.00 list 20.00 qty 43200",
-    ]);
+    assert.deepEqual(facts.filter((x) => x.includes("vCPU")).map((x) => x.split(" > ")[0].split(" ").at(-1)), ["second", "website"]);
   });
 
   it("the read fails when every project's usage query fails, or the workspace usage query fails", async () => {
@@ -231,7 +234,7 @@ it("checks an invoice's metered lines against the priced usage only when every d
         inFlight--;
       }
     };
-    const out = await railway.fetch!(ctx(R_OPTIONS, f, [], "2026-11-01", "2026-11-30", "2026-12-14T20:00:00Z"));
+    const out = await railway.fetch!(ctx({ ...R_OPTIONS, daily_days: 60 }, f, [], "2026-11-13", "2026-11-13", "2026-12-14T20:00:00Z"));
     assert.deepEqual(out.gaps ?? [], []);
     assert.ok(peak <= RAILWAY_USAGE_CONCURRENCY, `peak ${peak}`);
     assert.equal(out.records.filter((r) => r.kind === "railway.usage").length, 20);
@@ -393,7 +396,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.deepEqual(alerts.rows.filter((r) => /railway|cloudflare|expo/.test(r.scope_key) && !/brex/.test(r.scope_key)), []);
   });
 
-  it("a Railway project-month that fails is a gap: the run stays good, the gap is in the run and the digest, and the next run reads that month again", async () => {
+  it("a Railway project-month that fails is a gap: the run stays good, the gap is in the run and the digest, the read moves past it, and a later run reads that month again", async () => {
     const config = parseConfig(`
 version: 1
 org: { name: X, time_zone: America/Los_Angeles }
@@ -414,6 +417,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
       if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
       if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
       if (failNov && v.p === "p-bad" && String(v.s).startsWith("2026-11-01")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
       return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
@@ -424,24 +428,116 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
 
     const first = await run(true, "2026-12-12T21:00:00Z");
     assert.deepEqual(first.sources.map((x) => `${x.connector} ${x.state}`), ["rw_gap ok"]);
+
     assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-11-01"));
     assert.ok(logs.some((l) => l.event === "source_read_gaps" && l.connector === "rw_gap" && l.gaps === 1));
     const runs = await lastRuns(db);
     assert.match(runs.get("rw_gap")?.gaps ?? "", /project broken 2026-11-01\.\.2026-11-30: .*Problem processing request/);
-    // No coverage from the gap on: the next run reads November again.
+    // The read moves past the gap (the days after it are marked read); November waits for its retry.
     const cov = await db.query<{ to_day: string }>("select to_day::text from raw_fetch where connector = 'rw_gap'");
-    assert.ok(cov.rows.every((r) => r.to_day < "2026-11-01"), JSON.stringify(cov.rows));
+    assert.ok(cov.rows.some((r) => r.to_day === "2026-12-11"), JSON.stringify(cov.rows));
+    assert.ok(logs.some((l) => l.event === "gap_retry_scheduled" && l.from === "2026-11-01" && l.tries === 1));
     // The other project's facts are written, December too.
     const facts = (await loadFacts(db, "2026-11-01")).filter((f) => f.connector === "rw_gap");
     assert.ok(facts.some((f) => f.day === "2026-12-12"));
     const digest = formatDigest({ ctx: { config, set: buildSeries(config, [], [], [], "2026-12-12"), todayVendor: "2026-12-12", now: new Date("2026-12-12T21:00:00Z") }, alerts: [], runs, localDate: "2026-12-12" });
     assert.match(digest, /rw_gap ok .* \(gaps: project broken 2026-11-01\.\.2026-11-30: .*Problem processing request\)/);
 
+    // An hour later the retry is not due: November is not read, and it is still shown as a gap.
     const second = await run(false, "2026-12-12T22:00:00Z");
-    assert.deepEqual(second.sources.map((x) => `${x.connector} ${x.state}`), ["rw_gap ok"]);
+    assert.deepEqual(second.sources.map((x) => `${x.connector} ${x.state} ${x.gaps ?? 0}`), ["rw_gap ok 1"]);
+    assert.match((await lastRuns(db)).get("rw_gap")?.gaps ?? "", /project broken 2026-11-01\.\.2026-11-30: failed 1 time\(s\)/);
+    // Seven hours on it is due: November is read again, cleanly, and the gap is gone.
+    const third = await run(false, "2026-12-13T04:00:00Z");
+    assert.deepEqual(third.sources.map((x) => `${x.connector} ${x.state} ${x.gaps ?? 0}`), ["rw_gap ok 0"]);
     assert.equal((await lastRuns(db)).get("rw_gap")?.gaps ?? null, null);
     const cov2 = await db.query<{ from_day: string; to_day: string }>("select from_day::text, to_day::text from raw_fetch where connector = 'rw_gap'");
-    assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day === "2026-12-12"), JSON.stringify(cov2.rows));
+    assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day >= "2026-11-30"), JSON.stringify(cov2.rows));
+  });
+
+  it("a project-month that always fails does not hold the backfill back: later months are read, and it stays a gap", async () => {
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-05-01 }
+connectors:
+  rw_stuck: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, backfill_months_per_run: 2, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const node = (id: string, name: string) => ({ node: { id, name, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+    let juneAsked = 0;
+    // p-bad's June query always answers "Problem processing request".
+    const vendor: FetchLike = async (_url, init) => {
+      const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+      const q = String(b?.query ?? "");
+      const v = (b?.variables ?? {}) as Json;
+      if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
+      if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
+      if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
+      if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+      if (v.p === "p-bad" && String(v.s).startsWith("2026-06-01")) {
+        juneAsked++;
+        return ok({ errors: [{ message: "Problem processing request" }], data: null });
+      }
+      return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+    };
+    const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+    const run = () => collectOnce({ config, db, env, now: new Date("2026-12-12T21:00:00Z"), fetchImpl: vendor, log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["rw_stuck"], force: true });
+    for (let i = 0; i < 4; i++) assert.deepEqual((await run()).sources.map((x) => x.state), ["ok"]);
+    // Two months a run: May-Jun, Jul-Aug, Sep-Oct, Nov-Dec. Before, every run restarted at June and never got past July.
+    const cov = await db.query<{ to_day: string }>("select max(to_day)::text as to_day from raw_fetch where connector = 'rw_stuck'");
+    assert.equal(cov.rows[0].to_day, "2026-12-11");
+    // June stays a gap, and is not asked again until its retry is due.
+    assert.match((await lastRuns(db)).get("rw_stuck")?.gaps ?? "", /project broken 2026-06-01\.\.2026-06-30/);
+    assert.equal(juneAsked, 1);
+  });
+
+  it("a retry gap is remembered with the coverage that moved past it, even when the derive then fails", async () => {
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-11-01 }
+connectors:
+  rw_derive: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const node = (id: string, name: string) => ({ node: { id, name, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+    const vendor: FetchLike = async (_url, init) => {
+      const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+      const q = String(b?.query ?? "");
+      const v = (b?.variables ?? {}) as Json;
+      if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
+      if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
+      if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: [] } });
+      if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+      if (v.p === "p-bad" && String(v.s).startsWith("2026-11-01")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
+      return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+    };
+    const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+    const derive = railway.derive;
+    railway.derive = () => {
+      throw new Error("derive broke");
+    };
+    try {
+      const r = await collectOnce({ config, db, env, now: new Date("2026-12-12T21:00:00Z"), fetchImpl: vendor, log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["rw_derive"], force: true });
+      assert.deepEqual(r.sources.map((x) => x.state), ["failed"]);
+    } finally {
+      railway.derive = derive;
+    }
+    // The coverage moved past November; the retry of p-bad's November is there with it.
+    const cov = await db.query<{ to_day: string }>("select max(to_day)::text as to_day from raw_fetch where connector = 'rw_derive'");
+    assert.ok(cov.rows[0].to_day >= "2026-11-30", JSON.stringify(cov.rows));
+    const marks = await db.query<{ name: string }>("select name from marker where starts_with(name, 'gap-retry#rw_derive#')");
+    assert.equal(marks.rows.length, 1);
+    assert.match(marks.rows[0].name, /^gap-retry#rw_derive#2026-11-01#2026-11-30#1#/);
   });
 
   it("a day read cleanly keeps its spend when a later run's project query for it fails: never counted twice", async () => {
@@ -465,6 +561,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
       if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
       if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
       if (failBad && v.p === "p-bad") return ok({ errors: [{ message: "Problem processing request" }], data: null });
       return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
@@ -483,10 +580,12 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     const clean = await spend();
     assert.ok(Object.keys(clean.byDay).includes("2026-12-11"), JSON.stringify(clean));
 
-    // The next run re-reads its lookback days, and p-bad's query fails for each of them.
-    assert.deepEqual((await run(true, "2026-12-12T22:00:00Z")).sources.map((x) => `${x.connector} ${x.state}`), ["rw_twice ok"]);
-    assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-12-11"));
-    assert.deepEqual(await spend(), clean);
+    // Dec 12 was still open (read per project and service). Once it settles, the next run reads it per project, and
+    // p-bad's query fails: what was stored for p-bad that day stays.
+    assert.deepEqual((await run(true, "2026-12-13T08:00:00Z")).sources.map((x) => `${x.connector} ${x.state}`), ["rw_twice ok"]);
+    assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-12-12"));
+    const upTo = (s: { byDay: Record<string, number> }) => Object.fromEntries(Object.entries(s.byDay).filter(([d]) => d <= "2026-12-12"));
+    assert.deepEqual(upTo(await spend()), upTo(clean));
   });
 
   it("an Expo backfill_from older than its billing-period walk is clipped to its history (logged), not a failed read", async () => {

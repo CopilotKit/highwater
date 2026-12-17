@@ -227,6 +227,8 @@ export interface UpsertResult {
 export interface ReadWindow {
   from: string;
   to: string;
+  /** Days inside it whose stored facts stay (the derive could not book them yet). */
+  except?: { from: string; to: string }[];
 }
 
 export interface FactWriteOptions {
@@ -328,7 +330,7 @@ async function zeroMissing(c: pg.PoolClient, connector: string, w: ReadWindow, w
       "select id, day, list_amount, net_amount from spend_fact where connector = $1 and day between $2 and $3 and (list_amount <> 0 or net_amount <> 0 or discount <> 0)",
       [connector, w.from, w.to],
     )
-  ).rows.filter((r) => !written.has(r.id));
+  ).rows.filter((r) => !written.has(r.id) && !w.except?.some((x) => r.day >= x.from && r.day <= x.to));
   for (const r of stale) {
     await c.query("insert into spend_fact_revision (fact_id, old_list, old_net, new_list, new_net) values ($1, $2, $3, 0, 0)", [r.id, r.list_amount, r.net_amount]);
     await c.query(

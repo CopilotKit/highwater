@@ -3,7 +3,7 @@ import { rawPair } from "../connectors/raw.ts";
 import type { CollectOutput } from "../connectors/types.ts";
 import { loadChargeReviews, syncRegistry, upsertAccountPayments, upsertCardCharges, upsertCards, upsertFacts, upsertHeldCharges, upsertPaymentEvents, replaceReported, type Db, type UpsertResult } from "../db.ts";
 import { loadCoverage, loadRaw, pushedRange, type DayRange } from "../raw-store.ts";
-import { isoDay, monthStart } from "../time.ts";
+import { addDays, isoDay, monthStart } from "../time.ts";
 import type { LogFn } from "../types.ts";
 import { excludedSource, splitExcluded } from "./exclusions.ts";
 import { spendSourceCounts } from "./series.ts";
@@ -32,6 +32,8 @@ export interface Derived {
   cards: number;
   unparsed: number;
   unreadable: number;
+  /** Day ranges the derive could not book yet (CollectOutput.keep): their stored facts stayed. */
+  kept: number;
   records: number;
 }
 
@@ -45,13 +47,18 @@ function clip(out: CollectOutput, w: DayRange): CollectOutput {
  * Rebuild one connector's facts, held charges, payment events and cards for `window` from the raw store, and store
  * them. `fetchUnreadable`: rows the read just before could not store; with any, nothing stored is zeroed.
  */
-export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, window: DayRange, fetchUnreadable = 0): Promise<Derived> {
+export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, asked: DayRange, fetchUnreadable = 0): Promise<Derived> {
   const pair = derivable(k);
   if (!pair) throw new Error(`connector ${k.id} does not collect`);
   const today = isoDay(d.now);
   const t0 = Date.now();
+  // A vendor that books a closed bill back (rederiveDays): the derive covers at least those last days, and loads records
+  // that many days before its window and through today, so a billing period it splits is whole on both sides (Railway:
+  // the invoice of the month just ended; the open period, whose days after the window are stored but not yet marked read).
+  const back = k.connector.describe.rederiveDays ?? 0;
+  const window = back && addDays(today, -back) < asked.from ? { from: addDays(today, -back), to: asked.to } : asked;
   // From the 1st of the window's month: a derive can need the month so far (Depot's allowances are used up from the 1st).
-  const records = await loadRaw(d.db, k.id, { from: monthStart(window.from), to: window.to });
+  const records = await loadRaw(d.db, k.id, { from: monthStart(addDays(window.from, -back)), to: back ? today : window.to });
   // A spend source also applies the reviews given in the dashboard (charge_review), after its config's reviewed_charges.
   const chargeReviews = k.connector.reviewedCharges ? await loadChargeReviews(d.db) : undefined;
   const res = clip(pair.derive(records, { id: k.id, options: k.options, timeZone: d.config.org.time_zone, window: { ...window, backfill: false }, now: d.now, log: d.log, chargeReviews }), window);
@@ -60,7 +67,8 @@ export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, window: 
   // Rows that could not be read make it incomplete, so nothing stored is removed (never erase spend).
   const complete = unreadable === 0;
   if (!complete) d.log({ event: "window_zeroing_skipped", connector: k.id, window, reason: "rows not readable", unreadable });
-  const opts = { window: complete ? window : undefined, log: d.log };
+  const keep = res.keep?.length ? res.keep : undefined;
+  const opts = { window: complete ? { ...window, ...(keep ? { except: keep } : {}) } : undefined, log: d.log };
   const { kept, excluded } = splitExcluded(res.facts, d.config.collect.exclude_accounts, k.id, d.log);
   const w = await upsertFacts(d.db, k.id, k.connector.describe.costType, kept, k.settleDays, today, opts);
   // Excluded line items are kept apart (never counted); the same window rule, so a pattern removed later is undone.
@@ -78,7 +86,7 @@ export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, window: 
   // Usage a source reports per person and model (push sources): replaced for the window, never counted as spend.
   const reported = res.reported ? await replaceReported(d.db, k.id, window, res.reported, d.log) : null;
   if (reported) d.log({ event: "reported_written", connector: k.id, from: window.from, to: window.to, ...reported });
-  const out: Derived = { facts: res.facts.length, facts_written: w, excluded: excluded.length, held: held.written, held_removed: held.removed, paymentEvents: res.paymentEvents.length, cards: res.cards.length, unparsed: res.unparsed, unreadable, records: records.length };
+  const out: Derived = { facts: res.facts.length, facts_written: w, excluded: excluded.length, held: held.written, held_removed: held.removed, paymentEvents: res.paymentEvents.length, cards: res.cards.length, unparsed: res.unparsed, unreadable, kept: keep?.length ?? 0, records: records.length };
   d.log({ event: "derived", connector: k.id, from: window.from, to: window.to, native: pair.native, records: records.length, facts: res.facts.length, ...w, excluded: excluded.length, held: held.written, held_removed: held.removed, ...(charges ? { card_charges: charges.written, card_charges_removed: charges.removed } : {}), ...(accountPayments != null ? { account_payments: accountPayments } : {}), paymentEvents: res.paymentEvents.length, payment_events_written: paymentEventsWritten, cards: res.cards.length, unreadable, ms: Date.now() - t0 });
   return out;
 }
@@ -103,6 +111,10 @@ export interface RederiveResult {
   facts: number;
   revised: number;
   removed: number;
+  /** Rows the derives could not use (for them, nothing stored was removed). */
+  unreadable: number;
+  /** Day ranges the derives could not book yet (CollectOutput.keep): their stored facts stayed. */
+  kept: number;
   state: "ok" | "skipped";
   reason?: string;
 }
@@ -121,7 +133,7 @@ export async function rederive(o: RederiveOptions): Promise<RederiveResult[]> {
     if (!derivable(k)) continue;
     if (!k.enabled) {
       o.log({ event: "rederive_skipped", connector: k.id, reason: "disabled" });
-      out.push({ connector: k.id, ranges: [], facts: 0, revised: 0, removed: 0, state: "skipped", reason: "disabled" });
+      out.push({ connector: k.id, ranges: [], facts: 0, revised: 0, removed: 0, unreadable: 0, kept: 0, state: "skipped", reason: "disabled" });
       continue;
     }
     // A push source has no reads (no raw_fetch): it covers its records' arrival days and the days its usage is dated.
@@ -130,15 +142,17 @@ export async function rederive(o: RederiveOptions): Promise<RederiveResult[]> {
       .map((r) => ({ from: o.from && r.from < o.from ? o.from : r.from, to: r.to }));
     if (!ranges.length) {
       o.log({ event: "rederive_skipped", connector: k.id, reason: "no raw records for these days", from: o.from ?? null });
-      out.push({ connector: k.id, ranges: [], facts: 0, revised: 0, removed: 0, state: "skipped", reason: "no raw records" });
+      out.push({ connector: k.id, ranges: [], facts: 0, revised: 0, removed: 0, unreadable: 0, kept: 0, state: "skipped", reason: "no raw records" });
       continue;
     }
-    const r: RederiveResult = { connector: k.id, ranges, facts: 0, revised: 0, removed: 0, state: "ok" };
+    const r: RederiveResult = { connector: k.id, ranges, facts: 0, revised: 0, removed: 0, unreadable: 0, kept: 0, state: "ok" };
     for (const range of ranges) {
       const x = await deriveAndStore(o, k, range);
       r.facts += x.facts;
       r.revised += x.facts_written.revised;
       r.removed += x.facts_written.removed;
+      r.unreadable += x.unreadable;
+      r.kept += x.kept;
     }
     o.log({ event: "rederive_connector", connector: k.id, ranges, facts: r.facts, revised: r.revised, removed: r.removed });
     out.push(r);

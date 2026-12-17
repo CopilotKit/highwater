@@ -1,11 +1,11 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { safeError } from "../../errors.ts";
 import { ApiError, unexpectedShape } from "../../http.ts";
-import { addDays, isoDay, tieredSpans } from "../../time.ts";
+import { addDays, addMonths, isoDay, monthStart, tieredSpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
-import { readSpans } from "../read-loop.ts";
+import { readSpans, type Span } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord, type ReadGap } from "../types.ts";
 import { historyCap } from "../history.ts";
@@ -17,11 +17,19 @@ import { historyCap } from "../history.ts";
  *     usage(projectId, groupBy: [SERVICE_ID, ENVIRONMENT_ID])          one project's usage, per service and environment
  *       (the API refuses a workspace-wide query grouped finer than the project: "too broad")
  *     projects(workspaceId) { services, environments }                 names
- *     workspace(workspaceId) { customer { invoices { items } } }       invoices: the plan and committed-spend lines
- * Usage is quantities (vCPU-minutes, GB-minutes, GB), priced here at Railway's published per-minute rates. A UTC day is
- * one span for the last `daily_days` days; older days (the first backfill) are read a calendar month per span and booked
- * on the span's first day. Line items: project > service > environment > resource. Invoice lines that are not usage
- * (the Pro plan, the committed-spend top-up) are booked on the invoice period's last day under the workspace.
+ *     workspace(workspaceId) { customer { invoices { items }, currentUsage, billingPeriod } }
+ *                                                                    invoices (every line, in dollars), and the open
+ *                                                                    period's usage so far in dollars (Railway's own)
+ * Usage is quantities (vCPU-minutes, GB-minutes, GB). The dollars are Railway's: a closed billing period's usage dollars
+ * are its invoice's (the total less its flat lines), and the open period's are `currentUsage`. Usage only splits them
+ * over projects, services, environments and resources, by each row's share of the period's usage weighted at the
+ * published per-unit rates (MEASUREMENTS; a cross-measurement weight, never the dollars). Only usage outside both (no
+ * invoice and no current figure for its day) is booked at those rates, as an estimate. A UTC day is one span for the last
+ * `daily_days` days; older days (the first backfill) are read a calendar month per span and booked on the span's first
+ * day. A day still open (it ended under RAILWAY_SETTLE_HOURS ago) is booked per project and service under "(all
+ * environments)" until it settles and is read per environment. Line items: project > service > environment > resource.
+ * Invoice lines that are not usage (the Pro plan, the
+ * committed-spend top-up) are booked on the invoice period's last day under the workspace.
  */
 const SOURCE = "railway";
 /**
@@ -33,7 +41,11 @@ const DEFAULT_SERVICE = "railway";
 const PATH = "/graphql/v2";
 const WORKSPACE = { id: "workspace", name: "Workspace (plan and commitment)" };
 
-/** The measurements read, what they are called, their unit, and the published price per unit (railway.com/pricing, Dec 2026). */
+/**
+ * The measurements read, what they are called, their unit, and the published price per unit (railway.com/pricing, Dec
+ * 2026). The price weights one measurement against another when a period's dollars are split; it sets dollars only for
+ * usage that no invoice or current-usage figure covers yet.
+ */
 export const MEASUREMENTS: Record<string, { name: string; unit: string; price: number }> = {
   CPU_USAGE: { name: "vCPU", unit: "vCPU-minute", price: 20 / 43_200 },
   MEMORY_USAGE_GB: { name: "Memory", unit: "GB-minute", price: 10 / 43_200 },
@@ -46,12 +58,14 @@ export interface RailwayOptions {
   service: string;
   /** The workspace whose usage is read (the token's workspace). */
   workspace_id: string;
-  /** Per measurement: price per unit. Merged over MEASUREMENTS' published prices. */
+  /** Per measurement: price per unit (the split weight). Merged over MEASUREMENTS' published prices. */
   prices: Record<string, number>;
   /** Invoice product ids -> names for the non-usage lines (plan, committed-spend top-up). Unknown ids show as the id. */
   invoice_items: Record<string, string>;
   /** Days read one UTC day per span (older days: a calendar month per span). */
   daily_days: number;
+  /** Months read per run at most (a first backfill reads the rest on later runs). */
+  backfill_months_per_run: number;
   auth: { token_env: string };
 }
 
@@ -66,6 +80,16 @@ export interface RailwayUsage {
   environment_id: string | null;
   measurement: string;
   value: number | null;
+  /**
+   * "all": a day still open, read in one workspace query per project and service, every environment together (Railway
+   * groups a workspace query by environment only per project). Replaced when the day settles and is read per project.
+   */
+  environments?: "all";
+  /**
+   * The instant the span's query started, when not the day's UTC midnight: a billing period's start (a period span, or
+   * the part of a day after a period boundary). The row belongs to the period that holds this instant.
+   */
+  at?: string;
 }
 
 export interface RailwayProject {
@@ -85,8 +109,15 @@ export interface RailwayInvoice {
   items: { productId: string; priceDollars: number | null; quantity: number | null }[];
 }
 
-/** Raw record kinds (raw store): usage by span and project; projects (names); invoices. */
-export const RAILWAY_KINDS = { usage: "railway.usage", project: "railway.project", invoice: "railway.invoice" } as const;
+/** The open billing period and Railway's usage dollars in it so far (customer.currentUsage, billingPeriod). */
+export interface RailwayCurrent {
+  periodStart: string;
+  periodEnd: string;
+  currentUsage: number | null;
+}
+
+/** Raw record kinds (raw store): usage by span and project; projects (names); invoices; the open period's dollars. */
+export const RAILWAY_KINDS = { usage: "railway.usage", project: "railway.project", invoice: "railway.invoice", current: "railway.current" } as const;
 
 interface UsageRow {
   measurement?: string;
@@ -101,14 +132,149 @@ const PROJECTS_Q = `query($w: String!, $a: String) {
   projects(workspaceId: $w, first: 100, after: $a) { pageInfo { hasNextPage endCursor } edges { node { id name services { edges { node { id name } } } environments { edges { node { id name } } } } } }
 }`;
 const INVOICES_Q = `query($w: String!) {
-  workspace(workspaceId: $w) { customer { invoices { invoiceId periodStart periodEnd total status spendCommitmentPrepayment items { productId priceDollars quantity } } } }
+  workspace(workspaceId: $w) { customer { currentUsage billingPeriod { start end } invoices { invoiceId periodStart periodEnd total status spendCommitmentPrepayment items { productId priceDollars quantity } } } }
 }`;
+
+/** A span of a read: a calendar month or a recent UTC day; `open`: a day that has not settled yet. */
+export interface RailwaySpan {
+  from: string;
+  to: string;
+  month: boolean;
+  open?: boolean;
+  /** The query's start and end (exclusive) when not UTC midnight: a billing period's boundary. */
+  s?: string;
+  e?: string;
+}
+
+/**
+ * Hours after a UTC day ends before it is read per environment and marked read: until then its usage may still grow.
+ * A settled day is read once (the connector's lookback starts the day after the last one read: `fromNext`).
+ */
+export const RAILWAY_SETTLE_HOURS = 6;
+
+/** The last UTC day that has settled at `now`. */
+export const lastSettledDay = (now: Date): string => addDays(isoDay(new Date(now.getTime() - RAILWAY_SETTLE_HOURS * 3_600_000)), -1);
 
 /** The spans of a window: whole UTC days for the last `dailyDays` days, a calendar month (clipped to the window) before. */
 export function railwaySpans(from: string, to: string, today: string, dailyDays: number): { from: string; to: string }[] {
   const t = tieredSpans(from, to, addDays(today, -dailyDays));
   return [...t.months, ...t.days.map((d) => ({ from: d, to: d }))];
 }
+
+/**
+ * The spans a read asks for. Before the last `dailyDays` days, one span per billing period (`bounds`: the periods' start
+ * and end times Railway reports), so a span's usage is billed by one invoice: it starts and ends at the period's exact
+ * times, and its record is dated on the period's first day. Before the first known period, calendar months. Each span
+ * starts at its period's (or month's) start even when the window starts later (after a gap, or a lookback), so a span
+ * read again replaces its record (keyed by the span) instead of adding one that overlaps it. `from`: the first day read.
+ */
+export function railwaySpanPlan(from: string, to: string, today: string, dailyDays: number, bounds: string[] = []): { from: string; spans: RailwaySpan[] } {
+  const cutoff = addDays(today, -dailyDays);
+  const at = new Map<string, string>();
+  for (const t of [...bounds].filter((x) => isDay(x?.slice(0, 10))).sort()) if (!at.has(t.slice(0, 10))) at.set(t.slice(0, 10), t);
+  const firstBound = [...at.keys()].sort()[0];
+  // The cut days: every month's 1st before the first period, then each period boundary.
+  const cuts = (lo: string, hi: string): string[] => {
+    const out: string[] = [];
+    for (let m = monthStart(lo); m < hi && (!firstBound || m < firstBound); m = addMonths(m, 1)) out.push(m);
+    for (const d of [...at.keys()].sort()) if (d < hi) out.push(d);
+    return [...new Set(out)].sort();
+  };
+  const end = to < cutoff ? addDays(to, 1) : cutoff;
+  const all = from < cutoff ? cuts(from, end) : [];
+  const start = from < cutoff ? (all.filter((c) => c <= from).at(-1) ?? from) : from;
+  const marks = [start, ...all.filter((c) => c > start && c < end), end];
+  const spans: RailwaySpan[] = [];
+  if (from < cutoff) {
+    for (let i = 0; i + 1 < marks.length; i++) {
+      const a = marks[i];
+      const b = marks[i + 1];
+      spans.push({ from: a, to: addDays(b, -1), month: true, ...(at.has(a) ? { s: at.get(a) } : {}), ...(at.has(b) && b !== cutoff ? { e: at.get(b) } : {}) });
+    }
+  }
+  // A day with a period boundary inside it is read in two parts, before and after the boundary, so each part's usage
+  // goes to the period that bills it (RailwayUsage.at).
+  const first = from < cutoff ? cutoff : from;
+  for (let d = first; d <= to; d = addDays(d, 1)) {
+    const t = at.get(d);
+    if (t && instant(t) !== `${d}T00:00:00.000Z`) spans.push({ from: d, to: d, month: false, e: t }, { from: d, to: d, month: false, s: t });
+    else spans.push({ from: d, to: d, month: false });
+  }
+  return { from: start, spans };
+}
+
+/** Usage queries asked per 60 s at most, by one read: under Railway's 480 per 60 s per workspace, with room to spare. */
+export const RAILWAY_USAGE_PER_MINUTE = 400;
+/** Retries of a usage query Railway refused for the rate limit, each after the delay it states. */
+export const RAILWAY_RATE_LIMIT_RETRIES = 2;
+/** The clock the budget and the retries use: tests swap it for one that does not really sleep. */
+export const railwayTiming = { now: (): number => Date.now(), sleep: (ms: number): Promise<void> => new Promise<void>((r) => setTimeout(r, ms)) };
+
+/** At most `limit` usage queries in any 60 s: each `take` waits until one more fits. */
+class UsageBudget {
+  private readonly stamps: number[] = [];
+  private readonly limit: number;
+  used = 0;
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  async take(): Promise<void> {
+    for (;;) {
+      const t = railwayTiming.now();
+      while (this.stamps.length && this.stamps[0] <= t - 60_000) this.stamps.shift();
+      if (this.stamps.length < this.limit) {
+        this.stamps.push(t);
+        this.used++;
+        return;
+      }
+      await railwayTiming.sleep(this.stamps[0] + 60_000 - t + 1);
+    }
+  }
+}
+
+/** What one read of the connector shares across its spans and chunks: the query budget, months read, and a stop. */
+interface RailwayReadState {
+  budget: UsageBudget;
+  months: number;
+  /** The rate-limit error that stopped the read, once it has. */
+  stopped: string | null;
+}
+
+function readState(ctx: CollectContext<RailwayOptions>): RailwayReadState {
+  const key = "railway.read";
+  const had = ctx.readCache?.get(key) as RailwayReadState | undefined;
+  if (had) return had;
+  const st: RailwayReadState = { budget: new UsageBudget(RAILWAY_USAGE_PER_MINUTE), months: 0, stopped: null };
+  ctx.readCache?.set(key, st);
+  return st;
+}
+
+/** Railway refused usage queries for its rate limit, after the retries. */
+export class RailwayRateLimited extends Error {}
+
+/** The seconds Railway asks to wait when it refuses a usage query for a limit (per 60 s, or in flight at once); null for any other error. */
+function rateLimitWait(err: unknown): number | null {
+  if (!(err instanceof ApiError) || !/too many usage queries (were requested|are running at once)/i.test(err.message)) return null;
+  const m = /retry in (\d+) second/i.exec(err.message);
+  return m ? Number(m[1]) : 60;
+}
+
+/** One usage query: within the budget, and retried after the stated delay when Railway refuses it for the rate limit. */
+async function usageCall<T>(st: RailwayReadState, fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    await st.budget.take();
+    try {
+      return await fn();
+    } catch (err) {
+      const wait = rateLimitWait(err);
+      if (wait == null) throw err;
+      if (attempt >= RAILWAY_RATE_LIMIT_RETRIES) throw new RailwayRateLimited(safeError(err));
+      await railwayTiming.sleep(wait * 1000);
+    }
+  }
+}
+
 
 function railwayClient(ctx: CollectContext<RailwayOptions>): VendorClient {
   return vendorClient({ source: SOURCE, base: "https://backboard.railway.com", headers: bearer(ctx.secrets.token_env), fetchImpl: ctx.fetchImpl, log: ctx.log });
@@ -135,11 +301,15 @@ async function readProjects(client: VendorClient, workspace: string): Promise<Ra
   }));
 }
 
-async function readInvoices(client: VendorClient, workspace: string): Promise<RailwayInvoice[]> {
-  const data = await graphql<{ workspace?: { customer?: { invoices?: RailwayInvoice[] } } }>(client, PATH, "invoices", INVOICES_Q, { w: workspace });
-  const list = data.workspace?.customer?.invoices;
+async function readInvoices(client: VendorClient, workspace: string): Promise<{ invoices: RailwayInvoice[]; current: RailwayCurrent[] }> {
+  type Customer = { invoices?: RailwayInvoice[]; currentUsage?: number | null; billingPeriod?: { start?: string; end?: string } | null };
+  const data = await graphql<{ workspace?: { customer?: Customer } }>(client, PATH, "invoices", INVOICES_Q, { w: workspace });
+  const c = data.workspace?.customer;
+  const list = c?.invoices;
   if (!Array.isArray(list)) throw unexpectedShape(SOURCE, `${PATH} invoices`);
-  return list.filter((i) => typeof i.invoiceId === "string");
+  const bp = c?.billingPeriod;
+  const current = bp?.start && bp.end ? [{ periodStart: bp.start, periodEnd: bp.end, currentUsage: typeof c?.currentUsage === "number" ? c.currentUsage : null }] : [];
+  return { invoices: list.filter((i) => typeof i.invoiceId === "string"), current };
 }
 
 /** Run `fn` on every item, at most `limit` at once. */
@@ -157,84 +327,224 @@ function refused(err: unknown): boolean {
 }
 
 /**
- * The vendor read: project names and invoices, then per span the projects that used anything and each one's usage per
- * service and environment. Only read queries are sent (the token can also write: Railway has no read-only token).
+ * The vendor read: project names, invoices and current usage, then per span the usage. A month or a settled day is the
+ * projects that used anything, then each one's usage per service and environment (Railway refuses a workspace query
+ * grouped by environment: "narrow it to a project"). A settled day is read once: the read marks read only the days up to
+ * the last settled one (FetchOutput.covered), and the next read starts the day after (lookback `fromNext`). A day still
+ * open is one workspace query per project and service, read again each run until it settles. Only read queries are
+ * sent (the token can also write: Railway has no read-only token).
  *
- * One project's usage query that fails (Railway answers some project-months with "Problem processing request") is a
- * gap, not a failed read: it is logged (`railway_usage_gap`), the other projects are read, and the gap goes back to
- * the run (FetchOutput.gaps), which reads that span again next time. Nothing is returned for that project and span, so
- * the record a good read stored for it stays, and so do its facts (the gap keeps the derive from removing them). A
+ * Every usage query goes through one budget per read (RAILWAY_USAGE_PER_MINUTE a minute, under Railway's 480 per 60 s
+ * per workspace), shared by every span, project and chunk of the read (CollectContext.readCache). When Railway still
+ * answers "Too many usage queries were requested", the query waits the delay it states and is retried at most twice;
+ * then the read stops asking: the spans and projects not read are gaps (`railway_rate_limited`), the rows read are
+ * stored, and the next run reads on from the first gap. At most `backfill_months_per_run` months are read per run; the
+ * months past that are a gap too, so a first backfill moves forward a few months a run instead of all at once.
+ *
+ * One project's usage query that fails (Railway answers some project-days with "Problem processing request") is a gap,
+ * not a failed read: it is logged (`railway_usage_gap`), the other projects are read, and the gap goes back to the run
+ * (FetchOutput.gaps), which reads that span again next time. Nothing is returned for that project and span, so the
+ * record a good read stored for it stays, and so do its facts (the gap keeps the derive from removing them). A
  * project-total stand-in would replace that record with rows under other path keys, and the spend would count twice.
- * The read fails when the project names, the invoices or a span's workspace query fail, when every project query
- * fails, or when a project query is refused for auth (HTTP 401/403, GraphQL "Not Authorized"): the token is wrong.
+ * The read fails when the project names, the invoices or a span's workspace query fail (other than the rate limit),
+ * when every project query fails, or when a project query is refused for auth (HTTP 401/403, GraphQL "Not
+ * Authorized"): the token is wrong.
  */
 export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise<FetchOutput> {
   const started = Date.now();
   const client = railwayClient(ctx);
   const w = ctx.options.workspace_id;
+  const st = readState(ctx);
   const projects = await readProjects(client, w);
-  const invoices = await readInvoices(client, w);
+  const { invoices, current } = await readInvoices(client, w);
   ctx.log({ event: "railway_meta_read", projects: projects.length, invoices: invoices.length, ms: Date.now() - started });
   const measurements = Object.keys(MEASUREMENTS);
   const known = new Set(projects.map((p) => p.id));
   const names = new Map(projects.map((p) => [p.id, p.name]));
+  const cap = ctx.options.backfill_months_per_run;
+  const bounds = [...invoices.flatMap((i) => (i.spendCommitmentPrepayment ? [] : [i.periodStart, i.periodEnd])), ...current.flatMap((c) => [c.periodStart, c.periodEnd])].filter((x): x is string => typeof x === "string");
+  const plan = railwaySpanPlan(ctx.window.from, ctx.window.to, isoDay(ctx.now), ctx.options.daily_days, bounds);
+  const settled = lastSettledDay(ctx.now);
+  for (const s of plan.spans) if (!s.month && s.from > settled) s.open = true;
   let queried = 0;
   let failed = 0;
   let firstError: unknown = null;
-  const out = await readSpans<RailwayUsage>(ctx, {
+  /** The rate limit stopped the read: what is left of the span is a gap. */
+  const stoppedGap = (span: Span, what: string): ReadGap => ({ from: span.from, to: span.to, what, error: st.stopped ?? "" });
+  const stop = (err: RailwayRateLimited, span: Span) => {
+    if (!st.stopped) ctx.log({ event: "railway_rate_limited", from: span.from, to: span.to, queries: st.budget.used, error: err.message, reason: "Railway refused usage queries after two retries: the rest of this read is a gap, and the next run reads on from it" });
+    st.stopped ??= err.message;
+  };
+  /** A day still open: one workspace query per project and service (no environment until it settles). */
+  const openRead = async (span: RailwaySpan, s: string, e: string) => {
+    try {
+      const got = await usageCall(st, () => usageRows(client, { w, s, e, m: measurements, g: ["PROJECT_ID", "SERVICE_ID"] }));
+      const rows = got.filter((r) => r.tags?.projectId).map((r): RailwayUsage => ({ day: r.measurement ? span.from : "", to: span.to, project_id: r.tags!.projectId!, service_id: r.tags?.serviceId ?? null, environment_id: null, environments: "all", measurement: r.measurement ?? "", value: r.value ?? null, ...(span.s ? { at: span.s } : {}) }));
+      return { rows, log: { days: 1, open: true, projects: new Set(rows.map((r) => r.project_id)).size } };
+    } catch (err) {
+      if (!(err instanceof RailwayRateLimited)) throw err;
+      stop(err, span);
+      return { rows: [], gaps: [stoppedGap(span, "day (rate limited)")] };
+    }
+  };
+  /** A month or a settled day: one query per active project (per service and environment). */
+  const perProjectRead = async (span: RailwaySpan, s: string, e: string, days: number | "month") => {
+    let byProject: UsageRow[];
+    try {
+      byProject = await usageCall(st, () => usageRows(client, { w, s, e, m: measurements, g: ["PROJECT_ID"] }));
+    } catch (err) {
+      if (!(err instanceof RailwayRateLimited)) throw err;
+      stop(err, span);
+      return { rows: [], gaps: [stoppedGap(span, span.month ? "month (rate limited)" : "day (rate limited)")] };
+    }
+    const active = [...new Set(byProject.filter((r) => (r.value ?? 0) > 0 && r.tags?.projectId).map((r) => r.tags!.projectId!))].sort();
+    const rows: RailwayUsage[] = [];
+    const row = (p: string, r: UsageRow): RailwayUsage => ({ day: r.measurement ? span.from : "", to: span.to, project_id: p, service_id: r.tags?.serviceId ?? null, environment_id: r.tags?.environmentId ?? null, measurement: r.measurement ?? "", value: r.value ?? null, ...(span.s ? { at: span.s } : {}) });
+    // A deleted project can no longer be queried by id ("Project not found"): its project-level rows are kept as they are.
+    const deleted = active.filter((p) => !known.has(p));
+    for (const r of byProject) if (r.tags?.projectId && deleted.includes(r.tags.projectId)) rows.push(row(r.tags.projectId, r));
+    const live = active.filter((x) => known.has(x));
+    const perProject = new Map<string, RailwayUsage[]>();
+    const gaps: ReadGap[] = [];
+    await eachLimited(live, RAILWAY_USAGE_CONCURRENCY, async (p) => {
+      if (st.stopped) {
+        gaps.push(stoppedGap(span, `project ${names.get(p) ?? p} (rate limited)`));
+        return;
+      }
+      try {
+        perProject.set(p, (await usageCall(st, () => usageRows(client, { p, s, e, m: measurements, g: ["SERVICE_ID", "ENVIRONMENT_ID"] }))).map((r) => row(p, r)));
+        queried++;
+      } catch (err) {
+        if (err instanceof RailwayRateLimited) {
+          stop(err, span);
+          gaps.push(stoppedGap(span, `project ${names.get(p) ?? p} (rate limited)`));
+          return;
+        }
+        if (refused(err)) throw err;
+        queried++;
+        failed++;
+        firstError ??= err;
+        const error = safeError(err);
+        ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: what was stored for it stays, and the next run reads this span again" });
+        gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error, retry: true });
+      }
+    });
+    for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);
+    return { rows, gaps, log: { days, projects: active.length, deleted_projects: deleted.length } };
+  };
+  const out = await readSpans<RailwayUsage, RailwaySpan>(ctx, {
     source: SOURCE,
     kind: RAILWAY_KINDS.usage,
-    spans: railwaySpans(ctx.window.from, ctx.window.to, isoDay(ctx.now), ctx.options.daily_days),
+    spans: plan.spans,
+    // Marked read: from the plan's first day (a month starts on its 1st) to the last settled day only, so an open day
+    // is read again next run. None settled: nothing is marked (the run ignores a range that ends before it starts).
+    covered: { from: plan.from < ctx.window.from ? plan.from : ctx.window.from, to: settled < ctx.window.to ? settled : ctx.window.to },
     read: async (span) => {
-      const s = `${span.from}T00:00:00.000Z`;
-      const e = `${addDays(span.to, 1)}T00:00:00.000Z`;
-      const byProject = await usageRows(client, { w, s, e, m: measurements, g: ["PROJECT_ID"] });
-      const active = [...new Set(byProject.filter((r) => (r.value ?? 0) > 0 && r.tags?.projectId).map((r) => r.tags!.projectId!))].sort();
-      const rows: RailwayUsage[] = [];
-      const row = (p: string, r: UsageRow): RailwayUsage => ({ day: r.measurement ? span.from : "", to: span.to, project_id: p, service_id: r.tags?.serviceId ?? null, environment_id: r.tags?.environmentId ?? null, measurement: r.measurement ?? "", value: r.value ?? null });
-      // A deleted project can no longer be queried by id ("Project not found"): its project-level rows are kept as they are.
-      const deleted = active.filter((p) => !known.has(p));
-      for (const r of byProject) if (r.tags?.projectId && deleted.includes(r.tags.projectId)) rows.push(row(r.tags.projectId, r));
-      const live = active.filter((x) => known.has(x));
-      const perProject = new Map<string, RailwayUsage[]>();
-      const gaps: ReadGap[] = [];
-      await eachLimited(live, RAILWAY_USAGE_CONCURRENCY, async (p) => {
-        queried++;
-        try {
-          perProject.set(p, (await usageRows(client, { p, s, e, m: measurements, g: ["SERVICE_ID", "ENVIRONMENT_ID"] })).map((r) => row(p, r)));
-        } catch (err) {
-          if (refused(err)) throw err;
-          failed++;
-          firstError ??= err;
-          const error = safeError(err);
-          ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: what was stored for it stays, and the next run reads this span again" });
-          gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error });
-        }
-      });
-      for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);
-      return { rows, gaps, log: { days: span.from === span.to ? 1 : "month", projects: active.length, deleted_projects: deleted.length } };
+      const s = span.s ?? `${span.from}T00:00:00.000Z`;
+      const e = span.e ?? `${addDays(span.to, 1)}T00:00:00.000Z`;
+      if (st.stopped) return { rows: [], gaps: [stoppedGap(span, span.month ? "month (rate limited)" : "day (rate limited)")] };
+      if (span.open) return openRead(span, s, e);
+      if (!span.month) return perProjectRead(span, s, e, 1);
+      if (st.months >= cap) return { rows: [], gaps: [{ from: span.from, to: span.to, what: "backfill month (read on a later run)", error: `at most ${cap} months are read per run (backfill_months_per_run)` }] };
+      st.months++;
+      return perProjectRead(span, s, e, "month");
     },
     dayOf: (u) => u.day,
-    records: (rows) => bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.day, (u) => `${u.day}|${u.to}|${u.project_id}`),
-    meta: [...entityRecords(RAILWAY_KINDS.project, projects, (p) => p.id), ...entityRecords(RAILWAY_KINDS.invoice, invoices, (i) => i.invoiceId)],
+    // A day split at a period boundary is two records: the part after the boundary is keyed by its start instant.
+    records: (rows) => bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.day, (u) => `${u.day}|${u.to}|${u.project_id}${u.at && u.day === u.to ? `|${u.at}` : ""}`),
+    meta: [...entityRecords(RAILWAY_KINDS.project, projects, (p) => p.id), ...entityRecords(RAILWAY_KINDS.invoice, invoices, (i) => i.invoiceId), ...entityRecords(RAILWAY_KINDS.current, current, (c) => c.periodStart)],
     started,
   });
+  ctx.log({ event: "railway_usage_queries", from: ctx.window.from, to: ctx.window.to, queries: st.budget.used, months: st.months, stopped: st.stopped != null });
   // Every project query failed: nothing per project was read, so this is the vendor failing, not one project.
   if (queried > 0 && failed === queried) throw firstError;
+  // Both parts of a day split at a period boundary fail as one gap.
+  if (out.gaps?.length) out.gaps = [...new Map(out.gaps.map((g) => [`${g.from}|${g.to}|${g.what}`, g])).values()];
   return out;
 }
 
 const FLAT_MIN = 1;
 /** An invoice line that is not metered usage: a whole-dollar flat price (the plan, the committed-spend top-up). */
 const isFlat = (i: RailwayInvoice["items"][number]) => (i.priceDollars ?? 0) >= FLAT_MIN && (i.quantity ?? 0) >= 1;
+const lineUsd = (i: RailwayInvoice["items"][number]) => (i.priceDollars ?? 0) * (i.quantity ?? 0);
+/** Invoices that bill a closed period: not a prepayment (a payment, not spend), not a draft or void. */
+const BILLED = (i: RailwayInvoice) => !i.spendCommitmentPrepayment && !/^(draft|void)$/i.test(i.status ?? "") && isDay(i.periodStart?.slice(0, 10)) && isDay(i.periodEnd?.slice(0, 10));
 
-/** Priced usage and the invoices' flat lines, for days in [from, to]. */
-export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], invoices: RailwayInvoice[], o: Pick<RailwayOptions, "service" | "prices" | "invoice_items">, from: string, to: string): { facts: FactInput[]; unreadable: number; unpriced: string[] } {
+/**
+ * The usage dollars of a closed invoice: its total less its flat lines, so the facts of the period add up to the
+ * invoice (Railway takes the plan's included usage off the usage, not off the plan line). With no total: the sum of its
+ * metered lines (Railway's per-unit price times quantity).
+ */
+export function invoiceUsageDollars(inv: RailwayInvoice): number {
+  const flat = inv.items.filter(isFlat).reduce((t, x) => t + lineUsd(x), 0);
+  if (typeof inv.total === "number") return Math.max(0, inv.total / 100 - flat);
+  return inv.items.filter((x) => !isFlat(x)).reduce((t, x) => t + lineUsd(x), 0);
+}
+
+/** One dollar figure Railway reports for a run of days: a closed invoice, or the open period's current usage. */
+interface Billed {
+  /** The period's start instant (ISO, UTC). */
+  from: string;
+  /** Its end instant, exclusive. */
+  until: string;
+  usd: number;
+  /** Where the dollars of a period with no usage read go, and on which day (closed invoices only). */
+  bookOn: string | null;
+  source: "invoice" | "current";
+}
+
+/**
+ * The days Railway put a dollar figure on: each closed invoice's period [start, end), then each period's last
+ * current-usage figure for the days no invoice covers (the open period, and a period that has ended before its invoice
+ * posted: it keeps its last figure until the invoice replaces it).
+ */
+function billedPeriods(invoices: RailwayInvoice[], current: RailwayCurrent[], today: string): Billed[] {
+  const out: Billed[] = invoices
+    .filter(BILLED)
+    .filter((i) => i.periodEnd.slice(0, 10) <= today)
+    .map((i) => ({ from: instant(i.periodStart), until: instant(i.periodEnd), usd: invoiceUsageDollars(i), bookOn: i.periodEnd.slice(0, 10), source: "invoice" as const }));
+  const invoiced = out.reduce((m, b) => (b.until > m ? b.until : m), "");
+  const figures = [...current].filter((c) => typeof c.currentUsage === "number" && isDay(c.periodStart?.slice(0, 10)) && isDay(c.periodEnd?.slice(0, 10))).sort((a, b) => a.periodStart.localeCompare(b.periodStart));
+  for (const c of figures) {
+    const start = instant(c.periodStart);
+    const from = invoiced > start ? invoiced : start;
+    if (from >= instant(c.periodEnd)) continue;
+    out.push({ from, until: instant(c.periodEnd), usd: c.currentUsage!, bookOn: null, source: "current" });
+  }
+  return out;
+}
+
+/** A Railway time as a comparable ISO instant (UTC, milliseconds). */
+const instant = (t: string): string => new Date(t).toISOString();
+/** The instant a usage row starts: its query's start (`at`), or its day's UTC midnight. */
+const rowAt = (u: RailwayUsage): string => u.at ?? `${u.day}T00:00:00.000Z`;
+
+/**
+ * Usage and the invoices' flat lines -> facts for days in [from, to]. Each usage row's dollars are its share of what
+ * Railway billed for its period (billedPeriods), weighted at the per-unit rates; usage no Railway figure covers yet is
+ * booked at the rates. `usage` must hold every row of each period that overlaps [from, to] (rederiveDays: the derive
+ * loads them), or the shares are of part of a period.
+ */
+export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], invoices: RailwayInvoice[], current: RailwayCurrent[], o: Pick<RailwayOptions, "service" | "prices" | "invoice_items">, from: string, to: string, today: string): { facts: FactInput[]; unreadable: number; unpriced: string[]; estimated: number; unsplit: { period: string; usd: number }[] } {
   const b = new FactRows({ from, to });
   const unpriced = new Set<string>();
   const projectName = new Map(projects.map((p) => [p.id, p.name]));
   const serviceName = new Map(projects.flatMap((p) => p.services.map((s) => [s.id, s.name] as const)));
   const envName = new Map(projects.flatMap((p) => p.environments.map((e) => [e.id, e.name] as const)));
+  const weight = (u: RailwayUsage) => {
+    const def = MEASUREMENTS[u.measurement];
+    const q = typeof u.value === "number" && Number.isFinite(u.value) ? u.value : 0;
+    return def ? q * (o.prices[u.measurement] ?? def.price) : 0;
+  };
+  const periods = billedPeriods(invoices, current, today);
+  // A row belongs to the period holding the instant its query started: a day split at a period boundary goes to both.
+  const periodOf = (at: string) => periods.find((p) => at >= p.from && at < p.until) ?? null;
+  const weights = new Map<Billed, number>(periods.map((p) => [p, 0]));
+  for (const u of usage) {
+    const p = isDay(u.day) ? periodOf(rowAt(u)) : null;
+    if (p) weights.set(p, weights.get(p)! + weight(u));
+  }
+  let estimated = 0;
   b.each(usage, (u) => u.day, (u, day) => {
     const def = MEASUREMENTS[u.measurement];
     if (!def) {
@@ -243,28 +553,43 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     }
     const q = b.money.read(u.value);
     if (q == null || q === 0) return;
-    const price = o.prices[u.measurement] ?? def.price;
+    const p = periodOf(rowAt(u));
+    const w = p ? weights.get(p)! : 0;
+    const net = p && w > 0 ? (p.usd * weight(u)) / w : weight(u);
+    if (!(p && w > 0)) estimated += net;
     const path: ContributorRef[] = [
       { kind: "project", id: u.project_id, name: projectName.get(u.project_id) ?? `${u.project_id.slice(0, 8)} (deleted)` },
       { kind: "other", id: u.service_id ?? "no-service", name: u.service_id ? (serviceName.get(u.service_id) ?? `${u.service_id.slice(0, 8)} (deleted)`) : "(no service)" },
-      { kind: "other", id: u.environment_id ?? "no-environment", name: u.environment_id ? (envName.get(u.environment_id) ?? `${u.environment_id.slice(0, 8)} (deleted)`) : "(no environment)" },
+      u.environments === "all"
+        ? { kind: "other", id: "all-environments", name: "(all environments)" }
+        : { kind: "other", id: u.environment_id ?? "no-environment", name: u.environment_id ? (envName.get(u.environment_id) ?? `${u.environment_id.slice(0, 8)} (deleted)`) : "(no environment)" },
       { kind: "sku", id: u.measurement, name: def.name },
     ];
-    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: q * price, quantity: q, unit: def.unit }));
+    b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, quantity: q, unit: def.unit }));
   });
+  // A closed period with dollars but no usage read to split them by: the invoice's usage as one workspace line.
+  const unsplit: { period: string; usd: number }[] = [];
+  for (const p of periods) {
+    if (p.source !== "invoice" || p.usd === 0 || weights.get(p)! > 0 || !p.bookOn) continue;
+    unsplit.push({ period: `${p.from.slice(0, 10)}..${p.until.slice(0, 10)}`, usd: Math.round(p.usd * 100) / 100 });
+    const path: ContributorRef[] = [
+      { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
+      { kind: "sku", id: "usage-unsplit", name: "Usage (no usage read to split it)" },
+    ];
+    b.each([p], (x) => x.bookOn, (x, day) => b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: x.usd, basis: "invoice" })));
+  }
   // A prepayment pays a later invoice: a payment, not spend.
-  b.each(invoices.filter((i) => !i.spendCommitmentPrepayment), (i) => i.periodEnd?.slice(0, 10), (inv, day) => {
+  b.each(invoices.filter((i) => !i.spendCommitmentPrepayment && !/^(draft|void)$/i.test(i.status ?? "")), (i) => i.periodEnd?.slice(0, 10), (inv, day) => {
     for (const item of inv.items.filter(isFlat)) {
-      const net = (item.priceDollars ?? 0) * (item.quantity ?? 0);
       const name = o.invoice_items[item.productId] ?? item.productId;
       const path: ContributorRef[] = [
         { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
         { kind: "sku", id: item.productId, name },
       ];
-      b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net, basis: "invoice" }));
+      b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: lineUsd(item), basis: "invoice" }));
     }
   });
-  return { ...b.result(nonZeroNet), unpriced: [...unpriced].sort() };
+  return { ...b.result(nonZeroNet), unpriced: [...unpriced].sort(), estimated: Math.round(estimated * 100) / 100, unsplit };
 }
 
 /**
@@ -294,10 +619,13 @@ export function deriveRailway(records: RawRecord[], ctx: DeriveContext<RailwayOp
   const usage = bucketRows<RailwayUsage>(records, RAILWAY_KINDS.usage);
   const projects = payloads<RailwayProject>(records, RAILWAY_KINDS.project);
   const invoices = payloads<RailwayInvoice>(records, RAILWAY_KINDS.invoice);
-  const r = railwayFacts(usage, projects, invoices, ctx.options, ctx.window.from, ctx.window.to);
+  const current = payloads<RailwayCurrent>(records, RAILWAY_KINDS.current);
+  const r = railwayFacts(usage, projects, invoices, current, ctx.options, ctx.window.from, ctx.window.to, isoDay(ctx.now));
   if (r.unpriced.length) ctx.log({ event: "railway_unpriced", measurements: r.unpriced });
+  for (const u of r.unsplit) ctx.log({ event: "railway_invoice_unsplit", ...u, reason: "no usage was read for this period: its usage dollars are booked as one workspace line" });
+  if (r.estimated) ctx.log({ event: "railway_estimated", usd: r.estimated, reason: "usage on days no invoice or current-usage figure covers yet, booked at the published rates" });
   for (const c of invoiceChecks(usage, invoices, ctx.options.prices)) ctx.log({ event: "railway_invoice_check", ...c });
-  return derived(ctx, "railway_derived", r, { usage_rows: usage.length, projects: distinct(r.facts, 0) });
+  return derived(ctx, "railway_derived", r, { usage_rows: usage.length, projects: distinct(r.facts, 0), estimated: r.estimated });
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */
@@ -309,10 +637,11 @@ const optionsSchema = object({
   prices: record(number({ min: 0 })),
   invoice_items: record(string()),
   daily_days: number({ default: 7, min: 1, max: 60 }),
+  backfill_months_per_run: number({ default: 6, min: 1, max: 36 }),
   auth: object({ token_env: envName("RAILWAY_USAGE_TOKEN") }),
 });
 
-/** Railway: resource usage per project, service and environment, priced at the published rates (public GraphQL API). */
+/** Railway: resource usage per project, service and environment, in the dollars Railway bills (public GraphQL API). */
 export const railway: Connector<RailwayOptions> = {
   describe: {
     type: "railway",
@@ -336,7 +665,13 @@ export const railway: Connector<RailwayOptions> = {
     // https://docs.railway.com/reference/public-api : usage by date range, no documented history limit.
     history: historyCap("Railway documents no history limit for usage"),
     // Usage is metered by the minute; a UTC day is final the day after.
-    lookback: { days: 2 },
+    // A day is marked read only once it has settled (fetch: covered), and never changes after: read from the day after.
+    lookback: { days: 0, fromNext: true },
+    // An invoice posts when its period (a month) ends: the derive re-books the last 40 days from the raw store, so the
+    // closed period's days take the invoice's dollars, and loads 40 days before them, so each period it books is whole.
+    rederiveDays: 40,
+    // Dollars from invoices and current usage (2): rebuild the stored history once, from the raw store.
+    deriveVersion: 2,
     onePerType: true,
   },
   options: optionsSchema as Connector<RailwayOptions>["options"],

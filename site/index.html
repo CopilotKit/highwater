@@ -226,13 +226,78 @@ LLM subscription            <span class="s">     $600</span>     0%
 Excluded <span class="c">(admins only)</span>           $950</pre>
                 </div>
             </div>
-            <div class="demo-panel fade-in" style="transition-delay: 0.08s">
+            <div class="demo-panel chart-panel ac-panel fade-in" style="transition-delay: 0.08s">
                 <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> accrued vs cash</div>
                 <div class="demo-body">
-                    <p><b>Accrued</b> is what was used, on the day it was used. <b>Cash</b> is what was paid, on the day the charge or invoice posted.<br /><br />
-                    They differ mostly by billing lag: a vendor that bills a month in arrears shows up in Cash weeks later, and prepaid credits show up in Cash when they are topped up, not when they are spent.<br /><br />
-                    Both views share one chart scale, so you can compare them by eye. Hover any bar for its total and the services in it.</p>
+                    <svg viewBox="0 0 400 322" role="img" aria-labelledby="ac-title ac-desc">
+                        <title id="ac-title">The same month of spend, seen as Accrued and as Cash</title>
+                        <desc id="ac-desc">Two bar charts over the 30 days of November on one dollar scale. Accrued: about 90 dollars every day, 2,700 dollars for the month, as services are used. Cash: nothing on most days, then 1,000 dollars on November 2 for a prepaid credit top-up and 1,860 dollars on November 14 for October's invoice, billed a month in arrears.</desc>
+                        <g class="axis">
+                            <path d="M40 138H400" stroke="#33334a" />
+                            <text x="32" y="142" text-anchor="end">$0</text>
+                            <path d="M40 86H400" stroke="#222233" />
+                            <text x="32" y="90" text-anchor="end">$1K</text>
+                            <path d="M40 34H400" stroke="#222233" />
+                            <text x="32" y="38" text-anchor="end">$2K</text>
+                            <path d="M40 298H400" stroke="#33334a" />
+                            <text x="32" y="302" text-anchor="end">$0</text>
+                            <path d="M40 246H400" stroke="#222233" />
+                            <text x="32" y="250" text-anchor="end">$1K</text>
+                            <path d="M40 194H400" stroke="#222233" />
+                            <text x="32" y="198" text-anchor="end">$2K</text>
+                        </g>
+                        <text class="ttl" x="0" y="14">Accrued</text>
+                        <text class="note" x="400" y="14" text-anchor="end">$2,700 in Nov</text>
+                        <text class="ttl" x="0" y="174">Cash</text>
+                        <text class="note" x="400" y="174" text-anchor="end">$2,860 in Nov</text>
+                        <g class="bars">
+                            <path d="M41.9 138V135.7Q41.9 133.4 44.2 133.4H47.6Q49.9 133.4 49.9 135.7V138Z" />
+                            <path d="M53.8 138V135.6Q53.8 133.2 56.2 133.2H59.4Q61.8 133.2 61.8 135.6V138Z" />
+                            <path d="M65.7 138V135.8Q65.7 133.5 67.9 133.5H71.4Q73.7 133.5 73.7 135.8V138Z" />
+                            <path d="M77.5 138V135.5Q77.5 133.1 80 133.1H83.1Q85.5 133.1 85.5 135.5V138Z" />
+                            <path d="M89.4 138V135.7Q89.4 133.3 91.7 133.3H95.1Q97.4 133.3 97.4 135.7V138Z" />
+                            <path d="M101.3 138V135.7Q101.3 133.4 103.6 133.4H107Q109.3 133.4 109.3 135.7V138Z" />
+                            <path d="M113.1 138V135.7Q113.1 133.5 115.4 133.5H118.9Q121.1 133.5 121.1 135.7V138Z" />
+                            <path d="M125 138V135.6Q125 133.2 127.4 133.2H130.6Q133 133.2 133 135.6V138Z" />
+                            <path d="M136.9 138V135.6Q136.9 133.3 139.2 133.3H142.5Q144.9 133.3 144.9 135.6V138Z" />
+                            <path d="M148.7 138V135.7Q148.7 133.4 151 133.4H154.4Q156.7 133.4 156.7 135.7V138Z" />
+                            <path d="M160.6 138V135.6Q160.6 133.1 163 133.1H166.2Q168.6 133.1 168.6 135.6V138Z" />
+                            <path d="M172.5 138V135.8Q172.5 133.5 174.7 133.5H178.2Q180.5 133.5 180.5 135.8V138Z" />
+                            <path d="M184.3 138V135.7Q184.3 133.3 186.7 133.3H190Q192.3 133.3 192.3 135.7V138Z" />
+                            <path d="M196.2 138V135.6Q196.2 133.2 198.6 133.2H201.8Q204.2 133.2 204.2 135.6V138Z" />
+                            <path d="M208.1 138V135.7Q208.1 133.4 210.4 133.4H213.8Q216.1 133.4 216.1 135.7V138Z" />
+                            <path d="M219.9 138V135.7Q219.9 133.4 222.2 133.4H225.6Q227.9 133.4 227.9 135.7V138Z" />
+                            <path d="M231.8 138V135.6Q231.8 133.2 234.2 133.2H237.4Q239.8 133.2 239.8 135.6V138Z" />
+                            <path d="M243.7 138V135.7Q243.7 133.3 246 133.3H249.3Q251.7 133.3 251.7 135.7V138Z" />
+                            <path d="M255.5 138V135.7Q255.5 133.5 257.8 133.5H261.3Q263.5 133.5 263.5 135.7V138Z" />
+                            <path d="M267.4 138V135.6Q267.4 133.3 269.8 133.3H273Q275.4 133.3 275.4 135.6V138Z" />
+                            <path d="M279.3 138V135.5Q279.3 133.1 281.7 133.1H284.8Q287.3 133.1 287.3 135.5V138Z" />
+                            <path d="M291.1 138V135.7Q291.1 133.4 293.4 133.4H296.8Q299.1 133.4 299.1 135.7V138Z" />
+                            <path d="M303 138V135.8Q303 133.5 305.2 133.5H308.8Q311 133.5 311 135.8V138Z" />
+                            <path d="M314.9 138V135.6Q314.9 133.2 317.3 133.2H320.5Q322.9 133.2 322.9 135.6V138Z" />
+                            <path d="M326.7 138V135.7Q326.7 133.3 329.1 133.3H332.4Q334.7 133.3 334.7 135.7V138Z" />
+                            <path d="M338.6 138V135.7Q338.6 133.4 340.9 133.4H344.3Q346.6 133.4 346.6 135.7V138Z" />
+                            <path d="M350.5 138V135.6Q350.5 133.1 352.9 133.1H356Q358.5 133.1 358.5 135.6V138Z" />
+                            <path d="M362.3 138V135.7Q362.3 133.5 364.6 133.5H368.1Q370.3 133.5 370.3 135.7V138Z" />
+                            <path d="M374.2 138V135.6Q374.2 133.3 376.6 133.3H379.8Q382.2 133.3 382.2 135.6V138Z" />
+                            <path d="M386.1 138V135.7Q386.1 133.4 388.4 133.4H391.8Q394.1 133.4 394.1 135.7V138Z" />
+                        </g>
+                        <g class="bars">
+                            <path d="M53.8 298V249Q53.8 246 56.8 246H58.8Q61.8 246 61.8 249V298Z"><title>Nov 2: $1,000</title></path>
+                            <path d="M196.2 298V204.3Q196.2 201.3 199.2 201.3H201.2Q204.2 201.3 204.2 204.3V298Z"><title>Nov 14: $1,860</title></path>
+                        </g>
+                        <text class="note" x="223.9" y="122" text-anchor="middle">about $90 every day, as it is used</text>
+                        <text class="note hi" x="65.8" y="258">credit top-up</text>
+                        <text class="note" x="65.8" y="274">paid up front</text>
+                        <text class="note hi" x="208.2" y="213.3">invoice for October</text>
+                        <text class="note" x="208.2" y="229.3">billed a month late</text>
+                        <text class="note" x="295.1" y="288" text-anchor="middle">most days: nothing paid</text>
+                        <text class="note" x="45.9" y="318" text-anchor="middle">Nov 1</text>
+                        <text class="note" x="212.1" y="318" text-anchor="middle">Nov 15</text>
+                        <text class="note" x="400" y="318" text-anchor="end">Nov 30</text>
+                    </svg>
                 </div>
+                <p class="chart-cap"><b>Accrued</b> is spend on the day it was used; <b>Cash</b>, on the day it was paid.</p>
             </div>
         </div>
         <div class="feature-grid" style="margin-top: 2rem">

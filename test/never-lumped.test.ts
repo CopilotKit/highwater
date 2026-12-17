@@ -6,6 +6,7 @@ import { toPlanFacts, type DepotOptions } from "../src/connectors/depot/index.ts
 import { neonFacts, type NeonUsage } from "../src/connectors/neon/index.ts";
 import { expoFacts, type ExpoPeriod } from "../src/connectors/expo/index.ts";
 import { cloudflareFacts, type CloudflareInvoice, type CloudflareSubscription } from "../src/connectors/cloudflare/index.ts";
+import { vercelFacts, type VercelCharge } from "../src/connectors/vercel/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
 import { fixture } from "./helpers.ts";
 
@@ -185,5 +186,38 @@ describe("cloudflare: an invoice that pays a subscription's period", () => {
         const first = r.facts.filter((f) => f.path[0].id === "z-a");
         assert.equal(total(first), 21.8);
         assert.deepEqual([[...byDay(first).keys()].sort()[0], [...byDay(first).keys()].sort().at(-1)], ["2026-11-21", "2026-12-18"]);
+    });
+});
+
+describe("vercel: a FOCUS charge whose charge period is longer than a day", () => {
+    // A FOCUS v1.3 row (billing/charges JSONL) for a recurring charge: its ChargePeriodStart and ChargePeriodEnd span the
+    // billing period (Pacific midnights, 08:00 UTC), where a usage row spans one day.
+    const seats: VercelCharge & { ChargePeriodEnd: string } = {
+        BilledCost: 60,
+        EffectiveCost: 60,
+        BillingCurrency: "USD",
+        BillingPeriodStart: "2026-11-02T08:00:00.000Z",
+        ChargePeriodStart: "2026-11-02T08:00:00.000Z",
+        ChargePeriodEnd: "2026-12-02T08:00:00.000Z",
+        ChargeCategory: "Purchase",
+        ServiceName: "Pro Seats",
+        x_ServiceCategory: "Subscription Licenses",
+        SkuId: "sku_pro_seats",
+        ConsumedQuantity: 3,
+        ConsumedUnit: "Seats",
+        Tags: {},
+    };
+    const day: VercelCharge & { ChargePeriodEnd: string } = { ...seats, BilledCost: 2, EffectiveCost: 2, ChargePeriodStart: "2026-11-05T08:00:00.000Z", ChargePeriodEnd: "2026-11-06T08:00:00.000Z", ServiceName: "Fluid Active CPU", x_ServiceCategory: "Vercel Functions", SkuId: "sku_cpu", ConsumedQuantity: 4, ConsumedUnit: "Hours", Tags: { ProjectId: "prj_web", ProjectName: "website" } };
+
+    it("is spread over the days of its charge period, not booked on its first", () => {
+        const r = vercelFacts([seats, day], "vercel", "2026-11-01", "2026-12-31");
+        assert.equal(total(r.facts), 62);
+        const s = r.facts.filter((f) => f.path[2].id === "sku_pro_seats");
+        assert.equal(total(s), 60);
+        assert.equal(byDay(s).size, 30);
+        assert.ok(biggestDay(s) < 0.05, `one day holds ${Math.round(biggestDay(s) * 100)}% of the charge`);
+        assert.ok(Math.abs(s.reduce((t, f) => t + (f.quantity ?? 0), 0) - 3) < 1e-9);
+        // A one-day row stays on its day.
+        assert.deepEqual(r.facts.filter((f) => f.path[2].id === "sku_cpu").map((f) => [f.date, f.net]), [["2026-11-05", 2]]);
     });
 });

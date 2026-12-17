@@ -17,7 +17,8 @@ import { historyCap } from "../history.ts";
  * Line items: project ("Team" for rows with no project: seats, plan, add-ons) > product category (Vercel Functions,
  * Vercel Delivery Network, Build & Deploy, Subscription Licenses...) > product (Fluid Active CPU, Fast Data Transfer,
  * Build CPU Minutes, v0 Seats...). Net = BilledCost (what the invoice charges after commitment credits); list =
- * EffectiveCost (before them). Region is kept in the raw rows, not in the line items.
+ * EffectiveCost (before them). Region is kept in the raw rows, not in the line items. A row whose charge period is longer
+ * than a day (a recurring charge) is spread over the period's days (focusFacts).
  */
 const SOURCE = "vercel";
 const DEFAULT_SERVICE = "vercel";
@@ -48,6 +49,7 @@ export interface VercelCharge extends FocusRow {
 
 const KEEP: readonly (keyof VercelCharge)[] = [
   "ChargePeriodStart",
+  "ChargePeriodEnd",
   "BillingPeriodStart",
   "ChargeCategory",
   "PricingCategory",
@@ -166,6 +168,9 @@ export const vercel: Connector<VercelOptions> = {
     history: historyCap("Vercel documents no history limit for billing charges"),
     // Usage for a day can still land a day or two later.
     lookback: { days: 3 },
+    // A charge whose period is longer than a day (a month of seats) is stored on its first day and spread over its days:
+    // every derive rebooks the last month and a day from the raw store.
+    rederiveDays: 32,
     onePerType: true,
   },
   options: optionsSchema as Connector<VercelOptions>["options"],

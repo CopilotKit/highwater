@@ -247,3 +247,19 @@ describe("elevenlabs: the period's overage so far, read once a day", () => {
         assert.deepEqual(r.facts.map((f) => [f.date, f.net]).sort(), [["2026-12-11", 1.5], ["2026-12-12", 1.5]]);
     });
 });
+
+describe("cloudflare: a first charge read after its subscription renewed", () => {
+    // GET /accounts/{id}/subscriptions as read in January: current_period_start has moved on to Jan 19 (renewals on
+    // the 19th). The first (prorated) charge was Nov 21, five seconds before the subscription's created_date.
+    const sub: CloudflareSubscription = { id: "s-b", zone: { id: "z-b", name: "b.test" }, rate_plan: { id: "pro", public_name: "Pro" }, frequency: "monthly", price: 25, created_date: "2026-11-21T17:25:01Z", current_period_start: "2027-01-19T00:00:00Z" };
+    const first: CloudflareInvoice = { id: "in-first", occurred_at: "2026-11-21T17:24:56Z", amount: 21.8, currency: "usd" };
+
+    it("is spread to the renewal it ran to (Dec 19), whatever the current period is", () => {
+        const r = cloudflareFacts([first], [sub], [], { service: "cloudflare", match_seconds: 120 }, "2026-11-01", "2027-02-28");
+        const days = [...byDay(r.facts).keys()].sort();
+        assert.equal(days[0], "2026-11-21");
+        assert.equal(days.at(-1), "2026-12-18");
+        assert.equal(total(r.facts), 21.8);
+    });
+});
+

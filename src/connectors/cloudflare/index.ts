@@ -143,15 +143,23 @@ function renewalEnd(s: CloudflareSubscription, at: string): string | null {
   return n ? monthsOn(at, n) : null;
 }
 
-/** The end of the period a first (prorated) charge at `at` pays for: the subscription's next renewal after it. */
+/**
+ * The end of the period a first (prorated) charge at `at` pays for: the subscription's first renewal after the charge.
+ * The renewals fall on one series, every period from any one of them: the current period's start is one, so the series
+ * is found from it in either direction (it moves on at each renewal; the renewal after `at` does not). With no current
+ * period, one period from the charge.
+ */
 function firstChargeEnd(s: CloudflareSubscription, at: string): string | null {
   const n = PERIOD_MONTHS[s.frequency ?? ""];
   if (!n) return null;
   const start = s.current_period_start && Number.isFinite(Date.parse(s.current_period_start)) ? new Date(s.current_period_start).toISOString() : null;
   if (!start) return monthsOn(at, n);
-  let end = start;
-  for (let i = 1; end <= at && i <= 1_000; i++) end = monthsOn(start, n * i);
-  return end > at ? end : monthsOn(at, n);
+  // The first renewal of the series after `at`: step back from the current start while the one before is after `at`,
+  // or on while it is not after `at`. Each step is from the current start itself, so its day of the month is kept.
+  let i = 0;
+  while (i > -1_000 && monthsOn(start, n * (i - 1)) > at) i--;
+  while (i < 1_000 && monthsOn(start, n * i) <= at) i++;
+  return monthsOn(start, n * i);
 }
 
 /**

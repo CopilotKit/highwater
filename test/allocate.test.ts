@@ -214,10 +214,14 @@ describe("every other connector that books provider totals adds up to them, to t
     it("cloudflare: renewals, first charges and other charges, over every period they pay", () => {
         const r = rng(9);
         for (let i = 0; i < 40; i++) {
+            const s3Freq = r() < 0.5 ? "monthly" : "yearly";
+            // The current period as read: the first one, or one or more renewals later (it moves on at each renewal).
+            const later = s3Freq === "monthly" ? ["2026-11-19T00:00:00Z", "2026-12-19T00:00:00Z", "2027-03-19T00:00:00Z"] : ["2026-11-19T00:00:00Z", "2027-11-19T00:00:00Z", "2028-11-19T00:00:00Z"];
+            const s3Start = later[Math.floor(r() * 3)];
             const subs: CloudflareSubscription[] = [
                 { id: "s1", zone: { id: "z1", name: "a.test" }, rate_plan: { id: "pro" }, frequency: "monthly", price: 25, created_date: "2026-01-02T10:00:00Z", current_period_start: "2026-11-19T00:00:00Z" },
                 { id: "s2", zone: { id: "z2", name: "b.test" }, rate_plan: { id: "acm" }, frequency: "monthly", price: 10, created_date: "2026-01-02T10:00:00Z", current_period_start: "2026-11-19T00:00:00Z" },
-                { id: "s3", zone: { id: "z3", name: "c.test" }, rate_plan: { id: "biz" }, frequency: r() < 0.5 ? "monthly" : "yearly", price: 200, created_date: "2026-11-21T17:25:01Z", current_period_start: "2026-11-19T00:00:00Z" },
+                { id: "s3", zone: { id: "z3", name: "c.test" }, rate_plan: { id: "biz" }, frequency: s3Freq, price: 200, created_date: "2026-11-21T17:25:01Z", current_period_start: s3Start },
             ];
             const amt = () => 1 + Math.round(r() * 50_000) / 100;
             const invoices: CloudflareInvoice[] = [
@@ -228,6 +232,9 @@ describe("every other connector that books provider totals adds up to them, to t
             const out = cloudflareFacts(invoices, subs, [], { service: "cloudflare", match_seconds: 120 }, "2026-11-01", "2027-12-31");
             assert.equal(sum(out.facts.map((f) => cents(f.net))), sum(invoices.map((x) => cents(Number(x.amount)))), `run ${i}`);
             for (const z of ["z1", "z2", "z3"]) notLumped(out.facts.filter((f) => f.path[0].id === z), `${z} run ${i}`);
+            // The first charge runs to the first renewal after it (Dec 19, or Nov 19 a year on), whichever period is current.
+            const z3 = out.facts.filter((f) => f.path[0].id === "z3").map((f) => f.date).sort();
+            assert.equal(z3.at(-1), s3Freq === "monthly" ? "2026-12-18" : "2027-11-18", `z3 run ${i} (current period from ${s3Start})`);
         }
     });
 

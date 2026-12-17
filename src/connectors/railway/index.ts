@@ -33,10 +33,17 @@ import { historyCap } from "../history.ts";
  */
 const SOURCE = "railway";
 /**
- * Project usage queries in flight at once. Railway refuses more than 16 usage queries at once per client ("Too many
- * usage queries are running at once"), and a query that failed seems to keep counting for a while: stay well under.
+ * Project usage queries in flight at once, for one day. Railway refuses more than 16 usage queries at once per client
+ * ("Too many usage queries are running at once"), and a query that failed seems to keep counting for a while: stay
+ * well under.
  */
 export const RAILWAY_USAGE_CONCURRENCY = 4;
+/**
+ * Project usage queries in flight at once, for a span of more than a day (a month, a billing period). Measured on
+ * Railway: such queries (3 to 11 s each) were all answered one at a time, and refused as "16 concurrent" as soon as
+ * two, three or four ran together; Railway seems to count one per part of the span.
+ */
+export const RAILWAY_LONG_SPAN_CONCURRENCY = 1;
 const DEFAULT_SERVICE = "railway";
 const PATH = "/graphql/v2";
 const WORKSPACE = { id: "workspace", name: "Workspace (plan and commitment)" };
@@ -406,7 +413,7 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
     const live = active.filter((x) => known.has(x));
     const perProject = new Map<string, RailwayUsage[]>();
     const gaps: ReadGap[] = [];
-    await eachLimited(live, RAILWAY_USAGE_CONCURRENCY, async (p) => {
+    await eachLimited(live, days === 1 ? RAILWAY_USAGE_CONCURRENCY : RAILWAY_LONG_SPAN_CONCURRENCY, async (p) => {
       if (st.stopped) {
         gaps.push(stoppedGap(span, `project ${names.get(p) ?? p} (rate limited)`));
         return;

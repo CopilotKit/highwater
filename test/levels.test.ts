@@ -64,10 +64,33 @@ describe("evaluate: spikes (keys only)", () => {
 });
 
 describe("evaluate: balances", () => {
-  it("CRITICAL under $150 even with no spend data", () => {
+  it("a low balance with a tiny burn and years left is OK, not CRITICAL", () => {
+    // $99.44 at about $0.105/day: about 950 days left. Under the $150 floor, but nowhere near empty.
+    const e = evaluate(watch({ kind: "balance", remainingUsd: 99.44, spend24hUsd: 0.09, spend7dUsd: 0.7322 }), NOW);
+    assert.ok(e.hoursLeft != null && e.hoursLeft / 24 > 900, `days left ${e.hoursLeft! / 24}`);
+    assert.equal(e.level, Level.OK);
+    assert.ok(!e.reasons.some((r) => r.text.includes("balance under")), JSON.stringify(e.reasons));
+  });
+  it("with spend known, a low balance follows the runway day thresholds", () => {
+    // $50 at $30/day: 40 h left (< 48 h) -> URGENT.
+    assert.equal(evaluate(watch({ kind: "balance", remainingUsd: 50, spend24hUsd: 30, spend7dUsd: 210 }), NOW).level, Level.URGENT);
+    // $5 at $30/day: 4 h left (< 12 h) -> CRITICAL.
+    assert.equal(evaluate(watch({ kind: "balance", remainingUsd: 5, spend24hUsd: 30, spend7dUsd: 210 }), NOW).level, Level.CRITICAL);
+    // $100 at $30/day: 80 h left (< 7 days) -> WARN.
+    assert.equal(evaluate(watch({ kind: "balance", remainingUsd: 100, spend24hUsd: 30, spend7dUsd: 210 }), NOW).level, Level.WARN);
+  });
+  it("with spend unknown, a balance under the floor is WARN at most", () => {
     const e = evaluate(watch({ kind: "balance", remainingUsd: 108 }), NOW);
-    assert.equal(e.level, Level.CRITICAL);
+    assert.equal(e.level, Level.WARN);
     assert.equal(e.pctUsed, null);
+    assert.ok(e.reasons.some((r) => r.text.includes("balance under $150")), JSON.stringify(e.reasons));
+  });
+  it("with zero spend history, a balance under the floor is WARN at most", () => {
+    assert.equal(evaluate(watch({ kind: "balance", remainingUsd: 20, spend24hUsd: 0, spend7dUsd: 0 }), NOW).level, Level.WARN);
+  });
+  it("a balance at or below $0 is CRITICAL", () => {
+    assert.equal(evaluate(watch({ kind: "balance", remainingUsd: 0 }), NOW).level, Level.CRITICAL);
+    assert.equal(evaluate(watch({ kind: "balance", remainingUsd: -3, spend24hUsd: 0.1, spend7dUsd: 0.7 }), NOW).level, Level.CRITICAL);
   });
   it("no percent rule for balances", () => {
     assert.equal(evaluate(watch({ kind: "balance", remainingUsd: 5000, spend24hUsd: 10, spend7dUsd: 70 }), NOW).level, Level.OK);

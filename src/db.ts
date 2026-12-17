@@ -696,8 +696,9 @@ export async function startRun(db: Db, connector: string, at: Date): Promise<num
   return r.rows[0].id;
 }
 
-export async function finishRun(db: Db, id: number, ok: boolean, rows: number, unparsed: number, newestDay: string | null, error: string | null): Promise<void> {
-  await db.query("update collector_run set finished_at = now(), ok = $2, rows = $3, unparsed = $4, newest_day = $5, error = $6 where id = $1", [id, ok, rows, unparsed, newestDay, error]);
+/** `gaps`: the parts of a good read that failed (FetchOutput.gaps, as gapText writes them), else null. */
+export async function finishRun(db: Db, id: number, ok: boolean, rows: number, unparsed: number, newestDay: string | null, error: string | null, gaps: string | null = null): Promise<void> {
+  await db.query("update collector_run set finished_at = now(), ok = $2, rows = $3, unparsed = $4, newest_day = $5, error = $6, gaps = $7 where id = $1", [id, ok, rows, unparsed, newestDay, error, gaps]);
 }
 
 export interface RunInfo {
@@ -707,19 +708,22 @@ export interface RunInfo {
   lastError: string | null;
   newestDay: string | null;
   unparsed: number;
+  /** The gaps of the last good read (finishRun), or null. */
+  gaps?: string | null;
 }
 
 export async function lastRuns(db: Db): Promise<Map<string, RunInfo>> {
-  const r = await db.query<{ connector: string; last_ok: Date | null; last_attempt: Date | null; last_error: string | null; newest_day: string | null; unparsed: number }>(
+  const r = await db.query<{ connector: string; last_ok: Date | null; last_attempt: Date | null; last_error: string | null; newest_day: string | null; unparsed: number; gaps: string | null }>(
     `select connector,
        max(started_at) filter (where ok) as last_ok,
        max(started_at) as last_attempt,
        (array_agg(error order by started_at desc))[1] as last_error,
        max(newest_day) as newest_day,
-       (array_agg(unparsed order by started_at desc) filter (where ok))[1] as unparsed
+       (array_agg(unparsed order by started_at desc) filter (where ok))[1] as unparsed,
+       (array_agg(gaps order by started_at desc) filter (where ok))[1] as gaps
      from collector_run group by connector`,
   );
-  return new Map(r.rows.map((x) => [x.connector, { connector: x.connector, lastOkAt: x.last_ok, lastAttemptAt: x.last_attempt, lastError: x.last_error, newestDay: x.newest_day, unparsed: x.unparsed ?? 0 }]));
+  return new Map(r.rows.map((x) => [x.connector, { connector: x.connector, lastOkAt: x.last_ok, lastAttemptAt: x.last_attempt, lastError: x.last_error, newestDay: x.newest_day, unparsed: x.unparsed ?? 0, gaps: x.gaps ?? null }]));
 }
 
 /** One fact row with its contributor chain, as the checks need it. */

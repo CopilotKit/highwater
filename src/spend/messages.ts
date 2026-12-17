@@ -384,7 +384,7 @@ export function formatDigest(d: DigestInput): string {
     if (!k.enabled) return `${k.id} off`;
     const r = d.runs.get(k.id);
     if (!r?.lastOkAt) return `${k.id} never read${r?.lastError ? ` (${r.lastError})` : ""}`;
-    return `${k.id} ok ${fmtLocal(r.lastOkAt, config.org.time_zone)}${r.newestDay ? `, newest day ${fmtDay(r.newestDay)}` : ""}`;
+    return `${k.id} ok ${fmtLocal(r.lastOkAt, config.org.time_zone)}${r.newestDay ? `, newest day ${fmtDay(r.newestDay)}` : ""}${r.gaps ? ` (gaps: ${r.gaps})` : ""}`;
   });
   lines.push(`Sources: ${src.join("; ")}`);
   const unparsed = [...d.runs.values()].reduce((s, r) => s + (r.unparsed ?? 0), 0);

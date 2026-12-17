@@ -33,6 +33,7 @@ import { localDays } from "../local-day.ts";
 import { KvState, pgKv } from "../state.ts";
 import { addDays, DAY_MS, HOUR_MS, isoDay, localParts, reachedLocal } from "../time.ts";
 import { Level, LEVEL_NAMES, type FetchLike } from "../types.ts";
+import type { ReadGap } from "../connectors/types.ts";
 import { loadAlerts, markNoticed, markSent, recordAction, saveAlert, setNotionPageId } from "./alert-store.ts";
 import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type AlertRow, type PlannedAlert } from "./alerts.ts";
 import type { Scope } from "./checks.ts";
@@ -80,6 +81,18 @@ export interface SourceResult {
   revised?: number;
   /** The source's first good read: nothing of it was in the raw store before this run. */
   firstRead?: boolean;
+  /** Parts of a good read that failed (FetchOutput.gaps): read again next run. */
+  gaps?: number;
+}
+
+/** Gaps shown at most, in collector_run.gaps (the digest and the dashboard show it); the rest are counted. */
+const GAPS_SHOWN = 3;
+
+/** A read's gaps as one line: "<what> <from>..<to>: <error>", joined by "; ", at most GAPS_SHOWN, then "+N more". */
+export function gapText(gaps: ReadGap[]): string | null {
+  if (!gaps.length) return null;
+  const shown = gaps.slice(0, GAPS_SHOWN).map((g) => `${g.what} ${g.from}..${g.to}: ${g.error}`);
+  return [...shown, ...(gaps.length > GAPS_SHOWN ? [`+${gaps.length - GAPS_SHOWN} more`] : [])].join("; ");
 }
 
 export interface CollectSummary {
@@ -153,27 +166,39 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     // The days stored by this read so far: a read that fails after some chunks still derives them.
     let stored: { from: string; to: string } | null = null;
     let unreadable = 0;
+    // Parts of the read that failed while the rest was read (FetchOutput.gaps). From the first gap's day on, no day is
+    // marked covered, so the next run reads those days again; the records read are stored all the same.
+    const gaps: ReadGap[] = [];
+    let gapFrom: string | null = null;
     try {
       for (const range of chunks) {
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
         const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache });
-        const covered = f.covered && f.covered.from < range.from ? { from: f.covered.from, to: range.to } : range;
-        // Rows the vendor sent that could not be stored: nothing stored for those days is removed.
-        await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable ? [] : f.complete, covered, mode: plan.mode }, o.log);
+        const read = f.covered && f.covered.from < range.from ? { from: f.covered.from, to: range.to } : range;
+        for (const g of f.gaps ?? []) {
+          gaps.push(g);
+          if (gapFrom == null || g.from < gapFrom) gapFrom = g.from;
+        }
+        const covered = gapFrom == null || gapFrom > read.to ? read : gapFrom > read.from ? { from: read.from, to: addDays(gapFrom, -1) } : null;
+        // Rows the vendor sent that could not be stored, or a gap: nothing stored for those days is removed.
+        await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable || gaps.length ? [] : f.complete, covered, mode: plan.mode }, o.log);
         unreadable += f.unreadable;
-        if (covered.from < from) from = covered.from;
+        if (read.from < from) from = read.from;
         stored = { from, to: range.to };
       }
-      const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
-      await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null);
-      o.log({ event: "source_read", connector: k.id, mode: plan.mode, from, to: today, ranges: plan.ranges.length, backfill: plan.mode !== "incremental", ...d.facts_written, held: d.held, held_removed: d.held_removed, paymentEvents: d.paymentEvents, cards: d.cards, unparsed: d.unparsed, unreadable: d.unreadable, duration_ms: Date.now() - started });
-      out.push({ connector: k.id, state: "ok", facts: d.facts, revised: d.facts_written.revised, ...(coverage.length ? {} : { firstRead: true }) });
+      // A gap leaves the facts of its days short: like unreadable rows, it keeps the derive from removing stored facts.
+      const d = await deriveAndStore(o, k, { from, to: today }, unreadable + gaps.length);
+      const gapLine = gapText(gaps);
+      await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null, gapLine);
+      if (gapLine) o.log({ event: "source_read_gaps", connector: k.id, gaps: gaps.length, from: gapFrom, detail: gapLine, reason: "parts of the read failed; the rest is stored, and the next run reads from the first gap again" });
+      o.log({ event: "source_read", connector: k.id, mode: plan.mode, from, to: today, ranges: plan.ranges.length, backfill: plan.mode !== "incremental", ...d.facts_written, held: d.held, held_removed: d.held_removed, paymentEvents: d.paymentEvents, cards: d.cards, unparsed: d.unparsed, unreadable: d.unreadable, ...(gaps.length ? { gaps: gaps.length } : {}), duration_ms: Date.now() - started });
+      out.push({ connector: k.id, state: "ok", facts: d.facts, revised: d.facts_written.revised, ...(coverage.length ? {} : { firstRead: true }), ...(gaps.length ? { gaps: gaps.length } : {}) });
     } catch (e) {
       const err = safeError(e);
       // Chunks already stored are derived now, so their facts are there; the next run reads on from their high-water mark.
       if (stored) {
         try {
-          const d = await deriveAndStore(o, k, stored, unreadable);
+          const d = await deriveAndStore(o, k, stored, unreadable + gaps.length);
           o.log({ event: "source_read_partial", connector: k.id, mode: plan.mode, from: stored.from, to: stored.to, ...d.facts_written, reason: "the read failed after these days were stored; the next run reads on from them" });
         } catch (de) {
           o.log({ event: "source_partial_derive_failed", connector: k.id, from: stored.from, to: stored.to, ...errorFields(de) });

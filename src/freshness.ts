@@ -16,6 +16,8 @@ export interface SourceFreshness {
   newestDay: string | null;
   lastAttemptAt: Date | null;
   lastError: string | null;
+  /** The parts of the last good read that failed (collector_run.gaps), or null. */
+  gaps: string | null;
 }
 
 /**
@@ -39,6 +41,7 @@ export function sourceFreshness(config: SpendConfig, runs: Map<string, RunInfo>,
         newestDay: r?.newestDay ?? null,
         lastAttemptAt: r?.lastAttemptAt ?? null,
         lastError: r?.lastError ?? null,
+        gaps: r?.gaps ?? null,
       };
     });
 }

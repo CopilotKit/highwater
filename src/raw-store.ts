@@ -35,7 +35,8 @@ export interface RawRead {
   records: RawRecord[];
   /** Dated kinds read completely for `covered`: stored records of these kinds there that the read lacks are removed. */
   complete: string[];
-  covered: DayRange;
+  /** null: the read covered no day completely (its first span had a gap): records are stored, no coverage recorded. */
+  covered: DayRange | null;
   /** Why it was read: initial, incremental, backfill, refetch. */
   mode: string;
 }
@@ -64,12 +65,14 @@ export async function writeRaw(db: Db, connector: string, read: RawRead, log: Db
       res.inserted = up.inserted;
       res.changed = up.changed;
       res.unchanged = up.unchanged;
+      const covered = read.covered;
+      if (!covered) return;
       for (const kind of read.complete) {
         const keys = rows.filter((x) => x.kind === kind).map((x) => x.key);
-        const d = await c.query("delete from raw_record where connector = $1 and kind = $2 and day between $3 and $4 and key <> all($5::text[])", [connector, kind, read.covered.from, read.covered.to, keys]);
+        const d = await c.query("delete from raw_record where connector = $1 and kind = $2 and day between $3 and $4 and key <> all($5::text[])", [connector, kind, covered.from, covered.to, keys]);
         res.removed += d.rowCount ?? 0;
       }
-      await c.query("insert into raw_fetch (connector, from_day, to_day, kinds, records, mode) values ($1, $2, $3, $4, $5, $6)", [connector, read.covered.from, read.covered.to, read.complete, rows.length, read.mode]);
+      await c.query("insert into raw_fetch (connector, from_day, to_day, kinds, records, mode) values ($1, $2, $3, $4, $5, $6)", [connector, covered.from, covered.to, read.complete, rows.length, read.mode]);
     });
   } catch (e) {
     log({ event: "raw_written", connector, rows: rows.length, outcome: "rollback", ms: Date.now() - t0, error: e instanceof Error ? e.message : "error" });

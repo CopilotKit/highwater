@@ -1,5 +1,5 @@
 import { datedRows, isDay } from "./facts.ts";
-import type { CollectContext, FetchOutput, RawRecord } from "./types.ts";
+import type { CollectContext, FetchOutput, RawRecord, ReadGap } from "./types.ts";
 
 /**
  * The read loop every connector reads its vendor through: read each span of the window (a vendor caps each request at
@@ -11,6 +11,8 @@ export interface SpanRead<T> {
   rows: T[];
   /** Extra fields for the span's log line (the vendor's query time, refresh stamp, ...). */
   log?: Record<string, unknown>;
+  /** Parts of the span that failed while the rest was read (FetchOutput.gaps). */
+  gaps?: ReadGap[];
 }
 
 export interface Span {
@@ -82,6 +84,7 @@ export async function readSpans<T, S extends Span = Span>(ctx: CollectContext<un
   const started = o.started ?? Date.now();
   const rows: T[] = [];
   let unreadable = 0;
+  const gaps: ReadGap[] = [];
   for (const span of o.spans) {
     const t0 = Date.now();
     const r = await o.read(span);
@@ -89,12 +92,13 @@ export async function readSpans<T, S extends Span = Span>(ctx: CollectContext<un
     const d = datedRows(got, o.dayOf);
     unreadable += d.unreadable;
     for (const x of d.dated) rows.push(x);
-    ctx.log({ event: o.spanEvent ?? `${o.source}_cost_read`, from: span.from, to: span.to, rows: got.length, unreadable: d.unreadable, ...r.log, ms: Date.now() - t0 });
+    for (const g of r.gaps ?? []) gaps.push(g);
+    ctx.log({ event: o.spanEvent ?? `${o.source}_cost_read`, from: span.from, to: span.to, rows: got.length, unreadable: d.unreadable, ...(r.gaps?.length ? { gaps: r.gaps.length } : {}), ...r.log, ms: Date.now() - t0 });
   }
   const side = o.side ?? [];
   for (const s of side) unreadable += s.unreadable;
   const records = [...(o.meta ?? []), ...o.records(rows), ...side.flatMap((s) => s.records)];
   const sideLog = side.length ? { side: Object.fromEntries(side.map((s) => [s.kind, { rows: s.rows, unreadable: s.unreadable }])) } : {};
-  ctx.log({ event: o.event ?? `${o.source}_read`, from: ctx.window.from, to: ctx.window.to, spans: o.spans.length, rows: rows.length, ...o.log?.(rows), ...sideLog, records: records.length, unreadable, ms: Date.now() - started });
-  return { records, complete: [o.kind, ...(o.kinds ?? []), ...side.map((s) => s.kind)], ...(o.covered ? { covered: o.covered } : {}), unreadable };
+  ctx.log({ event: o.event ?? `${o.source}_read`, from: ctx.window.from, to: ctx.window.to, spans: o.spans.length, rows: rows.length, ...o.log?.(rows), ...sideLog, records: records.length, unreadable, ...(gaps.length ? { gaps: gaps.length } : {}), ms: Date.now() - started });
+  return { records, complete: [o.kind, ...(o.kinds ?? []), ...side.map((s) => s.kind)], ...(o.covered ? { covered: o.covered } : {}), unreadable, ...(gaps.length ? { gaps } : {}) };
 }

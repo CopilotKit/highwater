@@ -36,7 +36,8 @@ describe("runOnce", () => {
     const level = (id: string) => LEVEL_NAMES[r.evaluations.find((e) => e.watch.id === id)!.level];
     assert.equal(level("openrouter#key#or_hash_rescore"), "CRITICAL");
     assert.equal(level("openrouter#key#or_hash_eval"), "WARN"); // URGENT lowered: daily reset comes first
-    assert.equal(level("openrouter#balance#account"), "CRITICAL"); // $108 left
+    assert.equal(level("openrouter#balance#account"), "URGENT"); // $108 left: under 48 h at its burn (days left, not the $150 floor)
+    assert.ok((r.evaluations.find((e) => e.watch.id === "openrouter#balance#account")!.hoursLeft ?? 0) < 48);
     assert.equal(level("openrouter#key#or_hash_old"), "OK"); // disabled, no recent spend
     assert.equal(level("openai#key#key_rescore"), "URGENT"); // $320 in 24 h, 35 h left
     assert.equal(level("openai#project_limit#proj_learning"), "WARN");

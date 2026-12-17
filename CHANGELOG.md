@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.8 (2026-12-17)
 
 - **Railway: a billing period is booked on its own days.** A period whose usage was not read (a rate-limit gap) was booked whole on its last day, so the Nov 13–Dec 13 invoice put November's spend in December, and the open period's current-usage dollars were not booked at all. Now a period with no usage read is spread over its days by time (the open one over its days so far, under "Usage so far"), and a usage row read for a whole month or billing period is spread over its days the same way, instead of being booked on its first day. `deriveVersion` 3: the next collect that reads Railway rebuilds its stored history once.
 - **One allocator for provider totals** (`src/connectors/allocate.ts`). Railway (invoices, the open period's current usage) and LangSmith (billed meters, card charges) book every total through it: split by usage share, or evenly over the period's days when there is no usage, in whole cents that add up to the total exactly; never on one day, never dropped. A LangSmith meter with no count to split it is spread over its month's days, no longer booked on the 1st. A property test checks, for both, that the booked days add up to the totals.

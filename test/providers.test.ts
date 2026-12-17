@@ -108,6 +108,44 @@ describe("OpenAI", () => {
     assert.equal(byId["openai#balance#account"].source, "config");
   });
 
+  it("reads the org and project hard spend limits from the Admin API, with no org_limit or project_limits in the config", async () => {
+    const f = fakeFetch();
+    const r = await collectOpenAI({ fetchImpl: f.fetch, apiKey: "test", now: NOW, ...openaiDeps(fixtureConfig()) });
+    const byId = Object.fromEntries(r.watches.map((w) => [w.id, w]));
+    const org = byId["openai#org_limit#org"];
+    assert.ok(org, "org_limit watch from GET /organization/spend_limit");
+    assert.equal(org.limitUsd, 5000);
+    assert.equal(org.source, "api");
+    assert.equal(org.enforced, true);
+    const proj = byId["openai#project_limit#proj_learning"];
+    assert.ok(proj, "project_limit watch from GET /organization/projects/proj_learning/spend_limit");
+    assert.equal(proj.limitUsd, 2500);
+    assert.equal(proj.name, "Project budget: Learning");
+    assert.equal(proj.source, "api");
+    // proj_platform answers 404 (no limit set): no watch, and the read still succeeds.
+    assert.equal(byId["openai#project_limit#proj_platform"], undefined);
+    // Archived projects are not asked.
+    assert.ok(!f.calls.some((c) => c.includes("/projects/proj_old/spend_limit")));
+  });
+
+  it("a project limit of 0 adds no watch; an org limit the key may not read (403) is logged and the key watches still come", async () => {
+    const logged: Record<string, unknown>[] = [];
+    const base = fakeFetch();
+    const zero: FetchLike = async (url, init) => {
+      const u = new URL(url);
+      if (u.pathname === "/v1/organization/spend_limit") return { ok: false, status: 403, json: async () => ({ error: { message: "insufficient permissions" } }) };
+      if (u.pathname.endsWith("/spend_limit")) return { ok: true, status: 200, json: async () => ({ object: "project.spend_limit", threshold_amount: 0, currency: "USD", interval: "month", enforcement: { status: "inactive" } }) };
+      return base.fetch(url, init);
+    };
+    const r = await collectOpenAI({ fetchImpl: zero, apiKey: "test", now: NOW, log: (e) => logged.push(e), ...openaiDeps(fixtureConfig()) });
+    assert.ok(!r.watches.some((w) => w.kind === "org_limit" || w.kind === "project_limit"));
+    assert.ok(r.watches.some((w) => w.id === "openai#key#key_rescore"));
+    const unreadable = logged.find((e) => e.event === "openai_spend_limit_unreadable");
+    assert.ok(unreadable, JSON.stringify(logged));
+    assert.equal(unreadable.status, 403);
+    assert.equal(unreadable.scope, "organization");
+  });
+
   it("skips archived projects and follows cost pages", async () => {
     const f = fakeFetch();
     await collectOpenAI({ fetchImpl: f.fetch, apiKey: "test", now: NOW, ...openaiDeps(fixtureConfig()) });

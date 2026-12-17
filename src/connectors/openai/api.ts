@@ -1,4 +1,4 @@
-import { unexpectedShape } from "../../http.ts";
+import { ApiError, unexpectedShape } from "../../http.ts";
 import type { FetchLike, LogFn } from "../../types.ts";
 import { bearer, lastIdCursor, nextPageCursor, vendorClient, type VendorClient } from "../client.ts";
 
@@ -95,4 +95,45 @@ export function readCosts(client: VendorClient, start: number, end: number | nul
     stats.pages++;
     return { items: body.data, next: nextPageCursor(body) };
   });
+}
+
+/**
+ * Shape from GET /v1/organization/spend_limit and GET /v1/organization/projects/{id}/spend_limit (developers.openai.com
+ * API reference, Admin Organization Spend Limit / Projects Spend Limit): the hard monthly limit, in USD cents.
+ */
+export interface OpenAISpendLimit {
+  object?: string;
+  threshold_amount?: number | null;
+  currency?: string;
+  interval?: string;
+  enforcement?: { status?: "inactive" | "enforcing" | string } | null;
+}
+
+/** A hard spend limit read from the API: the monthly amount in USD and whether OpenAI enforces it. */
+export interface SpendLimit {
+  monthlyUsd: number;
+  enforced: boolean;
+}
+
+/** What a spend limit read found: a limit, none set, or a status the key may not read (401/403). */
+export type SpendLimitRead = { limit: SpendLimit | null } | { unreadable: number };
+
+/**
+ * One hard spend limit (`path`: "/spend_limit" or "/projects/{id}/spend_limit"). 404 or an amount of 0 is no limit set.
+ * 401 and 403 are returned as unreadable (the admin key lacks the scope), so one missing permission does not cost the
+ * whole read its key watches. Any other failure throws.
+ */
+export async function readSpendLimit(client: VendorClient, path: string): Promise<SpendLimitRead> {
+  let body: OpenAISpendLimit | null;
+  try {
+    body = (await client.get(path, { path: `/v1/organization${path.replace(/\/projects\/[^/]+\//, "/projects/{id}/")}` })) as OpenAISpendLimit | null;
+  } catch (e) {
+    const status = e instanceof ApiError ? e.status : null;
+    if (status === 404) return { limit: null };
+    if (status === 401 || status === 403) return { unreadable: status };
+    throw e;
+  }
+  const cents = body?.threshold_amount;
+  if (typeof cents !== "number" || !Number.isFinite(cents) || cents <= 0) return { limit: null };
+  return { limit: { monthlyUsd: cents / 100, enforced: body?.enforcement?.status === "enforcing" } };
 }

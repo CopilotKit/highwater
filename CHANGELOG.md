@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **OpenAI org and project spend limits are read from the API.** The runway monitor reads the org hard spend limit (`GET /v1/organization/spend_limit`) and each active project's (`GET /v1/organization/projects/{id}/spend_limit`) with the admin key it already has, so the org-limit and project-budget watches need no hand-kept config. `limits.org_limit` and `limits.project_limits` are removed from the `openai` connector: a config that still has them fails `config check`. A 404 or an amount of 0 is no limit. If the key may not read a limit (401 or 403), that watch is skipped and `openai_spend_limit_unreadable` is logged; the key watches still come. The prepaid credit balance stays hand-kept in `limits.balance`: no Admin API endpoint reads it.
+
 ## 0.11.3 (2026-12-16)
 
 - **Spend spikes need real money to be URGENT or CRITICAL.** A spike at 5x its baseline is URGENT only when the day is also $250 over the baseline (`checks.spike.urgent_floor`), and at 10x it is CRITICAL only when it is $500 over (`checks.spike.critical_floor`). Under those it stays WARN. Before, a ratio alone set the level, so a contributor going from $15 to $155 a day was CRITICAL and mentioned people. $2,000 over the baseline is still CRITICAL at any ratio (`critical_over`).

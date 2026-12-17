@@ -1,0 +1,8 @@
+{
+  "object": "organization.spend_limit",
+  "threshold_amount": 500000,
+  "currency": "USD",
+  "interval": "month",
+  "notification_channel": { "type": "email", "recipients": ["billing@example.com"], "subject_prefix": null },
+  "enforcement": { "status": "enforcing" }
+}

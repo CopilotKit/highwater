@@ -81,7 +81,7 @@ describe("config", () => {
   it("builds the AI key monitor view: limits from connectors, owners from contributor rules", () => {
     const a = aiMonitorConfig(fixtureSpendConfig());
     assert.equal(a.limits.balances[0].platform, "openai");
-    assert.equal(a.limits.projectLimits[0].projectId, "proj_learning");
+    assert.ok(!("projectLimits" in a.limits)); // project and org limits are read from the OpenAI API, not the config
     assert.deepEqual(a.owners.mentions.critical, ["alex", "sam"]);
     assert.equal(a.owners.keys.find((k) => k.keyId === "or_hash_ci")!.slackId, "U0CIOWNER");
     assert.equal(a.timeZone, "America/Los_Angeles");
@@ -177,6 +177,13 @@ describe("config validation (CR round 1)", () => {
 
   it("E24: loadConfig keeps the read error code", async () => {
     await assert.rejects(loadConfig("/nonexistent/highwater.yaml"), (e: unknown) => e instanceof ConfigError && /ENOENT/.test(e.message));
+  });
+
+  it("openai's org and project limits are read from the API: a hand-kept org_limit or project_limits is a config error", () => {
+    for (const k of ["org_limit: { monthly: 5 }", "project_limits: []"]) {
+      const found = issues(`version: 1\norg: { name: X }\nconnectors:\n  oa: { type: openai, limits: { ${k} } }\n`);
+      assert.ok(found.some((m) => m.startsWith(`connectors.oa.limits.${k.split(":")[0]}`)), `${k}: ${found.join("\n")}`);
+    }
   });
 
   it("E27: limits that only openai reads are rejected on openrouter and anthropic", () => {

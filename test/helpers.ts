@@ -70,6 +70,17 @@ export function fakeFetch(): FakeFetch {
           return respond(200, { object: "list", data: [], has_more: false });
         }
       }
+      // Hard spend limits (GET /organization/spend_limit, /organization/projects/{id}/spend_limit): a project with no
+      // recorded limit answers 404, like a project that has none set.
+      if (u.pathname === "/v1/organization/spend_limit") return respond(200, fixture("openai-org-spend-limit.json"));
+      const sl = u.pathname.match(/^\/v1\/organization\/projects\/([^/]+)\/spend_limit$/);
+      if (sl) {
+        try {
+          return respond(200, fixture(`openai-spend-limit-${sl[1]}.json`));
+        } catch {
+          return respond(404, { error: { message: "not found" } });
+        }
+      }
       if (u.pathname === "/v1/organization/costs") {
         return respond(200, fixture(u.searchParams.get("page") === "page_2" ? "openai-costs-page2.json" : "openai-costs-page1.json"));
       }

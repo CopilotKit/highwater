@@ -1,0 +1,8 @@
+{
+  "object": "project.spend_limit",
+  "threshold_amount": 250000,
+  "currency": "USD",
+  "interval": "month",
+  "notification_channel": { "type": "email", "recipients": ["learning@example.com"], "subject_prefix": null },
+  "enforcement": { "status": "enforcing" }
+}

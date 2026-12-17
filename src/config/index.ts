@@ -74,6 +74,8 @@ const checksSchema = object({
     critical_hours: number({ default: 12, min: 1 }),
     warn_spike_factor: number({ default: 2, min: 1 }),
     urgent_spike_factor: number({ default: 3, min: 1 }),
+    // A ratio spike (WARN or URGENT) also needs 24 h spend at least this many USD over the 7 day daily average.
+    spike_floor_usd: number({ default: 25, min: 0 }),
     urgent_spike_usd: number({ default: 300, min: 0 }),
     critical_balance_usd: number({ default: 150, min: 0 }),
     repeat_hours: number({ default: 24, min: 1 }),

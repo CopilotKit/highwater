@@ -45,7 +45,7 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md).
 | `cloudflare` | Cloudflare billable usage, subscriptions and billing history, by zone and service |
 | `expo` | Expo (EAS) builds and plan, by project |
 | `posthog` | PostHog billed spend, by project and product |
-| `langsmith` | LangSmith usage, by workspace and project, priced at your plan's rates |
+| `langsmith` | LangSmith spend from its billed dollar meters, split by workspace and project by trace and deployment counts |
 | `openai` | OpenAI costs, by project, API key and model |
 | `anthropic` | Anthropic Admin API cost, by API key and model |
 | `openrouter` | OpenRouter credit spend, by API key and model |

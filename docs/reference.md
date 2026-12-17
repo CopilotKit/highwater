@@ -85,7 +85,7 @@ Each connector lists its credentials in `describe.credentials` (`src/connectors/
 | `cloudflare` | `token_env` | Account-owned token: Account > Billing Read, Account > Account Analytics Read, Zone (all zones) > Analytics Read |
 | `expo` | `token_env` | Access token of a robot user with the Viewer role in the one organization |
 | `posthog` | `api_key_env` | Personal API key scoped to the one organization, `billing:read` only |
-| `langsmith` | `api_key_env` | Service key or PAT of an org member with read access to every workspace. LangSmith has no read-only key role |
+| `langsmith` | `api_key_env` | Service key or PAT of an org member with read access to every workspace and the org billing. LangSmith has no read-only key role. Reads `billing` (the plan), `billing/usage` (the billed meters: on the current plan the "LangChain Standard Units" meters are dollars) and `billing/granular-usage` (counts). Dollars are the billed meters only; a month before the plan has them is counts only |
 | `openai` | `admin_key_env` | Read-only admin key (`api.usage.read`, organization read) |
 | `anthropic` | `admin_key_env` | Admin API key: usage and cost analytics, and the API key and user lists. The key is not read-only; the connector only reads |
 | `openrouter` | `management_key_env` | Management key, read only: API keys, credits, activity and analytics |

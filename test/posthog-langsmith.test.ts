@@ -36,8 +36,16 @@ function fakeVendors(calls: Call[], extra?: (u: URL) => Json | null): FetchLike 
     return async (url, init) => {
         const u = new URL(url);
         calls.push({ url, headers: init?.headers ?? {} });
-        let body: Json | null = extra?.(u) ?? null;
+        let body: Json | Json[] | null = extra?.(u) ?? null;
         if (!body && u.host === "eu.posthog.com" && u.pathname === `/api/organizations/${ORG}/billing/spend/timeseries/`) body = PH_SPEND;
+        if (!body && u.host === "api.smith.langchain.com" && u.pathname === "/api/v1/orgs/current/billing") body = { current_plan: { tier: "plus", started_on: "2026-10-01T00:00:00+00:00" } };
+        // November's billed dollar meters (one LSU = $1), per workspace; and the clipped December window the API adds.
+        if (!body && u.host === "api.smith.langchain.com" && u.pathname === "/api/v1/orgs/current/billing/usage")
+            body = [
+                { billable_metric_name: "LangChain Standard Units - Deployment", start_timestamp: "2026-11-01T00:00:00Z", value: 20, groups: { "w-prod": 20 } },
+                { billable_metric_name: "LangChain Standard Units - Base Traces", start_timestamp: "2026-11-01T00:00:00Z", value: 3, groups: { "w-prod": 2, "w-dev": 1 } },
+                { billable_metric_name: "LangChain Standard Units - Deployment", start_timestamp: "2026-12-01T00:00:00Z", value: 1, groups: { "w-prod": 1 } },
+            ];
         if (!body && u.host === "api.smith.langchain.com" && u.pathname === "/api/v1/orgs/current/billing/granular-usage") {
             const kind = u.searchParams.get("kind");
             body = kind === "langsmith_deployments" ? LS_USAGE.deployments : LS_USAGE[u.searchParams.get("trace_tier") ?? ""] ?? null;
@@ -47,7 +55,7 @@ function fakeVendors(calls: Call[], extra?: (u: URL) => Json | null): FetchLike 
 }
 
 const PH_OPTIONS: PosthogOptions = { service: "posthog", org_id: ORG, host: "https://eu.posthog.com", auth: { api_key_env: "POSTHOG_BILLING_KEY" } };
-const LS_OPTIONS: LangsmithOptions = { service: "langsmith", host: "https://api.smith.langchain.com", prices: {}, included: {}, scale: 1, auth: { api_key_env: "LANGSMITH_API_KEY" } };
+const LS_OPTIONS: LangsmithOptions = { service: "langsmith", host: "https://api.smith.langchain.com", auth: { api_key_env: "LANGSMITH_API_KEY" } };
 
 function ctx<O>(options: O, secrets: Record<string, string>, fetchImpl: FetchLike, logs: Json[], from: string, to: string, now: string): CollectContext<O> {
     return { id: "x", options, secrets, window: { from, to, backfill: false }, now: new Date(now), fetchImpl, log: (m) => logs.push(m) };
@@ -95,12 +103,16 @@ describe("posthog billing connector", () => {
 });
 
 describe("langsmith usage connector", () => {
-    it("reads traces per tier and deployment usage per project, and prices them at plan rates past the included traces", async () => {
+    it("reads the plan, the month's billed meters, traces per tier and deployment usage per project, and splits the dollars by the counts", async () => {
         const calls: Call[] = [];
         const logs: Json[] = [];
         const out = await langsmith.collect!(ctx(LS_OPTIONS, { api_key_env: "ls-placeholder" }, fakeVendors(calls), logs, "2026-11-01", "2026-11-02", "2026-11-03T20:00:00Z"));
         assert.deepEqual(
-            calls.map((c) => new URL(c.url).searchParams).map((q) => [q.get("kind"), q.get("trace_tier"), q.get("group_by"), q.get("start_time"), q.get("end_time")]),
+            calls.slice(0, 2).map((c) => `${new URL(c.url).pathname}?${new URL(c.url).searchParams}`),
+            ["/api/v1/orgs/current/billing?", "/api/v1/orgs/current/billing/usage?starting_on=2026-11-01T00%3A00%3A00Z&ending_before=2026-12-01T00%3A00%3A00Z"],
+        );
+        assert.deepEqual(
+            calls.slice(2).map((c) => new URL(c.url).searchParams).map((q) => [q.get("kind"), q.get("trace_tier"), q.get("group_by"), q.get("start_time"), q.get("end_time")]),
             [
                 ["traces", "shortlived", "project", "2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z"],
                 ["traces", "longlived", "project", "2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z"],
@@ -109,23 +121,17 @@ describe("langsmith usage connector", () => {
         );
         assert.equal(calls[0].headers["X-API-Key"], "ls-placeholder");
         assert.deepEqual(out.facts.map(line).sort(), [
-            // 10,000 base traces a month are included: Nov 1's 8,000 and the first 2,000 of Nov 2 (evals, then chat) cost nothing.
-            "2026-11-01 account:Production > project:chat-agent > sku:Base traces net 0.000 qty 8000 trace",
-            "2026-11-01 account:Production > project:chat-agent > sku:Deployment nodes executed net 20.000 qty 20000 node",
-            "2026-11-01 account:Production > project:chat-agent > sku:Deployment uptime net 5.184 qty 1440 minute",
-            "2026-11-02 account:Dev > project:evals > sku:Base traces net 0.000 qty 2000 trace",
-            "2026-11-02 account:Production > project:chat-agent > sku:Base traces net 3.000 qty 6000 trace",
-            "2026-11-02 account:Production > project:chat-agent > sku:Extended traces net 5.000 qty 1000 trace",
+            // Base traces: Production's $2 over its 14,000 traces, Dev's $1 over its 2,000. Deployment: $20 over the uptime.
+            // Nodes and extended traces are counts (no billed meter split by them this month).
+            "2026-11-01 account:Production > project:chat-agent > sku:Base traces net 1.143 qty 8000 trace",
+            "2026-11-01 account:Production > project:chat-agent > sku:Deployment nodes executed net 0.000 qty 20000 node",
+            "2026-11-01 account:Production > project:chat-agent > sku:Deployment uptime (instance minutes) net 20.000 qty 1440 minute",
+            "2026-11-02 account:Dev > project:evals > sku:Base traces net 1.000 qty 2000 trace",
+            "2026-11-02 account:Production > project:chat-agent > sku:Base traces net 0.857 qty 6000 trace",
+            "2026-11-02 account:Production > project:chat-agent > sku:Extended traces net 0.000 qty 1000 trace",
         ].sort());
         assert.equal(out.unreadable, 1);
-        assert.ok(logs.some((l) => l.event === "langsmith_derived" && l.facts === 6 && l.net === 33.18));
-    });
-
-    it("a configured price, allowance and invoice scale win over the defaults", async () => {
-        const opts: LangsmithOptions = { ...LS_OPTIONS, prices: { traces_shortlived: 0.001 }, included: { traces_shortlived: 0 }, scale: 2 };
-        const out = await langsmith.collect!(ctx(opts, { api_key_env: "k" }, fakeVendors([]), [], "2026-11-01", "2026-11-02", "2026-11-03T20:00:00Z"));
-        const base = out.facts.filter((f) => f.path[2].id === "traces_shortlived").map((f) => `${f.date} ${f.path[1].id} ${f.net.toFixed(2)}`).sort();
-        assert.deepEqual(base, ["2026-11-01 p-chat 16.00", "2026-11-02 p-chat 12.00", "2026-11-02 p-eval 4.00"]);
+        assert.ok(logs.some((l) => l.event === "langsmith_derived" && l.facts === 6 && l.net === 23 && l.billed_months === 1));
     });
 });
 
@@ -185,7 +191,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         const raw = await db.query<{ connector: string; kind: string; n: string }>("select connector, kind, count(*) n from raw_record group by 1, 2 order by 1, 2");
         assert.deepEqual(
             raw.rows.filter((r) => r.connector !== "brex").map((r) => `${r.connector} ${r.kind} ${r.n}`),
-            ["langsmith langsmith.usage 5", "posthog posthog.spend 8"],
+            ["langsmith langsmith.billed 2", "langsmith langsmith.plan 1", "langsmith langsmith.usage 5", "posthog posthog.spend 8"],
         );
 
         const services = new Map((await loadServices(db)).map((x) => [x.id, x]));
@@ -195,7 +201,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.ok(Math.abs(sum("posthog", true) - 323.45) < 1e-6, `posthog counted ${sum("posthog", true)}`);
         // LangSmith: the card charge is the spend; the priced usage is shown beside it, not counted.
         assert.equal(sum("langsmith", true), 3914.06);
-        assert.ok(Math.abs(sum("langsmith", false) - 33.184) < 1e-6, `langsmith split ${sum("langsmith", false)}`);
+        assert.ok(Math.abs(sum("langsmith", false) - 23) < 1e-6, `langsmith split ${sum("langsmith", false)}`);
 
         const before = facts.filter((f) => f.connector === "posthog" || f.connector === "langsmith").map((f) => `${f.connector} ${f.day} ${f.net.toFixed(6)}`).sort();
         await rederive({ config, db, log: () => {}, now });

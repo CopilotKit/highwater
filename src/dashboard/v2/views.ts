@@ -659,7 +659,7 @@ function alertState(a: Pick<AlertRow, "state" | "openedOn" | "actionBy" | "actio
 
 function sourceStatus(s: SourceFreshness): Html {
   if (!s.okAt) return st("crit", s.lastError ? `Never read · ${s.lastError}` : "Never read");
-  if (s.ok) return st("ok", "OK");
+  if (s.ok) return st("ok", s.gaps ? `OK · gaps: ${s.gaps}` : "OK");
   return st(s.hoursAgo != null && s.hoursAgo >= s.maxLagHours * 2 ? "crit" : "warn", `Stale ${Math.round(s.hoursAgo ?? 0)} h${s.lastError ? ` · ${s.lastError}` : ""}`);
 }
 

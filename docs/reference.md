@@ -35,7 +35,7 @@ Any alert also closes when the vendor corrects the data so that it no longer fla
 
 ### The daily digest
 
-Once a day, at the first `collect` after `outputs.digest.time`, the digest goes to `alerts.default_route`: the open alert count and the open alerts, source health, what opened on the digest-only checks ("New since yesterday"), what closed ("Closed since yesterday"), the AI keys line and the dashboard link.
+Once a day, at the first `collect` after `outputs.digest.time`, the digest goes to `alerts.default_route`: the open alert count and the open alerts, source health (with any gaps in a source's last good read), what opened on the digest-only checks ("New since yesterday"), what closed ("Closed since yesterday"), the AI keys line and the dashboard link.
 
 - The opened and closed lines list the alerts whose notice a `collect` run noticed after the previous digest went out (`alert.noticed_at`, migration 009). So each change is listed by one digest, whatever its data day. A digest that failed to post is tried again with the same lines.
 - "Closed" lists only alerts that were posted, and no quiet close. A close a person made (in Notion or with `npm run highwater -- alert`) is not listed.
@@ -81,7 +81,7 @@ Each connector lists its credentials in `describe.credentials` (`src/connectors/
 | `datadog` | `api_key_env`, `app_key_env` | Any API key (Datadog has no read-only API key); an application key with `usage_read` and `billing_read` only |
 | `vercel` | `token_env` | Team token for the one team, All Projects. Vercel has no read-only token |
 | `neon` | `api_key_env` | Organization API key. Neon has no read-only key |
-| `railway` | `token_env` | Workspace token for the one workspace. Railway has no read-only token |
+| `railway` | `token_env` | Workspace token for the one workspace. Railway has no read-only token. Project usage queries run at most 4 at a time (Railway refuses more than 16 per client). One project's failed usage query (Railway answers some with "Problem processing request") is a gap, not a failed read: logged as `railway_usage_gap`, the project keeps its project-level total, the other projects are stored, the digest and the dashboard's source health show the gap, and the next run reads that span again. The read fails when the project list, the invoices or a workspace usage query fail, or every project query fails |
 | `cloudflare` | `token_env` | Account-owned token: Account > Billing Read, Account > Account Analytics Read, Zone (all zones) > Analytics Read |
 | `expo` | `token_env` | Access token of a robot user with the Viewer role in the one organization |
 | `posthog` | `api_key_env` | Personal API key scoped to the one organization, `billing:read` only |

@@ -121,6 +121,19 @@ export interface FetchOutput {
   covered?: { from: string; to: string };
   /** Rows the vendor returned that could not be stored (no key, no day). A read with any is not complete. */
   unreadable: number;
+  /**
+   * Parts of the read that failed while the rest was read (one project's month): the read is still good, but the days
+   * from the first gap on are not marked covered, so the next run reads them again. Each is logged by the connector.
+   */
+  gaps?: ReadGap[];
+}
+
+/** One part of a read that failed: its days, what was not read (e.g. "project web"), and the safe error text. */
+export interface ReadGap {
+  from: string;
+  to: string;
+  what: string;
+  error: string;
 }
 
 /** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */

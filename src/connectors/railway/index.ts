@@ -1,4 +1,5 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
+import { safeError } from "../../errors.ts";
 import { unexpectedShape } from "../../http.ts";
 import { addDays, isoDay, tieredSpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
@@ -6,7 +7,7 @@ import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from ".
 import { graphql } from "../graphql.ts";
 import { readSpans } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
-import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord } from "../types.ts";
+import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord, type ReadGap } from "../types.ts";
 import { historyCap } from "../history.ts";
 
 /**
@@ -23,6 +24,11 @@ import { historyCap } from "../history.ts";
  * (the Pro plan, the committed-spend top-up) are booked on the invoice period's last day under the workspace.
  */
 const SOURCE = "railway";
+/**
+ * Project usage queries in flight at once. Railway refuses more than 16 usage queries at once per client ("Too many
+ * usage queries are running at once"), and a query that failed seems to keep counting for a while: stay well under.
+ */
+export const RAILWAY_USAGE_CONCURRENCY = 4;
 const DEFAULT_SERVICE = "railway";
 const PATH = "/graphql/v2";
 const WORKSPACE = { id: "workspace", name: "Workspace (plan and commitment)" };
@@ -136,9 +142,24 @@ async function readInvoices(client: VendorClient, workspace: string): Promise<Ra
   return list.filter((i) => typeof i.invoiceId === "string");
 }
 
+/** Run `fn` on every item, at most `limit` at once. */
+async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await fn(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
 /**
  * The vendor read: project names and invoices, then per span the projects that used anything and each one's usage per
  * service and environment. Only read queries are sent (the token can also write: Railway has no read-only token).
+ *
+ * One project's usage query that fails (Railway answers some project-months with "Problem processing request") is a
+ * gap, not a failed read: it is logged (`railway_usage_gap`), the project keeps its project-level total from the
+ * workspace query, the other projects are read, and the gap goes back to the run (FetchOutput.gaps), which reads that
+ * span again next time. The read fails when the project names, the invoices or a span's workspace query fail, or when
+ * every project query fails.
  */
 export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise<FetchOutput> {
   const started = Date.now();
@@ -149,7 +170,11 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
   ctx.log({ event: "railway_meta_read", projects: projects.length, invoices: invoices.length, ms: Date.now() - started });
   const measurements = Object.keys(MEASUREMENTS);
   const known = new Set(projects.map((p) => p.id));
-  return readSpans<RailwayUsage>(ctx, {
+  const names = new Map(projects.map((p) => [p.id, p.name]));
+  let queried = 0;
+  let failed = 0;
+  let firstError: unknown = null;
+  const out = await readSpans<RailwayUsage>(ctx, {
     source: SOURCE,
     kind: RAILWAY_KINDS.usage,
     spans: railwaySpans(ctx.window.from, ctx.window.to, isoDay(ctx.now), ctx.options.daily_days),
@@ -163,14 +188,33 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
       // A deleted project can no longer be queried by id ("Project not found"): its project-level rows are kept as they are.
       const deleted = active.filter((p) => !known.has(p));
       for (const r of byProject) if (r.tags?.projectId && deleted.includes(r.tags.projectId)) rows.push(row(r.tags.projectId, r));
-      for (const p of active.filter((x) => known.has(x))) for (const r of await usageRows(client, { p, s, e, m: measurements, g: ["SERVICE_ID", "ENVIRONMENT_ID"] })) rows.push(row(p, r));
-      return { rows, log: { days: span.from === span.to ? 1 : "month", projects: active.length, deleted_projects: deleted.length } };
+      const live = active.filter((x) => known.has(x));
+      const perProject = new Map<string, RailwayUsage[]>();
+      const gaps: ReadGap[] = [];
+      await eachLimited(live, RAILWAY_USAGE_CONCURRENCY, async (p) => {
+        queried++;
+        try {
+          perProject.set(p, (await usageRows(client, { p, s, e, m: measurements, g: ["SERVICE_ID", "ENVIRONMENT_ID"] })).map((r) => row(p, r)));
+        } catch (err) {
+          failed++;
+          firstError ??= err;
+          const error = safeError(err);
+          ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: its project total is kept, and the next run reads this span again" });
+          gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error });
+          perProject.set(p, byProject.filter((r) => r.tags?.projectId === p).map((r) => row(p, r)));
+        }
+      });
+      for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);
+      return { rows, gaps, log: { days: span.from === span.to ? 1 : "month", projects: active.length, deleted_projects: deleted.length } };
     },
     dayOf: (u) => u.day,
     records: (rows) => bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.day, (u) => `${u.day}|${u.to}|${u.project_id}`),
     meta: [...entityRecords(RAILWAY_KINDS.project, projects, (p) => p.id), ...entityRecords(RAILWAY_KINDS.invoice, invoices, (i) => i.invoiceId)],
     started,
   });
+  // Every project query failed: nothing per project was read, so this is the vendor failing, not one project.
+  if (queried > 0 && failed === queried) throw firstError;
+  return out;
 }
 
 const FLAT_MIN = 1;

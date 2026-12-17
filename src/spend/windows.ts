@@ -31,6 +31,7 @@ export const lookbackOf = (d: ConnectorDescription): Lookback => d.lookback ?? {
  * no later than the 1st of today's month, or of the previous month until its close (day `monthClose` of this one).
  */
 export function lookbackFrom(lb: Lookback, hwm: string, today: string): string {
+  if (lb.fromNext) return hwm < today ? addDays(hwm, 1) : today;
   let from = addDays(hwm < today ? hwm : today, -lb.days);
   if (lb.monthClose != null) {
     const restated = Number(today.slice(8, 10)) <= lb.monthClose ? monthStart(addDays(monthStart(today), -1)) : monthStart(today);

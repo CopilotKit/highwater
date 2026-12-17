@@ -51,11 +51,12 @@ export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, asked: D
   const today = isoDay(d.now);
   const t0 = Date.now();
   // A vendor that books a closed bill back (rederiveDays): the derive covers at least those last days, and loads records
-  // that many days before its window, so a billing period it books is whole (Railway: the invoice of the month just ended).
+  // that many days before its window and through today, so a billing period it splits is whole on both sides (Railway:
+  // the invoice of the month just ended; the open period, whose days after the window are stored but not yet marked read).
   const back = k.connector.describe.rederiveDays ?? 0;
   const window = back && addDays(today, -back) < asked.from ? { from: addDays(today, -back), to: asked.to } : asked;
   // From the 1st of the window's month: a derive can need the month so far (Depot's allowances are used up from the 1st).
-  const records = await loadRaw(d.db, k.id, { from: monthStart(addDays(window.from, -back)), to: window.to });
+  const records = await loadRaw(d.db, k.id, { from: monthStart(addDays(window.from, -back)), to: back ? today : window.to });
   // A spend source also applies the reviews given in the dashboard (charge_review), after its config's reviewed_charges.
   const chargeReviews = k.connector.reviewedCharges ? await loadChargeReviews(d.db) : undefined;
   const res = clip(pair.derive(records, { id: k.id, options: k.options, timeZone: d.config.org.time_zone, window: { ...window, backfill: false }, now: d.now, log: d.log, chargeReviews }), window);

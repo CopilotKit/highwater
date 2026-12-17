@@ -174,12 +174,14 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       for (const range of chunks) {
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
         const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache });
-        const read = f.covered && f.covered.from < range.from ? { from: f.covered.from, to: range.to } : range;
+        // The connector's covered days: from earlier when it reads whole months, to earlier when its last days can still
+        // change (they are not marked read, so the next run reads them again).
+        const read = f.covered ? { from: f.covered.from < range.from ? f.covered.from : range.from, to: f.covered.to < range.to ? f.covered.to : range.to } : range;
         for (const g of f.gaps ?? []) {
           gaps.push(g);
           if (gapFrom == null || g.from < gapFrom) gapFrom = g.from;
         }
-        const covered = gapFrom == null || gapFrom > read.to ? read : gapFrom > read.from ? { from: read.from, to: addDays(gapFrom, -1) } : null;
+        const covered = read.to < read.from ? null : gapFrom == null || gapFrom > read.to ? read : gapFrom > read.from ? { from: read.from, to: addDays(gapFrom, -1) } : null;
         // Rows the vendor sent that could not be stored, or a gap: nothing stored for those days is removed.
         await writeRaw(o.db, k.id, { records: f.records, complete: f.unreadable || gaps.length ? [] : f.complete, covered, mode: plan.mode }, o.log);
         unreadable += f.unreadable;
@@ -187,7 +189,10 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
         stored = { from, to: range.to };
       }
       // A gap leaves the facts of its days short: like unreadable rows, it keeps the derive from removing stored facts.
-      const d = await deriveAndStore(o, k, { from, to: today }, unreadable + gaps.length);
+      // A gap does not stop the derive from zeroing the window: the failed part returned nothing, and a read with a gap
+      // removes no stored record (no kind is complete), so its facts are rebuilt from the records stored for it. Zeroing then
+      // removes only facts whose records were replaced (an open Railway day read again per environment).
+      const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
       const gapLine = gapText(gaps);
       await finishRun(o.db, runId, true, d.facts + d.paymentEvents + d.cards, d.unparsed, d.facts_written.newestDay, null, gapLine);
       if (gapLine) o.log({ event: "source_read_gaps", connector: k.id, gaps: gaps.length, from: gapFrom, detail: gapLine, reason: "parts of the read failed; the rest is stored, and the next run reads from the first gap again" });
@@ -198,7 +203,7 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       // Chunks already stored are derived now, so their facts are there; the next run reads on from their high-water mark.
       if (stored) {
         try {
-          const d = await deriveAndStore(o, k, stored, unreadable + gaps.length);
+          const d = await deriveAndStore(o, k, stored, unreadable);
           o.log({ event: "source_read_partial", connector: k.id, mode: plan.mode, from: stored.from, to: stored.to, ...d.facts_written, reason: "the read failed after these days were stored; the next run reads on from them" });
         } catch (de) {
           o.log({ event: "source_partial_derive_failed", connector: k.id, from: stored.from, to: stored.to, ...errorFields(de) });

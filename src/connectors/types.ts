@@ -43,10 +43,12 @@ export interface ConnectorDescription {
   /**
    * How far back a vendor still changes its data (settlement): every read starts `days` before the high-water mark
    * (the newest day read). `monthClose`: the vendor restates the whole month to date, and the previous month until
-   * this day of the next month, so reads start at the month's 1st (AWS Cost Explorer, Depot).
+   * this day of the next month, so reads start at the month's 1st (AWS Cost Explorer, Depot). `fromNext`: the connector
+   * marks a day read only once it no longer changes (FetchOutput.covered ends before the window does), so a read starts
+   * the day after the high-water mark and `days` is not used (Railway).
    * Omitted: `rereadDays`.
    */
-  lookback?: { days: number; monthClose?: number };
+  lookback?: { days: number; monthClose?: number; fromNext?: boolean };
   /**
    * How far back a first read may go (collect.backfill_from: max, the default). Every connector declares it, with the
    * vendor doc it rests on in a comment:
@@ -123,7 +125,11 @@ export interface FetchOutput {
    * does not have are removed. A kind left out (a side read that failed) keeps what is stored.
    */
   complete: string[];
-  /** The days the read covered (a connector that reads whole months covers more than it was asked). Default: the window. */
+  /**
+   * The days the read covered: a connector that reads whole months covers more than it was asked (an earlier `from`);
+   * one whose last days can still change covers less (an earlier `to`, so they are read again; with `to` before `from`
+   * nothing is marked read). Default: the window.
+   */
   covered?: { from: string; to: string };
   /** Rows the vendor returned that could not be stored (no key, no day). A read with any is not complete. */
   unreadable: number;

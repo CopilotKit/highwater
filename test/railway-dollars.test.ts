@@ -56,13 +56,14 @@ function railwayFake(): FetchLike {
         if (new URL(url).host !== "backboard.railway.com") return missing;
         if (q.includes("projects(")) return ok(fixture("railway-projects.json"));
         if (q.includes("workspace(")) return ok({ data: { workspace: { customer: CUSTOMER } } });
+        if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: WEB_DAY.map((r) => ({ ...r, tags: { projectId: "p-web", serviceId: r.tags.serviceId } })) } });
         if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: BY_PROJECT } });
         if (q.includes("usage(") && v.p === "p-web") return ok({ data: { usage: WEB_DAY } });
         return missing;
     };
 }
 
-const R: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan" }, daily_days: 60, auth: { token_env: "RAILWAY_USAGE_TOKEN" } } as RailwayOptions;
+const R: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan" }, daily_days: 60, backfill_months_per_run: 6, auth: { token_env: "RAILWAY_USAGE_TOKEN" } };
 
 function ctx<O>(options: O, fetchImpl: FetchLike, from: string, to: string, now: string): CollectContext<O> {
     return { id: "x", options, secrets: { token_env: "placeholder-token" }, window: { from, to, backfill: false }, now: new Date(now), fetchImpl, log: () => {} };

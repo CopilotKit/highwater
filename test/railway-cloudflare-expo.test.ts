@@ -85,6 +85,7 @@ function fakeVendors(calls: Call[], extra?: (u: URL, body: Json | null) => unkno
     if (u.host === "backboard.railway.com") {
       if (q.includes("projects(")) return ok(fixture("railway-projects.json"));
       if (q.includes("workspace(")) return ok(fixture("railway-invoices.json"));
+      if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: WEB_DAY.map((r) => ({ ...r, tags: { projectId: "p-web", serviceId: r.tags.serviceId } })) } });
       if (q.includes("usage(") && JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: BY_PROJECT } });
       if (q.includes("usage(") && v.p === "p-web") return ok({ data: { usage: WEB_DAY } });
       if (q.includes("usage(")) return ok({ errors: [{ message: "Project not found" }], data: null });
@@ -103,7 +104,7 @@ function fakeVendors(calls: Call[], extra?: (u: URL, body: Json | null) => unkno
   };
 }
 
-const R_OPTIONS: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan", prod_topup: "Committed spend top-up" }, daily_days: 7, auth: { token_env: "RAILWAY_USAGE_TOKEN" } };
+const R_OPTIONS: RailwayOptions = { service: "railway", workspace_id: "019072d5-0000-0000-0000-000000000001", prices: {}, invoice_items: { prod_plan: "Pro plan", prod_topup: "Committed spend top-up" }, daily_days: 7, backfill_months_per_run: 6, auth: { token_env: "RAILWAY_USAGE_TOKEN" } };
 const C_OPTIONS: CloudflareOptions = { service: "cloudflare", account_id: "0123456789abcdef0123456789abcdef", match_seconds: 120, auth: { token_env: "CLOUDFLARE_API_TOKEN" } };
 const E_OPTIONS: ExpoOptions = { service: "expo", account: "acme", build_prices: {}, charged_priorities: ["HIGH"], auth: { token_env: "EXPO_TOKEN" } };
 
@@ -234,7 +235,7 @@ it("checks an invoice's metered lines against the priced usage only when every d
         inFlight--;
       }
     };
-    const out = await railway.fetch!(ctx(R_OPTIONS, f, [], "2026-11-01", "2026-11-30", "2026-12-14T20:00:00Z"));
+    const out = await railway.fetch!(ctx({ ...R_OPTIONS, daily_days: 60 }, f, [], "2026-11-13", "2026-11-13", "2026-12-14T20:00:00Z"));
     assert.deepEqual(out.gaps ?? [], []);
     assert.ok(peak <= RAILWAY_USAGE_CONCURRENCY, `peak ${peak}`);
     assert.equal(out.records.filter((r) => r.kind === "railway.usage").length, 20);
@@ -417,6 +418,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
       if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
       if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
       if (failNov && v.p === "p-bad" && String(v.s).startsWith("2026-11-01")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
       return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
@@ -427,6 +429,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
 
     const first = await run(true, "2026-12-12T21:00:00Z");
     assert.deepEqual(first.sources.map((x) => `${x.connector} ${x.state}`), ["rw_gap ok"]);
+
     assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-11-01"));
     assert.ok(logs.some((l) => l.event === "source_read_gaps" && l.connector === "rw_gap" && l.gaps === 1));
     const runs = await lastRuns(db);
@@ -444,7 +447,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.deepEqual(second.sources.map((x) => `${x.connector} ${x.state}`), ["rw_gap ok"]);
     assert.equal((await lastRuns(db)).get("rw_gap")?.gaps ?? null, null);
     const cov2 = await db.query<{ from_day: string; to_day: string }>("select from_day::text, to_day::text from raw_fetch where connector = 'rw_gap'");
-    assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day === "2026-12-12"), JSON.stringify(cov2.rows));
+    assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day === "2026-12-11"), JSON.stringify(cov2.rows));
   });
 
   it("a day read cleanly keeps its spend when a later run's project query for it fails: never counted twice", async () => {
@@ -468,6 +471,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
       if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
       if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
       if (failBad && v.p === "p-bad") return ok({ errors: [{ message: "Problem processing request" }], data: null });
       return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
@@ -486,10 +490,12 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     const clean = await spend();
     assert.ok(Object.keys(clean.byDay).includes("2026-12-11"), JSON.stringify(clean));
 
-    // The next run re-reads its lookback days, and p-bad's query fails for each of them.
-    assert.deepEqual((await run(true, "2026-12-12T22:00:00Z")).sources.map((x) => `${x.connector} ${x.state}`), ["rw_twice ok"]);
-    assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-12-11"));
-    assert.deepEqual(await spend(), clean);
+    // Dec 12 was still open (read per project and service). Once it settles, the next run reads it per project, and
+    // p-bad's query fails: what was stored for p-bad that day stays.
+    assert.deepEqual((await run(true, "2026-12-13T08:00:00Z")).sources.map((x) => `${x.connector} ${x.state}`), ["rw_twice ok"]);
+    assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-12-12"));
+    const upTo = (s: { byDay: Record<string, number> }) => Object.fromEntries(Object.entries(s.byDay).filter(([d]) => d <= "2026-12-12"));
+    assert.deepEqual(upTo(await spend()), upTo(clean));
   });
 
   it("an Expo backfill_from older than its billing-period walk is clipped to its history (logged), not a failed read", async () => {

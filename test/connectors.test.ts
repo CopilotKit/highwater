@@ -21,13 +21,13 @@ const usage = (fixture("github-usage.json") as { usageItems: UsageItem[] }).usag
 
 describe("connector registry", () => {
   it("knows the built-in connectors and each describes itself", () => {
-    for (const t of ["github", "aws-cost-explorer", "depot", "brex", "ramp", "billing-mail", "openai", "openrouter", "anthropic", "datadog", "vercel", "neon", "gcp-billing", "azure-cost", "claude-code", "posthog", "langsmith", "railway", "cloudflare", "expo", "plaid", "mercury", "xai"]) {
+    for (const t of ["github", "aws-cost-explorer", "depot", "brex", "ramp", "billing-mail", "openai", "openrouter", "anthropic", "datadog", "vercel", "neon", "gcp-billing", "azure-cost", "claude-code", "posthog", "langsmith", "railway", "cloudflare", "expo", "plaid", "mercury", "xai", "elevenlabs"]) {
       const c = connectorFor(t);
       assert.ok(c, t);
       assert.equal(c!.describe.type, t);
       assert.ok(c!.describe.credentials.length > 0);
     }
-    assert.equal(connectorTypes().length, 23);
+    assert.equal(connectorTypes().length, 24);
     assert.equal(connectorFor("nope"), null);
   });
 });

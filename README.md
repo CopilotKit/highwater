@@ -18,7 +18,7 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md).
 
 ## What it does
 
-- **Hourly collection.** `collect` runs each hour and reads each source when it is due: every hour for GitHub, Depot, OpenAI, Anthropic, OpenRouter, xAI, the card ledgers (Brex, Ramp, Mercury) and billing mail; every 6 hours for AWS, GCP, Azure, Datadog, Vercel, Neon, Railway, Cloudflare, Expo, PostHog, LangSmith and Plaid (`every_hours` on a connector changes it). Each source is read into Postgres at the lowest level the vendor reports, with list price, discount and net kept apart.
+- **Hourly collection.** `collect` runs each hour and reads each source when it is due: every hour for GitHub, Depot, OpenAI, Anthropic, OpenRouter, xAI, the card ledgers (Brex, Ramp, Mercury) and billing mail; every 6 hours for AWS, GCP, Azure, Datadog, Vercel, Neon, Railway, Cloudflare, Expo, PostHog, LangSmith, ElevenLabs and Plaid (`every_hours` on a connector changes it). Each source is read into Postgres at the lowest level the vendor reports, with list price, discount and net kept apart.
 - **A raw store.** Every vendor response is stored as it was read. All rules (service mapping, card rules, exclusions, pricing) run over the stored responses, so a rule change is `npm run highwater -- rederive`, not a re-read from the vendor.
 - **Accrued and cash.** Accrued is what was used, on the day it was used. Cash is what was paid, on the day the charge or invoice posted. The dashboard shows both on one scale; they differ mostly by billing lag and prepaid credits.
 - **Checks and alerts.** Spike, week over week, month running over, budget, new spender, payment problem, card near limit, stale source, and paying an account you cannot see (below). Slack posts when an alert opens and when its level rises; a new or raised CRITICAL alert mentions people. A morning digest, one message: open alerts, source health, what opened on the slower checks (week over week, new spender) and what closed since the last digest, and the AI keys at WARN or above; with `outputs.digest.chart` on, that text is the comment of the daily spend chart. An optional Notion tracker and a heartbeat URL.
@@ -52,6 +52,7 @@ The screenshots come from the website and use invented figures.
 | `anthropic` | Anthropic Admin API cost, by API key and model |
 | `openrouter` | OpenRouter credit spend, by API key and model |
 | `xai` | xAI API spend, by API key and usage line (model and token type), from the Management API |
+| `elevenlabs` | ElevenLabs overage (usage-based billing) added each day, from daily snapshots of the subscription; the plan fee stays a card charge |
 | `claude-code` | Claude Code usage pushed over OpenTelemetry (OTLP/HTTP metrics) to `POST /otlp/v1/metrics`, by person and model; reported usage, never added to totals |
 | `brex` | Brex card charges, cards, limits and declines (a card ledger) |
 | `plaid` | **Experimental, needs testers.** Card charges and cards from linked accounts through the Plaid Transactions API (a card ledger; no MCC, cardholders or declines). See [docs/connectors.md](docs/connectors.md#experimental-needs-testers) |

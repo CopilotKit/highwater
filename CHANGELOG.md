@@ -5,6 +5,7 @@ Each release has a section here. The release workflow uses the section as the Gi
 ## Unreleased
 
 - **New connector: xAI (`xai`).** With `XAI_MANAGEMENT_KEY` set, `collect` reads daily xAI API spend by API key and usage line from the Management API usage series, and the `runway` command watches every API key (24 h and 7 day spend, key age from `createTime`, disabled or expired keys), the prepaid balance and the postpaid spending limit, all read from the API. The team comes from the management key; nothing is kept by hand. A failed read is a failed provider, like the other AI connectors, and xAI keys are on the digest's AI keys line.
+- **New connector: ElevenLabs (`elevenlabs`).** With `ELEVENLABS_API_KEY` set, `collect` stores a daily snapshot of the subscription (`GET /v1/user/subscription`) and derives the overage added each day. The `runway` command watches the workspace's credits used against the plan limit: URGENT at 95%, CRITICAL when used up with overage off, URGENT when passed with uncapped overage (flagged on the alert, with the overage so far and the next invoice). The watch counts credits, not dollars, so its alerts say credits and its Notion history rows leave the USD columns empty. It is on the digest's AI keys line; a failed read is a failed provider.
 
 ## 0.11.4 (2026-12-16)
 

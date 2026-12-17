@@ -51,7 +51,7 @@ export interface Config {
   runway: ChecksConfig["runway"];
 }
 
-export const AI_PLATFORMS = ["openrouter", "openai", "anthropic", "xai"] as const;
+export const AI_PLATFORMS = ["openrouter", "openai", "anthropic", "xai", "elevenlabs"] as const;
 
 function toDate(s: string, what: string): Date {
   const d = new Date(s);
@@ -59,7 +59,7 @@ function toDate(s: string, what: string): Date {
   return d;
 }
 
-/** The enabled AI connectors (openrouter, openai, anthropic, xai). A disabled one adds no limits and no key. */
+/** The enabled AI connectors (openrouter, openai, anthropic, xai, elevenlabs). A disabled one adds no limits and no key. */
 export function aiConnectors(c: SpendConfig): ConnectorConfig[] {
   return c.connectors.filter((k) => k.enabled && (AI_PLATFORMS as readonly string[]).includes(k.type));
 }

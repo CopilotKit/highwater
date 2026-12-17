@@ -102,7 +102,7 @@ Give each connector the narrowest read-only access its vendor offers. The config
 | `plaid` (experimental) | `PLAID_CLIENT_ID` and `PLAID_SECRET` for the Transactions product, `PLAID_ENV` (`sandbox` or `production`), and `PLAID_ACCESS_TOKENS`: one access token per linked Item, comma-separated |
 | `mercury` (experimental) | A Mercury Read Only API token (with its `secret-token:` prefix) |
 | `billing-mail` | An internal OAuth client and refresh token for the billing mailbox, scope `gmail.readonly` |
-| `openai`, `anthropic`, `openrouter`, `xai` | The vendor's admin or management key (read usage and keys) |
+| `openai`, `anthropic`, `openrouter`, `xai`, `elevenlabs` | The vendor's admin or management key (read usage and keys) |
 | Slack output | An incoming webhook per channel. For the digest chart (`outputs.digest.chart`): a bot token (`outputs.slack.bot_token_env`) with `files:write`, `channels:read` and `groups:read`, and the bot a member of the channel |
 | Notion output | An internal integration shared only with the spend page and the databases in it (alerts, and the runway's daily history if `history_database_id` is set). A database created inside the shared page inherits the share |
 
@@ -151,7 +151,7 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `migrated` | After migrations run (`migrate`, `collect`, `runway`) | `applied`, `ms` |
 | `source_read` / `source_failed` | Each connector read in `collect` | `connector`, `from`, `to`, `backfill`, `inserted`, `updated`, `revised`, `removed`, `rejected`, `unreadable`, `duration_ms`; `error`, `name`, `code` on failure |
 | `openai_spend_limit_unreadable` | The runway read could not read an OpenAI org or project spend limit (401 or 403: the admin key lacks the scope). That limit watch is skipped; the key watches still come | `scope` (`organization` or `project`), `status` |
-| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `plaid_read`, `mercury_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`, `xai_read`) | counts, `invalid_amounts`, `ms` |
+| `<vendor>_read` | Inside each connector read (`github_month_read`, `aws_read`, `brex_read`, `ramp_read`, `plaid_read`, `mercury_read`, `depot_read`, `billing_mail_read`, `openai_read`, `openrouter_read`, `xai_read`, `elevenlabs_read`) | counts, `invalid_amounts`, `ms` |
 | `connector_experimental` | `collect` is about to read a connector that is experimental (`describe.experimental`); not for one `--only` leaves out, one not due, or one whose credentials are missing (it is not read); once per read | `connector`, `type`, `note` |
 | `openrouter_members_unavailable` | The runway read could not list the OpenRouter organization members (not an organization, or the key has no member access): keys get no owner from their creator, the read goes on | `error`; `message`, `code`, `stack` for an unexpected error |
 | `openrouter_members_skipped` | OpenRouter member rows with no string or numeric id were skipped; the read goes on | `rows` |

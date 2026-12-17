@@ -51,6 +51,8 @@ const selectName = (s: string) => s.replace(/,/g, " ").slice(0, 100);
 
 export function toRow(e: Evaluation, date: string): HistoryRow {
   const w = e.watch;
+  // The USD columns hold dollars only: a credit quota (Watch.unit) leaves them empty.
+  const dollars = (n: number | null) => (w.unit === "credits" ? null : round2(n));
   return {
     rowId: `${date}|${w.id}`,
     date,
@@ -61,11 +63,11 @@ export function toRow(e: Evaluation, date: string): HistoryRow {
     owner: w.kind === "key" ? w.owner ?? "unowned" : "account",
     team: w.team,
     project: w.project,
-    spend24hUsd: round2(w.spend24hUsd),
-    spend7dUsd: round2(w.spend7dUsd),
-    limitUsd: round2(w.limitUsd),
+    spend24hUsd: dollars(w.spend24hUsd),
+    spend7dUsd: dollars(w.spend7dUsd),
+    limitUsd: dollars(w.limitUsd),
     limitSource: w.limitUsd != null || w.kind !== "key" ? w.source : null,
-    remainingUsd: round2(w.remainingUsd),
+    remainingUsd: dollars(w.remainingUsd),
     hoursLeft: e.hoursLeft == null ? null : Math.round(e.hoursLeft * 10) / 10,
     level: LEVEL_NAMES[e.level],
   };

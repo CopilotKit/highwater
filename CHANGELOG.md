@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.9 (2026-12-17)
 
 - **Each connector's read has a 4-minute time budget.** On 0.11.8 the deploy's first Railway read took 12 minutes (a month or billing period is about 4 minutes, one project at a time), writing its facts took 2.5 more, and the deploy check (`collect_done` within 15 minutes) rolled the deploy back. Now a read starts no span, and the collector no chunk, that the longest span read so far would carry past 4 minutes (`READ_BUDGET_MS`, `CollectContext.deadline`, checked in the shared read loop). A span already started is read to its end, and a read's first span is always read, so every run moves on. What was read is stored, marked read and derived. The spans not started are gaps (`read time budget`, logged as `read_budget_stop`), and the next collect reads on from the first of them, whatever the connector's schedule.
 - **Every connector that books a provider total spreads it with the shared allocator.** Before, a total was booked whole on one day. Now it is spread over the days of its period by usage share, or evenly by time when there is no usage (a plan, seats or a subscription has none). Each total is booked in whole cents that add up to it.

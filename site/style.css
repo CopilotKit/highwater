@@ -939,21 +939,38 @@ code {
   font-family: var(--sans);
 }
 
-/* Accrued vs cash: two small bar charts on one scale */
-.ac-panel .axis text,
-.ac-panel .note {
-  font-size: 12.5px;
+/* Accrued vs cash: cumulative spend, two lines on one scale.
+   Colours live on the SVG elements themselves, so a stale cached
+   stylesheet can never leave them at the SVG default of black. */
+.ac-panel {
+  align-self: start;
 }
-.ac-panel .ttl {
-  fill: var(--text-primary);
-  font-size: 14px;
+.ac-panel .demo-body {
+  padding-top: 16px;
+}
+.ac-panel svg {
+  max-width: 480px;
+  margin: 0 auto;
+}
+.ac-panel .demo-body svg text {
+  font-size: 12px;
+}
+.ac-panel .ac-label {
   font-weight: 600;
 }
-.ac-panel .note.hi {
-  fill: var(--text-primary);
+.ac-panel .hit path {
+  pointer-events: stroke;
 }
-.ac-panel .bars path {
-  fill: var(--blue);
+/* Keep chart text at 12px or more where the chart renders narrow */
+@media (min-width: 769px) and (max-width: 900px) {
+  .ac-panel .demo-body svg text {
+    font-size: 15px;
+  }
+}
+@media (max-width: 480px) {
+  .ac-panel .demo-body svg text {
+    font-size: 16px;
+  }
 }
 .ac-panel .chart-cap {
   color: var(--text-secondary);

@@ -152,6 +152,11 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.deepEqual((await run(open, "2026-12-10T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
         // The period starts Nov 13 (23:09 UTC): its first read is dated on that day.
         assert.equal(await sum("2026-11-13", "2026-12-11"), 100);
+        // The period has ended, its invoice has not posted: it keeps its last current-usage figure, not the list rates.
+        const between = { currentUsage: 10, billingPeriod: posted.billingPeriod, invoices: [] };
+        assert.deepEqual((await run(between, "2026-12-14T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
+        assert.equal(await sum("2026-11-13", "2026-12-13"), 100);
+        assert.equal(await sum("2026-12-13", "2026-12-15"), 10);
         // Six days later the invoice has posted: the read covers the last days only, the derive re-books the period.
         assert.deepEqual((await run(posted, "2026-12-16T21:00:00Z")).sources.map((x) => x.state), ["ok"]);
         assert.equal(await sum("2026-11-13", "2026-12-13"), 280);

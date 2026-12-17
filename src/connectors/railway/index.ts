@@ -479,18 +479,22 @@ interface Billed {
 }
 
 /**
- * The days Railway put a dollar figure on: each closed invoice's period [start, end), then the open period from its
- * start (days an invoice already covers stay the invoice's).
+ * The days Railway put a dollar figure on: each closed invoice's period [start, end), then each period's last
+ * current-usage figure for the days no invoice covers (the open period, and a period that has ended before its invoice
+ * posted: it keeps its last figure until the invoice replaces it).
  */
 function billedPeriods(invoices: RailwayInvoice[], current: RailwayCurrent[], today: string): Billed[] {
   const out: Billed[] = invoices
     .filter(BILLED)
     .filter((i) => i.periodEnd.slice(0, 10) <= today)
     .map((i) => ({ from: i.periodStart.slice(0, 10), until: i.periodEnd.slice(0, 10), usd: invoiceUsageDollars(i), bookOn: i.periodEnd.slice(0, 10), source: "invoice" as const }));
-  const open = [...current].filter((c) => typeof c.currentUsage === "number" && isDay(c.periodStart?.slice(0, 10))).sort((a, b) => b.periodStart.localeCompare(a.periodStart))[0];
-  if (open) {
-    const from = out.reduce((m, b) => (b.until > m ? b.until : m), open.periodStart.slice(0, 10));
-    out.push({ from, until: open.periodEnd.slice(0, 10), usd: open.currentUsage!, bookOn: null, source: "current" });
+  const invoiced = out.reduce((m, b) => (b.until > m ? b.until : m), "");
+  const figures = [...current].filter((c) => typeof c.currentUsage === "number" && isDay(c.periodStart?.slice(0, 10)) && isDay(c.periodEnd?.slice(0, 10))).sort((a, b) => a.periodStart.localeCompare(b.periodStart));
+  for (const c of figures) {
+    const start = c.periodStart.slice(0, 10);
+    const from = invoiced > start ? invoiced : start;
+    if (from >= c.periodEnd.slice(0, 10)) continue;
+    out.push({ from, until: c.periodEnd.slice(0, 10), usd: c.currentUsage!, bookOn: null, source: "current" });
   }
   return out;
 }

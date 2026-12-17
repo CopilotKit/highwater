@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
-import { railway, railwayFacts, type RailwayOptions } from "../src/connectors/railway/index.ts";
+import { railway, railwayFacts, type RailwayOptions, type RailwayUsage } from "../src/connectors/railway/index.ts";
 import type { CollectContext, FactInput } from "../src/connectors/types.ts";
 import { connect, loadFacts, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
@@ -156,6 +156,19 @@ describe("railway dollars come from Railway", () => {
         assert.ok(Math.abs(usd(r.facts, (f) => f.date >= "2026-12-01") - (inDecember + 20 + 200)) < 0.1);
     });
 
+    it("a period read as one span ends its spread at the period's end, not at midnight before it", () => {
+        // The closed period runs Nov 13 23:09:58 to Dec 13 23:09:58: read as one span, the row's last day is Dec 12 and
+        // the query ran to Dec 13 23:09:58. Dec 13 holds almost a whole day of the period.
+        const row: RailwayUsage = { day: "2026-11-13", to: "2026-12-12", at: "2026-11-13T23:09:58.000Z", project_id: "p-web", service_id: "s-web", environment_id: "e-prod", measurement: "MEMORY_USAGE_GB", value: 1_000 };
+        const r = railwayFacts([row], [], CUSTOMER.invoices, [], R, "2026-11-01", "2026-12-17", "2026-12-17");
+        const span = Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-11-13T23:09:58.000Z");
+        const perDay = 280 * (86_400_000 / span);
+        const dec13 = 280 * ((Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-12-13T00:00:00.000Z")) / span);
+        assert.equal(usd(r.facts, usage("2026-11-13", "2026-12-14")), 280);
+        assert.ok(Math.abs(usd(r.facts, usage("2026-12-13", "2026-12-14")) - dec13) < 0.02, String(usd(r.facts, usage("2026-12-13", "2026-12-14"))));
+        assert.ok(Math.abs(usd(r.facts, usage("2026-11-20", "2026-11-21")) - perDay) < 0.02, String(usd(r.facts, usage("2026-11-20", "2026-11-21"))));
+    });
+    
     it("the open period's usage dollars add up to Railway's current-usage dollars", async () => {
         const out = await railway.collect!(ctx(R, railwayFake(), "2026-12-14", "2026-12-16", "2026-12-16T20:00:00Z"));
         assert.equal(usd(out.facts, usage("2026-12-13", "2026-12-17")), 50);

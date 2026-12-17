@@ -559,13 +559,16 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     const rows = usage.filter((u) => isDay(u.day) && periodOf(rowAt(u)) === p);
     for (const x of split(p.usd, rows.map((u) => ({ key: u, weight: weight(u) })))) dollars.set(x.key, x.amount);
   }
-  // A row of more than a day (a month or a period read whole) is spread over its days, ending at its period's end.
+  // A row of more than a day (a month or a period read whole) is spread over its days, ending at its period's end. A
+  // span read up to a period's end that is not midnight (Nov 13 23:09 to Dec 13 23:09) has its last whole day the day
+  // before (Dec 12): its query ran on to the period's end, so the spread does too.
   const rowParts = (u: RailwayUsage) => {
     const amount = dollars.get(u) ?? weight(u);
     if (!isDay(u.day) || !isDay(u.to) || u.to === u.day) return [{ u, day: u.day, share: 1, amount }];
     const p = periodOf(rowAt(u));
-    const end = `${addDays(u.to, 1)}T00:00:00.000Z`;
-    return overDays(amount, rowAt(u), p && p.until < end ? p.until : end).map((d) => ({ u, ...d }));
+    const next = addDays(u.to, 1);
+    const end = `${next}T00:00:00.000Z`;
+    return overDays(amount, rowAt(u), p && (p.until < end || p.until.slice(0, 10) === next) ? p.until : end).map((d) => ({ u, ...d }));
   };
   b.each(usage.flatMap(rowParts), (x) => x.day, ({ u, share, amount }, day) => {
     const def = MEASUREMENTS[u.measurement];
@@ -702,7 +705,7 @@ export const railway: Connector<RailwayOptions> = {
     onePerType: true,
   },
   options: optionsSchema as Connector<RailwayOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchRailway,
   derive: deriveRailway,
   collect: collectRailway,

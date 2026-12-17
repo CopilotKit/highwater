@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.7 (2026-12-17)
 
 - **Spend uses the dollars each provider reports; no usage times a price table where the provider gives a figure.**
   - **Railway:** a closed billing period's usage is its invoice (the total less the plan and top-up lines), split over projects, services and days by usage share. The open period is Railway's current usage (`customer.currentUsage`), and the invoice trues it up when it posts: every Railway derive re-books the last 40 days from the raw store (`rederiveDays`). The published per-unit rates now only weigh one measurement against another; they set dollars only for days no invoice or current figure covers, logged as `railway_estimated`.

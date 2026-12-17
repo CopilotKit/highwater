@@ -177,12 +177,11 @@ it("checks an invoice's metered lines against the priced usage only when every d
     const out = await railway.fetch!(ctx(R_OPTIONS, f, logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
     assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request" }]);
     const usage = out.records.filter((r) => r.kind === "railway.usage").map((r) => r.key).sort();
-    assert.deepEqual(usage, ["2026-11-13|2026-11-13|p-bad", "2026-11-13|2026-11-13|p-two", "2026-11-13|2026-11-13|p-web"]);
+    // Nothing for the failed project: a record a good read stored for it stays as it is (no stand-in that would replace it).
+    assert.deepEqual(usage, ["2026-11-13|2026-11-13|p-two", "2026-11-13|2026-11-13|p-web"]);
     assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-11-13" && /Problem processing request/.test(String(l.error))));
-    // The failed project keeps its project-level total from the workspace query, so the month is not understated.
     const facts = (await railway.collect!(ctx(R_OPTIONS, f, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"))).facts.map(line).sort();
     assert.deepEqual(facts.filter((x) => x.includes("vCPU")), [
-      "2026-11-13 usage usage broken > (no service) > (no environment) > vCPU net 20.00 list 20.00 qty 43200",
       "2026-11-13 usage usage second > api > production > vCPU net 20.00 list 20.00 qty 43200",
       "2026-11-13 usage usage website > api > production > vCPU net 20.00 list 20.00 qty 43200",
     ]);
@@ -193,6 +192,20 @@ it("checks an invoice's metered lines against the priced usage only when every d
     await assert.rejects(railway.fetch!(ctx(R_OPTIONS, all, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z")), (e: unknown) => e instanceof ApiError && /Problem processing request/.test(e.message));
     const ws = fakeVendors([], (u, b) => (u.host === "backboard.railway.com" && JSON.stringify((b?.variables as Json | undefined)?.g) === '["PROJECT_ID"]' ? problem : threeProjects(() => projectDay("s-api"))(u, b)));
     await assert.rejects(railway.fetch!(ctx(R_OPTIONS, ws, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z")), (e: unknown) => e instanceof ApiError && /Problem processing request/.test(e.message));
+  });
+
+  it("a project query refused for auth (HTTP 401/403, or GraphQL Not Authorized) fails the read, never a gap", async () => {
+    const notAuthorized = fakeVendors([], threeProjects((p) => (p === "p-bad" ? { errors: [{ message: "Not Authorized" }], data: null } : projectDay("s-api"))));
+    await assert.rejects(railway.fetch!(ctx(R_OPTIONS, notAuthorized, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z")), (e: unknown) => e instanceof ApiError && /usage failed \(HTTP 200\): Not Authorized/.test(e.message));
+    for (const status of [401, 403]) {
+      const inner = fakeVendors([], threeProjects(() => projectDay("s-api")));
+      const f: FetchLike = async (url, init) => {
+        const v = ((init?.body ? JSON.parse(init.body) : {}) as Json).variables as Json | undefined;
+        if (v?.p === "p-bad") return { ok: false, status, json: async () => ({}) };
+        return inner(url, init);
+      };
+      await assert.rejects(railway.fetch!(ctx(R_OPTIONS, f, [], "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z")), (e: unknown) => e instanceof ApiError && e.status === status, `HTTP ${status}`);
+    }
   });
 
   it(`never has more than ${RAILWAY_USAGE_CONCURRENCY} usage queries in flight (Railway refuses more than 16 per client)`, async () => {
@@ -429,6 +442,51 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal((await lastRuns(db)).get("rw_gap")?.gaps ?? null, null);
     const cov2 = await db.query<{ from_day: string; to_day: string }>("select from_day::text, to_day::text from raw_fetch where connector = 'rw_gap'");
     assert.ok(cov2.rows.some((r) => r.from_day <= "2026-11-01" && r.to_day === "2026-12-12"), JSON.stringify(cov2.rows));
+  });
+
+  it("a day read cleanly keeps its spend when a later run's project query for it fails: never counted twice", async () => {
+    const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-12-08 }
+connectors:
+  rw_twice: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+    const node = (id: string, name: string) => ({ node: { id, name, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+    // `failBad`: every p-bad project query answers Railway's "Problem processing request" (HTTP 200).
+    const vendor = (failBad: boolean): FetchLike => async (_url, init) => {
+      const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+      const q = String(b?.query ?? "");
+      const v = (b?.variables ?? {}) as Json;
+      if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-web", "website"), node("p-bad", "broken")] } } });
+      if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [] } } } });
+      if (!q.includes("usage(")) return missing;
+      if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+      if (failBad && v.p === "p-bad") return ok({ errors: [{ message: "Problem processing request" }], data: null });
+      return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+    };
+    const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+    const logs: Json[] = [];
+    const run = (failBad: boolean, now: string) => collectOnce({ config, db, env, now: new Date(now), fetchImpl: vendor(failBad), log: (m) => logs.push(m), outputs: new LogOutputs(() => {}), notion: null, only: ["rw_twice"], force: true });
+    const spend = async () => {
+      const facts = (await loadFacts(db, "2026-12-01")).filter((f) => f.connector === "rw_twice" && f.net !== 0);
+      const byDay = new Map<string, number>();
+      for (const f of facts) byDay.set(f.day, Math.round(((byDay.get(f.day) ?? 0) + f.net) * 100) / 100);
+      return { byDay: Object.fromEntries([...byDay].sort()), facts: facts.length };
+    };
+
+    assert.deepEqual((await run(false, "2026-12-12T21:00:00Z")).sources.map((x) => `${x.connector} ${x.state}`), ["rw_twice ok"]);
+    const clean = await spend();
+    assert.ok(Object.keys(clean.byDay).includes("2026-12-11"), JSON.stringify(clean));
+
+    // The next run re-reads its lookback days, and p-bad's query fails for each of them.
+    assert.deepEqual((await run(true, "2026-12-12T22:00:00Z")).sources.map((x) => `${x.connector} ${x.state}`), ["rw_twice ok"]);
+    assert.ok(logs.some((l) => l.event === "railway_usage_gap" && l.project === "p-bad" && l.from === "2026-12-11"));
+    assert.deepEqual(await spend(), clean);
   });
 
   it("an Expo backfill_from older than its billing-period walk is clipped to its history (logged), not a failed read", async () => {

@@ -1,6 +1,6 @@
 import { envName, number, object, record, string } from "../../config/schema.ts";
 import { safeError } from "../../errors.ts";
-import { unexpectedShape } from "../../http.ts";
+import { ApiError, unexpectedShape } from "../../http.ts";
 import { addDays, isoDay, tieredSpans } from "../../time.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
@@ -151,15 +151,22 @@ async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promis
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
+/** A query refused for auth: the token is wrong or lost access, so the read fails rather than leaving a gap. */
+function refused(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403 || /not authori[sz]ed/i.test(err.message));
+}
+
 /**
  * The vendor read: project names and invoices, then per span the projects that used anything and each one's usage per
  * service and environment. Only read queries are sent (the token can also write: Railway has no read-only token).
  *
  * One project's usage query that fails (Railway answers some project-months with "Problem processing request") is a
- * gap, not a failed read: it is logged (`railway_usage_gap`), the project keeps its project-level total from the
- * workspace query, the other projects are read, and the gap goes back to the run (FetchOutput.gaps), which reads that
- * span again next time. The read fails when the project names, the invoices or a span's workspace query fail, or when
- * every project query fails.
+ * gap, not a failed read: it is logged (`railway_usage_gap`), the other projects are read, and the gap goes back to
+ * the run (FetchOutput.gaps), which reads that span again next time. Nothing is returned for that project and span, so
+ * the record a good read stored for it stays, and so do its facts (the gap keeps the derive from removing them). A
+ * project-total stand-in would replace that record with rows under other path keys, and the spend would count twice.
+ * The read fails when the project names, the invoices or a span's workspace query fail, when every project query
+ * fails, or when a project query is refused for auth (HTTP 401/403, GraphQL "Not Authorized"): the token is wrong.
  */
 export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise<FetchOutput> {
   const started = Date.now();
@@ -196,12 +203,12 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         try {
           perProject.set(p, (await usageRows(client, { p, s, e, m: measurements, g: ["SERVICE_ID", "ENVIRONMENT_ID"] })).map((r) => row(p, r)));
         } catch (err) {
+          if (refused(err)) throw err;
           failed++;
           firstError ??= err;
           const error = safeError(err);
-          ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: its project total is kept, and the next run reads this span again" });
+          ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: what was stored for it stays, and the next run reads this span again" });
           gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error });
-          perProject.set(p, byProject.filter((r) => r.tags?.projectId === p).map((r) => row(p, r)));
         }
       });
       for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);

@@ -450,11 +450,11 @@ export interface Connector<O = unknown> {
   /** Validates the connector's own config block (everything except the common keys). */
   options: Schema<O>;
   /**
-   * Service ids the config names in this connector's options, with their path inside the block.
-   * They must be declared under `services`. Built-in defaults are left out: undeclared services from
-   * defaults land in the uncategorized category by design.
+   * Service ids this connector books facts under, with their path inside the block. Those the config names must be
+   * declared under `services`; a built-in default (`builtIn`) need not be (an undeclared one lands in the uncategorized
+   * category by design). Every one counts for the spend source (config: a service's one enabled vendor connector).
    */
-  serviceRefs?(options: O): { path: string; id: string }[];
+  serviceRefs?(options: O): { path: string; id: string; builtIn?: boolean }[];
   /**
    * The SpendSource capability (a card or payment ledger, spend-source/index.ts): the transaction ids its options review
    * (reviewed_charges), each with whether it is cleared as business. Only ledgers have it; the core never asks which vendor a ledger is.

@@ -202,7 +202,7 @@ export const azureCost: Connector<AzureOptions> = {
     onePerType: true,
   },
   options: optionsSchema as Connector<AzureOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchAzure,
   derive: deriveAzure,
   collect: viaRaw(fetchAzure, deriveAzure),

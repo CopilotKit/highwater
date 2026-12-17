@@ -244,7 +244,7 @@ export const gcpBilling: Connector<GcpOptions> = {
     // line up with months for the "paying an account we cannot see" check.
   },
   options: optionsSchema as Connector<GcpOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchGcp,
   derive: deriveGcp,
   collect: viaRaw(fetchGcp, deriveGcp),

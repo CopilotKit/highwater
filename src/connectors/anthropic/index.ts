@@ -40,7 +40,7 @@ export const anthropic: Connector<AnthropicOptions> = {
     onePerType: true,
   },
   options: optionsSchema as Connector<AnthropicOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchAnthropicSpend,
   derive: deriveAnthropicSpend,
   collect: collectAnthropicSpend,

@@ -303,7 +303,7 @@ export const awsCostExplorer: Connector<AwsOptions> = {
     history: vendorHistory(420),
   },
   options: optionsSchema,
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchAws,
   derive: deriveAws,
   collect: viaRaw(fetchAws, deriveAws),

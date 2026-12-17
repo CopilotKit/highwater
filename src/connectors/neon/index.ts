@@ -321,7 +321,7 @@ export const neon: Connector<NeonOptions> = {
     onePerType: true,
   },
   options: optionsSchema as Connector<NeonOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchNeon,
   derive: deriveNeon,
   collect: collectNeon,

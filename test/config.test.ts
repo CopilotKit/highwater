@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { aiMonitorConfig } from "../src/ai-config.ts";
 import { checkEnv, ConfigError, loadConfig, parseConfig, printable } from "../src/config/index.ts";
+import { spendSourceCounts } from "../src/spend/series.ts";
 import { KvState, type KvLike } from "../src/state.ts";
 import { fixtureSpendConfig } from "./helpers.ts";
 
@@ -148,10 +149,22 @@ describe("config validation (CR round 1)", () => {
     for (const p of ["exclude[0].card", "exclude[1]: needs at least one", "exclude[2].mcc[0]"]) assert.ok(b.some((m) => m.startsWith(`connectors.cards.${p}`)), `${p} in ${b.join("\n")}`);
   });
 
-  it("a service two connectors feed must name its spend source (primary_connector)", () => {
-    const two = (primary: string) => issues(`version: 1\norg: { name: X }\nconnectors:\n  gh: { type: github, orgs: [o], auth: { token_env: GH_TOKEN }, products: { actions: ci } }\n  cards: { type: brex, merchants: [{ match: github, service: ci }] }\nservices:\n  ci: { category: ci${primary} }\n`);
-    assert.ok(two("").some((m) => m.startsWith("services.ci.primary_connector: is required")), two("").join("\n"));
-    assert.deepEqual(two(", primary_connector: gh"), []);
+it("a service a vendor connector books is counted from that connector, without a primary_connector line", () => {
+  // LangSmith books its totals under its built-in service id; the card pays the same service. With no hand-set
+  // primary_connector the card lines were added on top of the connector's (counted twice).
+  const ls = (primary: string, enabled = "") => parseConfig(`version: 1\norg: { name: X }\nconnectors:\n  ls: { type: langsmith, auth: { api_key_env: LS_KEY }${enabled} }\n  cards: { type: brex, merchants: [{ match: langchain, service: langsmith }] }\nservices:\n  langsmith: { category: ai-tooling${primary} }\n`);
+  assert.equal(ls("").services.find((s) => s.id === "langsmith")!.primary_connector, "ls");
+  const counts = spendSourceCounts(ls(""), "cards", [{ service: "langsmith" }]);
+  assert.deepEqual([counts.counted, counts.paymentOnly], [{}, { langsmith: 1 }]);
+  // A primary_connector set by hand stays; a disabled vendor connector is not the spend source.
+  assert.equal(ls(", primary_connector: cards").services.find((s) => s.id === "langsmith")!.primary_connector, "cards");
+  assert.equal(ls("", ", enabled: false").services.find((s) => s.id === "langsmith")!.primary_connector, "cards");
+  const two = (primary: string) => issues(`version: 1\norg: { name: X }\nconnectors:\n  gh: { type: github, orgs: [o], auth: { token_env: GH_TOKEN }, products: { actions: ci } }\n  cards: { type: brex, merchants: [{ match: github, service: ci }] }\nservices:\n  ci: { category: ci${primary} }\n`);
+  assert.deepEqual(two(""), []);
+  // Two vendor connectors on one service: which is its spend is a choice, so it must be named.
+  const both = (primary: string) => issues(`version: 1\norg: { name: X }\nconnectors:\n  gh: { type: github, orgs: [o], auth: { token_env: GH_TOKEN }, products: { actions: ci } }\n  dp: { type: depot, service: ci, price_per_minute: { default: 0.004 }, auth: { token_env: DP_TOKEN } }\nservices:\n  ci: { category: ci${primary} }\n`);
+  assert.ok(both("").some((m) => m.startsWith("services.ci.primary_connector: is required")), both("").join("\n"));
+  assert.deepEqual(both(", primary_connector: gh"), []);
     const m = issues(`version: 1\norg: { name: X }\nconnectors:\n  mail: { type: billing-mail, rules: [{ subject: "[x", type: failed }] }\n`);
     assert.ok(m.some((x) => x.startsWith("connectors.mail.rules[0].subject")), m.join("\n"));
   });

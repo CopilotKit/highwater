@@ -158,7 +158,7 @@ export const posthog: Connector<PosthogOptions> = {
         onePerType: true,
     },
     options: optionsSchema as Connector<PosthogOptions>["options"],
-    serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+    serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
     fetch: fetchPosthog,
     derive: derivePosthog,
     collect: collectPosthog,

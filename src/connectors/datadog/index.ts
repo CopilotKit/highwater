@@ -255,7 +255,7 @@ export const datadog: Connector<DatadogOptions> = {
     payments: { kind: "monthly", feeRate: 0, feeMin: 0, tolerance: 0.02, graceDays: 5, dueDays: 45 },
   },
   options: optionsSchema as Connector<DatadogOptions>["options"],
-  serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+  serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
   fetch: fetchDatadog,
   derive: deriveDatadog,
   collect: collectDatadog,

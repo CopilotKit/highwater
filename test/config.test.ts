@@ -81,7 +81,7 @@ describe("config", () => {
   it("builds the AI key monitor view: limits from connectors, owners from contributor rules", () => {
     const a = aiMonitorConfig(fixtureSpendConfig());
     assert.equal(a.limits.balances[0].platform, "openai");
-    assert.equal(a.limits.projectLimits[0].projectId, "proj_learning");
+    assert.ok(!("projectLimits" in a.limits)); // project and org limits are read from the OpenAI API, not the config
     assert.deepEqual(a.owners.mentions.critical, ["alex", "sam"]);
     assert.equal(a.owners.keys.find((k) => k.keyId === "or_hash_ci")!.slackId, "U0CIOWNER");
     assert.equal(a.timeZone, "America/Los_Angeles");
@@ -177,6 +177,27 @@ describe("config validation (CR round 1)", () => {
 
   it("E24: loadConfig keeps the read error code", async () => {
     await assert.rejects(loadConfig("/nonexistent/highwater.yaml"), (e: unknown) => e instanceof ConfigError && /ENOENT/.test(e.message));
+  });
+
+  it("openai's org and project limits are read from the API: a hand-kept org_limit or project_limits is a config error", () => {
+    for (const k of ["org_limit: { monthly: 5 }", "project_limits: []"]) {
+      const found = issues(`version: 1\norg: { name: X }\nconnectors:\n  oa: { type: openai, limits: { ${k} } }\n`);
+      assert.ok(found.some((m) => m.startsWith(`connectors.oa.limits.${k.split(":")[0]}`)), `${k}: ${found.join("\n")}`);
+    }
+  });
+
+  it("keys nothing reads are config errors, not silently accepted: fx, org.week_start, taxonomy.tags, contributor set.tags", () => {
+    const base = "version: 1\norg: { name: X }\n";
+    const cases: [string, string][] = [
+      [`${base}fx: { provider: static, rates: { EUR: 1.1 } }\n`, "fx"],
+      ["version: 1\norg: { name: X, week_start: sunday }\n", "org.week_start"],
+      [`${base}taxonomy: { tags: { team: { values: [a] } } }\n`, "taxonomy.tags"],
+      [`${base}contributors:\n  - match: { connector: oa, kind: key, id: k1 }\n    set: { owner: alex, tags: { team: platform } }\n`, "contributors[0].set.tags"],
+    ];
+    for (const [text, path] of cases) {
+      const found = issues(text);
+      assert.ok(found.some((m) => m.startsWith(path) && m.includes("unknown key")), `${path}: ${found.join("\n")}`);
+    }
   });
 
   it("E27: limits that only openai reads are rejected on openrouter and anthropic", () => {

@@ -120,7 +120,7 @@ const matchSchema = object({
 
 const contributorRuleSchema = object({
   match: matchSchema,
-  set: object({ owner: optional(string()), team: optional(string()), slack_id: optional(string()), tags: tagsSchema }),
+  set: object({ owner: optional(string()), team: optional(string()), slack_id: optional(string()) }),
 });
 
 const budgetSchema = object({
@@ -243,7 +243,6 @@ const rootSchema = object({
     name: string(),
     time_zone: string({ default: "UTC" }),
     currency: string({ default: "USD", pattern: /^[A-Z]{3}$/, hint: "an ISO 4217 code such as USD" }),
-    week_start: string({ default: "monday", enum: ["monday", "sunday"] }),
   }),
   storage: object({ database_url_env: envName("DATABASE_URL") }),
   // First vendor day to read on a fresh database (per connector, the first time it is read): backfill_from a date, or
@@ -256,7 +255,6 @@ const rootSchema = object({
   taxonomy: object({
     // A built-in category can be renamed or moved to another group; a new one needs both.
     categories: record(object({ name: string(), group: optional(string({ enum: CATEGORY_GROUPS })) }), { keyPattern: ID }),
-    tags: record(object({ values: list(string()) })),
   }),
   people: record(personSchema, { keyPattern: ID }),
   contributors: list(contributorRuleSchema),
@@ -264,7 +262,6 @@ const rootSchema = object({
   checks: checksSchema,
   alerts: alertsSchema,
   outputs: outputsSchema,
-  fx: object({ provider: string({ default: "static", enum: ["static"] }), rates: record(number({ min: 0 })) }),
   web: webSchema,
 });
 
@@ -311,14 +308,12 @@ export interface SpendConfig {
   connectors: ConnectorConfig[];
   services: ServiceConfig[];
   categories: Category[];
-  tags: Root["taxonomy"]["tags"];
   people: Record<string, PersonConfig>;
   contributors: ContributorRule[];
   budgets: BudgetConfig[];
   checks: ChecksConfig;
   alerts: AlertsConfig;
   outputs: OutputsConfig;
-  fx: Root["fx"];
   web: WebConfig;
 }
 
@@ -493,14 +488,12 @@ for (const s of services) {
     connectors,
     services,
     categories: [...categories.values()],
-    tags: root.taxonomy.tags,
     people,
     contributors: root.contributors,
     budgets: root.budgets,
     checks: root.checks,
     alerts: root.alerts,
     outputs: root.outputs,
-    fx: root.fx,
     web,
   };
 }
@@ -715,7 +708,6 @@ export function printable(c: SpendConfig, env: Record<string, string | undefined
     checks: c.checks,
     alerts: { ...c.alerts, live: isLive(c, env) },
     outputs: c.outputs,
-    fx: c.fx,
     web: {
       public_url: c.web.public_url,
       auth: c.web.auth && {

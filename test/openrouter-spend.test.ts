@@ -44,7 +44,7 @@ function fakeOpenRouter(calls: Call[], extra?: (u: URL) => Json | null, analytic
   };
 }
 
-const OPTIONS: OpenRouterOptions = { service: "openrouter", auth: { management_key_env: "OPENROUTER_MANAGEMENT_KEY" }, limits: { reviewed_at: null, reviewed_by: null, balance: null, org_limit: null, project_limits: [], auto_recharge: null } };
+const OPTIONS: OpenRouterOptions = { service: "openrouter", auth: { management_key_env: "OPENROUTER_MANAGEMENT_KEY" }, limits: { reviewed_at: null, reviewed_by: null, balance: null, auto_recharge: null } };
 
 function ctx(fetchImpl: FetchLike, logs: Json[], from = "2026-12-06", to = "2026-12-12"): CollectContext<OpenRouterOptions> {
   return { id: "openrouter", options: OPTIONS, secrets: { management_key_env: "or-mgmt-placeholder" }, window: { from, to, backfill: false }, now: new Date("2026-12-12T21:00:00Z"), fetchImpl, log: (m) => logs.push(m) };

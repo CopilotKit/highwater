@@ -38,7 +38,7 @@ function route(u: URL): Json | null {
   return null;
 }
 
-const OPTIONS: AnthropicOptions = { service: "anthropic", auth: { admin_key_env: "ANTHROPIC_ADMIN_KEY" }, limits: { reviewed_at: null, reviewed_by: null, balance: null, org_limit: null, project_limits: [], auto_recharge: null } };
+const OPTIONS: AnthropicOptions = { service: "anthropic", auth: { admin_key_env: "ANTHROPIC_ADMIN_KEY" }, limits: { reviewed_at: null, reviewed_by: null, balance: null, auto_recharge: null } };
 
 function ctx(fetchImpl: FetchLike, logs: Json[], from = "2026-12-06", to = "2026-12-12"): CollectContext<AnthropicOptions> {
   return { id: "anthropic", options: OPTIONS, secrets: { admin_key_env: "sk-ant-admin01-placeholder" }, window: { from, to, backfill: false }, now: new Date("2026-12-12T21:00:00Z"), fetchImpl, log: (m) => logs.push(m) };

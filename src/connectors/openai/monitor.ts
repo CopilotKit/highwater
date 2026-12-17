@@ -5,7 +5,7 @@ import type { Watch } from "../../types.ts";
 import { AmountCounter } from "../money.ts";
 import type { MonitorContext, MonitorResult } from "../types.ts";
 import { createdAtFrom, ownerFields, watch } from "../watch.ts";
-import { listAll, openaiClient, readCosts, type OpenAIKey, type OpenAIProject } from "./api.ts";
+import { listAll, openaiClient, readCosts, readSpendLimit, type OpenAIKey, type OpenAIProject, type SpendLimit, type SpendLimitRead } from "./api.ts";
 
 const MAX_LOOKBACK_DAYS = 180;
 export const OPENAI_LIMITS_URL = "https://platform.openai.com/settings/organization/limits";
@@ -40,7 +40,10 @@ function spendStats(b: DayBucket[], now: Date) {
   };
 }
 
-/** Key spend limits, project budgets, the org limit and the prepaid balance estimate, from one cost read. */
+/**
+ * Key, project and org hard spend limits (all read from the Admin API) and the prepaid balance estimate (the one
+ * hand-kept value: no Admin API endpoint reads the credit balance), from one cost read.
+ */
 export async function collectOpenAI(ctx: OpenAIMonitorContext): Promise<MonitorResult> {
   const started = Date.now();
   const { now, limits, owners } = ctx;
@@ -67,10 +70,21 @@ export async function collectOpenAI(ctx: OpenAIMonitorContext): Promise<MonitorR
   }));
   const monthEnd = nextReset("monthly", now);
   let keyCount = 0;
+  const unreadable: { scope: string; status: number }[] = [];
+  const limitOf = (scope: string, r: SpendLimitRead): SpendLimit | null => {
+    if ("unreadable" in r) {
+      unreadable.push({ scope, status: r.unreadable });
+      return null;
+    }
+    return r.limit;
+  };
+  const projectLimits: { project: OpenAIProject; limit: SpendLimit }[] = [];
 
   for (const p of projects) {
     const keys = await listAll<OpenAIKey>(client, `/projects/${encodeURIComponent(p.id)}/api_keys`);
     keyCount += keys.length;
+    const pl = limitOf("project", await readSpendLimit(client, `/projects/${encodeURIComponent(p.id)}/spend_limit`));
+    if (pl) projectLimits.push({ project: p, limit: pl });
     for (const k of keys) {
       const s = spendStats(bucketsFor(raw, (r) => r.api_key_id === k.id), now);
       const email = k.owner?.type === "user" ? k.owner.user?.email ?? null : null;
@@ -101,15 +115,15 @@ export async function collectOpenAI(ctx: OpenAIMonitorContext): Promise<MonitorR
   }
 
   const org = spendStats(bucketsFor(raw, () => true), now);
-  const monthly = (monthlyUsd: number, mtd: number) => ({ limitUsd: monthlyUsd, remainingUsd: monthlyUsd - mtd, resetAt: monthEnd, resetLabel: "monthly", source: "config" as const, consoleUrl: OPENAI_LIMITS_URL });
+  const monthly = (monthlyUsd: number, mtd: number) => ({ limitUsd: monthlyUsd, remainingUsd: monthlyUsd - mtd, resetAt: monthEnd, resetLabel: "monthly", source: "api" as const, consoleUrl: OPENAI_LIMITS_URL });
 
-  for (const pl of limits.projectLimits) {
-    const s = spendStats(bucketsFor(raw, (r) => r.project_id === pl.projectId), now);
-    watches.push(watch({ id: `openai#project_limit#${pl.projectId}`, platform: "openai", kind: "project_limit", name: `Project budget: ${pl.name}`, ref: pl.projectId, project: pl.name, ...monthly(pl.monthlyUsd, s.mtd), spend24hUsd: s.spend24h, spend7dUsd: s.spend7d, enforced: pl.enforced }));
+  for (const { project: p, limit: pl } of projectLimits) {
+    const s = spendStats(bucketsFor(raw, (r) => r.project_id === p.id), now);
+    watches.push(watch({ id: `openai#project_limit#${p.id}`, platform: "openai", kind: "project_limit", name: `Project budget: ${p.name}`, ref: p.id, project: p.name, ...monthly(pl.monthlyUsd, s.mtd), spend24hUsd: s.spend24h, spend7dUsd: s.spend7d, enforced: pl.enforced }));
   }
 
-  if (limits.orgLimit) {
-    const ol = limits.orgLimit;
+  const ol = limitOf("organization", await readSpendLimit(client, "/spend_limit"));
+  if (ol) {
     watches.push(watch({ id: "openai#org_limit#org", platform: "openai", kind: "org_limit", name: "OpenAI org monthly limit", ref: "org", ...monthly(ol.monthlyUsd, org.mtd), spend24hUsd: org.spend24h, spend7dUsd: org.spend7d, enforced: ol.enforced }));
   }
 
@@ -133,6 +147,7 @@ export async function collectOpenAI(ctx: OpenAIMonitorContext): Promise<MonitorR
     }));
   }
 
-  ctx.log?.({ event: "openai_read", projects: projects.length, keys: keyCount, cost_pages: read.pages, watches: watches.length, invalid_amounts: money.invalid, balance_beyond_lookback: balanceBeyondLookback, ms: Date.now() - started });
+  for (const u of unreadable) ctx.log?.({ event: "openai_spend_limit_unreadable", scope: u.scope, status: u.status });
+  ctx.log?.({ event: "openai_read", projects: projects.length, keys: keyCount, cost_pages: read.pages, watches: watches.length, project_limits: projectLimits.length, org_limit: ol != null, spend_limits_unreadable: unreadable.length, invalid_amounts: money.invalid, balance_beyond_lookback: balanceBeyondLookback, ms: Date.now() - started });
   return { watches, snapshots: [] };
 }

@@ -11,26 +11,19 @@ export interface LimitsConfig {
   reviewedAt: Date | null;
   reviewedBy: string | null;
   balances: { platform: Platform; amountUsd: number; asOf: Date }[];
-  orgLimits: { platform: Platform; monthlyUsd: number; enforced: boolean }[];
-  projectLimits: { platform: Platform; projectId: string; name: string; monthlyUsd: number; enforced: boolean }[];
   autoRecharge: Partial<Record<Platform, { enabled: boolean; floorUsd: number | null; amountUsd: number | null }>>;
 }
 
-/** The limits one AI connector's watches use, resolved from its `limits` block. The collector only reads these. */
+/** The hand-kept limits one AI connector's watches use, resolved from its `limits` block. OpenAI's org and project hard spend limits are read from its API (connectors/openai/monitor.ts). */
 export interface PlatformLimits {
   balance: { amountUsd: number; asOf: Date } | null;
-  orgLimit: { monthlyUsd: number; enforced: boolean } | null;
-  projectLimits: { projectId: string; name: string; monthlyUsd: number; enforced: boolean }[];
 }
 
 /** The resolved limits of the enabled connector of one type (config check allows one per AI type). */
 export function platformLimits(limits: LimitsConfig, platform: Platform): PlatformLimits {
   const b = limits.balances.find((x) => x.platform === platform);
-  const o = limits.orgLimits.find((x) => x.platform === platform);
   return {
     balance: b ? { amountUsd: b.amountUsd, asOf: b.asOf } : null,
-    orgLimit: o ? { monthlyUsd: o.monthlyUsd, enforced: o.enforced } : null,
-    projectLimits: limits.projectLimits.filter((x) => x.platform === platform).map(({ projectId, name, monthlyUsd, enforced }) => ({ projectId, name, monthlyUsd, enforced })),
   };
 }
 
@@ -73,7 +66,7 @@ export function aiConnectors(c: SpendConfig): ConnectorConfig[] {
 
 /** Build the AI key monitor config from the validated config file. */
 export function aiMonitorConfig(c: SpendConfig): Config {
-  const limits: LimitsConfig = { reviewedAt: null, reviewedBy: null, balances: [], orgLimits: [], projectLimits: [], autoRecharge: {} };
+  const limits: LimitsConfig = { reviewedAt: null, reviewedBy: null, balances: [], autoRecharge: {} };
   for (const k of aiConnectors(c)) {
     const l = (k.options as { limits: AiLimits }).limits;
     const p = k.type;
@@ -86,8 +79,6 @@ export function aiMonitorConfig(c: SpendConfig): Config {
       }
     }
     if (l.balance) limits.balances.push({ platform: p, amountUsd: l.balance.amount, asOf: toDate(l.balance.as_of, `connectors.${k.id}.limits.balance.as_of`) });
-    if (l.org_limit) limits.orgLimits.push({ platform: p, monthlyUsd: l.org_limit.monthly, enforced: l.org_limit.enforced });
-    for (const pl of l.project_limits) limits.projectLimits.push({ platform: p, projectId: pl.project_id, name: pl.name ?? pl.project_id, monthlyUsd: pl.monthly, enforced: pl.enforced });
     if (l.auto_recharge) limits.autoRecharge[p] = { enabled: l.auto_recharge.enabled, floorUsd: l.auto_recharge.floor, amountUsd: l.auto_recharge.amount };
   }
 

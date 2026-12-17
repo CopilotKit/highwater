@@ -38,7 +38,12 @@ export interface ListPage<T> {
 export interface AnthropicApiKey {
   id: string;
   name: string;
+  /** "active", "inactive", "expired" or "archived". */
   status?: string;
+  /** RFC 3339. */
+  created_at?: string;
+  /** null when the creator is not recorded (legacy, federated or system-made keys). */
+  created_by?: { type: "user" | "service_account"; id: string } | null;
   /** e.g. "sk-ant-api03-R2D...igAA": a prefix and the last 4 characters only. */
   partial_key_hint?: string | null;
   scope?: { type: "workspace"; workspace_id: string } | { type: "organization" } | null;
@@ -107,13 +112,17 @@ export function toAnthropicFacts(rows: CostRow[], service: string, n: Names): { 
   return b.result();
 }
 
-/** The Admin API client: the key and the API version on every request. */
+/** The Admin API client: the key and the API version on every request. Spend (here) and the runway monitor share it. */
+export function adminClient(o: { apiKey: string; fetchImpl: CollectContext<unknown>["fetchImpl"]; log?: CollectContext<unknown>["log"]; sleep?: (ms: number) => Promise<void> }): VendorClient {
+  return vendorClient({ source: SOURCE, base: BASE, headers: { "x-api-key": o.apiKey, "anthropic-version": VERSION }, fetchImpl: o.fetchImpl, log: o.log, ...(o.sleep ? { sleep: o.sleep } : {}) });
+}
+
 function anthropicClient(ctx: CollectContext<unknown>): VendorClient {
-  return vendorClient({ source: SOURCE, base: BASE, headers: { "x-api-key": ctx.secrets.admin_key_env, "anthropic-version": VERSION }, fetchImpl: ctx.fetchImpl, log: ctx.log });
+  return adminClient({ apiKey: ctx.secrets.admin_key_env, fetchImpl: ctx.fetchImpl, log: ctx.log });
 }
 
 /** A cursor-paged Admin API list (`after_id` = the previous page's `last_id`). */
-function listAll<T>(client: VendorClient, path: string, params: Record<string, string>): Promise<T[]> {
+export function listAll<T>(client: VendorClient, path: string, params: Record<string, string>): Promise<T[]> {
   return client.pages<T, string>(path, async (after) => {
     const q = new URLSearchParams({ limit: "100", ...params, ...(after ? { after_id: after } : {}) });
     const res = (await client.get(`${path}?${q}`)) as ListPage<T>;
@@ -128,11 +137,19 @@ export async function readNames(ctx: CollectContext<unknown>, client: VendorClie
 }
 
 /** Every daily cost row for one span, grouped by key and model (the analytics beta header). */
-async function readCost(client: VendorClient, span: { from: string; to: string }): Promise<{ rows: CostRow[]; refreshedAt: string | null }> {
+function readCost(client: VendorClient, span: { from: string; to: string }): Promise<{ rows: CostRow[]; refreshedAt: string | null }> {
+  return readCostRows(client, { startingAt: `${span.from}T00:00:00Z`, endingAt: `${addDays(span.to, 1)}T00:00:00Z`, width: "1d", groupBy: ["api_key_id", "model"] });
+}
+
+/**
+ * Every cost row of GET /analytics/cost for [startingAt, endingAt) (at most 31 days) in `width` buckets, grouped by
+ * `groupBy`, with the export's watermark (`data_refreshed_at`). The ONE reader of the cost report.
+ */
+export async function readCostRows(client: VendorClient, o: { startingAt: string; endingAt: string; width: "1d" | "1h"; groupBy: string[] }): Promise<{ rows: CostRow[]; refreshedAt: string | null }> {
   let refreshedAt: string | null = null;
-  const rows = await client.pages<CostRow, string>(`/analytics/cost ${span.from}..${span.to}`, async (page) => {
-    const q = new URLSearchParams({ starting_at: `${span.from}T00:00:00Z`, ending_at: `${addDays(span.to, 1)}T00:00:00Z`, time_bucket_width: "1d", limit: "1000" });
-    for (const g of ["api_key_id", "model"]) q.append("group_by[]", g);
+  const rows = await client.pages<CostRow, string>(`/analytics/cost ${o.startingAt}..${o.endingAt}`, async (page) => {
+    const q = new URLSearchParams({ starting_at: o.startingAt, ending_at: o.endingAt, time_bucket_width: o.width, limit: "1000" });
+    for (const g of o.groupBy) q.append("group_by[]", g);
     if (page) q.set("page", page);
     const res = (await client.get(`/analytics/cost?${q}`, { headers: { "anthropic-beta": ANALYTICS_BETA } })) as CostPage;
     const items = listField<CostRow>(res, "data", SOURCE, "/analytics/cost");

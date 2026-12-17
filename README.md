@@ -231,7 +231,6 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `checks` | Thresholds for every check, and `unseen_account.enabled` |
 | `alerts` | `live`, the default route, who a new or raised CRITICAL alert mentions (`mentions`), how recent a found alert must be to post (`notify_window_days`) |
 | `outputs` | Slack channels (webhook env vars) and a bot token for the digest chart (`bot_token_env`: `files:write`, `channels:read`, `groups:read`), Notion, digest time and `chart`, heartbeat |
-| `fx` | Currency rates (`provider: static`, `rates`) |
 | `web` | Public URL and sign-in: provider, allowed domains, `authorized_users`, `authorized_admins` |
 
 `npm run highwater -- config print` shows the resolved config. The full reference, every command and every log event: [docs/reference.md](docs/reference.md).

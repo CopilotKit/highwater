@@ -153,11 +153,11 @@ describe("runOnce", () => {
     assert.equal(sink.messages.filter((m) => m.text.startsWith("*AI spend digest*")).length, 0);
   });
 
-  it("runs the Anthropic stub only when a key is configured", async () => {
+  it("reads Anthropic only when a key is configured (no Admin API in this fake: the read fails)", async () => {
     const off = await runOnce(deps().d);
-    assert.ok(!off.status.some((s) => s.platform === "anthropic"));
+    assert.equal(off.status.find((s) => s.platform === "anthropic")!.state, "not configured");
     const on = await runOnce(deps({ secrets: { ...SECRETS, anthropic: "placeholder-anthropic-SECRET-3" } }).d);
-    assert.equal(on.status.find((s) => s.platform === "anthropic")!.state, "stub");
+    assert.equal(on.status.find((s) => s.platform === "anthropic")!.state, "failed");
   });
 
   it("never puts key values in Slack messages or logs", async () => {
@@ -205,12 +205,6 @@ describe("runOnce", () => {
     // The failed alert is not marked sent: the next run posts it again.
     const r2 = await runOnce({ ...d, sink, now: hours(1) });
     assert.equal(r2.alertsSent, 1);
-  });
-
-  it("the Anthropic stub alone is not a good run", async () => {
-    const r = await runOnce(deps({ secrets: { anthropic: "placeholder-anthropic-SECRET-3" } }).d);
-    assert.equal(r.status.find((s) => s.platform === "anthropic")!.state, "stub");
-    assert.equal(r.good, false);
   });
 
   it("an enabled provider whose key env var is unset fails, and counts toward the WARN", async () => {

@@ -244,7 +244,6 @@ describe("runway wiring (config and env to runApp)", () => {
     c.connectors.find((k) => k.id === "openai")!.enabled = false;
     const cfg = aiMonitorConfig(c);
     assert.ok(!cfg.limits.balances.some((b) => b.platform === "openai"));
-    assert.ok(!cfg.limits.orgLimits.some((b) => b.platform === "openai"));
     assert.ok(!("openai" in cfg.limits.autoRecharge));
     assert.ok(!("openai" in runwaySecrets(c, KEY_ENV).providers));
   });

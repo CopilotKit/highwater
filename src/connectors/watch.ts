@@ -32,6 +32,7 @@ export function watch(s: WatchSpec): Watch {
     source: s.source,
     consoleUrl: s.consoleUrl,
     notes: s.notes ?? [],
+    ...(s.unit ? { unit: s.unit } : {}),
   };
 }
 

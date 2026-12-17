@@ -11,6 +11,12 @@ export function usd(n: number | null): string {
   return `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+/** An amount of a watch in its unit: dollars, or credits for a credit quota (Watch.unit). */
+export function amount(w: Pick<Evaluation["watch"], "unit">, n: number | null): string {
+  if (w.unit !== "credits") return usd(n);
+  return n == null ? "?" : `${Math.round(n).toLocaleString("en-US")} credits`;
+}
+
 function mention(owners: OwnersConfig, personId: string): string {
   const p = owners.people[personId];
   if (!p) return personId;
@@ -77,10 +83,10 @@ function headline(e: Evaluation): string {
 export function formatAlert(e: Evaluation, owners: OwnersConfig, timeZone: string): SlackMessage {
   const w = e.watch;
   const remaining =
-    w.limitUsd != null ? `${usd(w.remainingUsd)} of ${usd(w.limitUsd)} ${w.enforced ? "limit" : "alert-only limit"}` : usd(w.remainingUsd);
+    w.limitUsd != null ? `${amount(w, w.remainingUsd)} of ${amount(w, w.limitUsd)} ${w.enforced ? "limit" : "alert-only limit"}` : amount(w, w.remainingUsd);
   const lines = [
     `*${LEVEL_NAMES[e.level]}*: ${headline(e)}`,
-    `${w.kind === "key" ? `Owner: ${keyOwnerText(w)}${w.team ? ` (${esc(w.team)})` : ""}` : "Scope: account-wide"} | Spend 24 h: ${usd(w.spend24hUsd)} | 7 d: ${usd(w.spend7dUsd)}`,
+    `${w.kind === "key" ? `Owner: ${keyOwnerText(w)}${w.team ? ` (${esc(w.team)})` : ""}` : "Scope: account-wide"} | Spend 24 h: ${amount(w, w.spend24hUsd)} | 7 d: ${amount(w, w.spend7dUsd)}`,
     `Remaining: ${remaining} | Hours left: ${e.hoursLeft == null ? "no forecast" : e.hoursLeft.toFixed(1)}${
       w.resetAt ? ` | Resets: ${esc(w.resetLabel ?? "")}, ${fmtLocal(w.resetAt, timeZone)}` : ""
     }`,
@@ -152,14 +158,14 @@ export function formatDigest(evals: Evaluation[], status: ProviderStatus[], conf
   lines.push(`${pad("Platform", 11)} ${pad("Key", 34)} ${pad("Owner", 14)} ${"24 h".padStart(10)} ${"7 d".padStart(10)}`);
   for (const e of top) {
     const w = e.watch;
-    lines.push(`${pad(vendorName(w.platform), 11)} ${esc(pad(w.name, 34))} ${esc(pad(w.owner ?? "unowned", 14))} ${usd(w.spend24hUsd).padStart(10)} ${usd(w.spend7dUsd).padStart(10)}`);
+    lines.push(`${pad(vendorName(w.platform), 11)} ${esc(pad(w.name, 34))} ${esc(pad(w.owner ?? "unowned", 14))} ${amount(w, w.spend24hUsd).padStart(10)} ${amount(w, w.spend7dUsd).padStart(10)}`);
   }
   lines.push("```", "", "*Limits and balances, soonest to run dry first*", "```");
   lines.push(`${pad("Level", 9)} ${pad("What", 44)} ${"Remaining".padStart(11)} ${"Hours left".padStart(11)} ${pad("Src", 6)}`);
   for (const e of limited) {
     const w = e.watch;
     const hl = e.hoursLeft == null ? "-" : e.hoursLeft.toFixed(0);
-    lines.push(`${pad(LEVEL_NAMES[e.level], 9)} ${esc(pad(`${vendorName(w.platform)}: ${w.name}`, 44))} ${usd(w.remainingUsd).padStart(11)} ${hl.padStart(11)} ${esc(pad(w.source, 6))}`);
+    lines.push(`${pad(LEVEL_NAMES[e.level], 9)} ${esc(pad(`${vendorName(w.platform)}: ${w.name}`, 44))} ${amount(w, w.remainingUsd).padStart(11)} ${hl.padStart(11)} ${esc(pad(w.source, 6))}`);
   }
   lines.push("```");
   lines.push(`Auto-recharge (from the connector limits in highwater.yaml): ${autoRechargeLine(limits)}`);

@@ -39,6 +39,11 @@ export interface Watch {
   source: "api" | "config";
   consoleUrl: string;
   notes: string[];
+  /**
+   * What `limitUsd`, `remainingUsd` and the spend fields count. Absent: US dollars. `credits`: a vendor credit quota with no
+   * dollar price in its API (ElevenLabs); alerts show credits, and the Notion history leaves the USD columns empty.
+   */
+  unit?: "credits";
 }
 
 /** Level numbers. Higher is worse. */

@@ -5,6 +5,7 @@ import { dailyFacts, monthlyFacts, type CostRow } from "../src/connectors/datado
 import { toPlanFacts, type DepotOptions } from "../src/connectors/depot/index.ts";
 import { neonFacts, type NeonUsage } from "../src/connectors/neon/index.ts";
 import { expoFacts, type ExpoPeriod } from "../src/connectors/expo/index.ts";
+import { cloudflareFacts, type CloudflareInvoice, type CloudflareSubscription } from "../src/connectors/cloudflare/index.ts";
 import type { FactInput } from "../src/connectors/types.ts";
 import { fixture } from "./helpers.ts";
 
@@ -162,5 +163,27 @@ describe("expo: a billing period's plan fee, overage and unsplit build cost", ()
         assert.equal(days[0], "2026-11-02");
         assert.equal(days.at(-1), "2026-12-02");
         assert.ok(biggestDay(r.facts) < 0.05, `one day holds ${Math.round(biggestDay(r.facts) * 100)}% of the period`);
+    });
+});
+
+describe("cloudflare: an invoice that pays a subscription's period", () => {
+    // billing/history and subscriptions as the API sends them (fixtures): a monthly renewal on the 19th for two
+    // subscriptions ($35), and a first, prorated charge for a Pro plan bought on Nov 21 ($21.80).
+    const subs = (fixture("cloudflare-subscriptions.json") as { result: CloudflareSubscription[] }).result;
+    const invoices = (fixture("cloudflare-billing-history.json") as { result: CloudflareInvoice[] }).result.filter((i) => i.id === "inv-renew" || i.id === "inv-pro-a");
+    const C = { service: "cloudflare", match_seconds: 120 };
+
+    it("is spread over the month it pays for, not booked on the day it was charged", () => {
+        const r = cloudflareFacts(invoices, subs, [], C, "2026-11-01", "2026-12-31");
+        assert.equal(total(r.facts), 56.8);
+        const renewal = r.facts.filter((f) => f.path[0].id === "z-b" || f.path[0].id === "z-c");
+        assert.equal(total(renewal), 35);
+        const days = [...byDay(renewal).keys()].sort();
+        assert.deepEqual([days[0], days.at(-1)], ["2026-11-19", "2026-12-19"]);
+        assert.ok(biggestDay(renewal) < 0.05, `one day holds ${Math.round(biggestDay(renewal) * 100)}% of the renewal`);
+        // The first charge pays from the purchase to the subscription's next renewal (Dec 19, 00:00 UTC).
+        const first = r.facts.filter((f) => f.path[0].id === "z-a");
+        assert.equal(total(first), 21.8);
+        assert.deepEqual([[...byDay(first).keys()].sort()[0], [...byDay(first).keys()].sort().at(-1)], ["2026-11-21", "2026-12-18"]);
     });
 });

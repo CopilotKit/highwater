@@ -253,21 +253,28 @@ describe("cloudflare billing connector", () => {
     const logs: Json[] = [];
     const out = await cloudflare.collect!(ctx(C_OPTIONS, fakeVendors(calls), logs, "2026-11-01", "2026-11-30", "2026-12-01T20:00:00Z"));
     assert.equal(calls[0].headers.Authorization, "Bearer placeholder-token");
-    assert.deepEqual(out.facts.map(line).sort(), [
+    const subscription = (f: { path: { id: string }[] }) => ["z-a", "z-b", "z-c"].includes(f.path[0].id) && f.path.length === 2;
+    assert.deepEqual(out.facts.filter((f) => !subscription(f)).map(line).sort(), [
       "2026-11-09 usage invoice Account (no zone) > Registrar and other charges net 171.17 list 171.17",
-      // The renewal on the 19th: the two subscriptions that renew then and existed before it, split by price ($10 + $25).
-      "2026-11-19 usage invoice beta.test > Advanced Certificate Manager net 10.00 list 10.00",
-      "2026-11-19 usage invoice gamma.test > Cloudflare Pro Plan net 25.00 list 25.00",
       "2026-11-20 usage usage Account (no zone) > Workers > Workers Standard requests net 1.25 list 1.25 qty 5000000",
       "2026-11-20 usage usage alpha.test > R2 > R2 storage net 0.75 list 0.75 qty 50",
-      // Two subscriptions were bought minutes apart: each invoice is the one created seconds after it.
-      "2026-11-21 usage invoice alpha.test > Advanced Certificate Manager net 10.88 list 10.88",
-      "2026-11-21 usage invoice alpha.test > Cloudflare Pro Plan net 21.80 list 21.80",
       "2026-11-25 refund invoice Account (no zone) > Registrar and other charges net -5.00 list -5.00",
     ]);
+    // Each subscription invoice is spread over the period it pays for. The renewal on the 19th: the two subscriptions
+    // that renew then and existed before it, split by price ($10 + $25), over Nov 19 to Dec 19. Two subscriptions were
+    // bought minutes apart on the 21st: each invoice is the one created seconds after it, over Nov 21 to the next
+    // renewal (Dec 19). November holds its days' share.
+    const sub = (zone: string, plan: string) => out.facts.filter((f) => f.path[0].id === zone && f.path[1].id === plan);
+    const days = (xs: { date: string }[]) => [xs[0]?.date, xs.at(-1)?.date, xs.length];
+    assert.deepEqual(days(sub("z-b", "advanced_cert_manager")), ["2026-11-19", "2026-11-30", 12]);
+    assert.deepEqual(days(sub("z-c", "pro")), ["2026-11-19", "2026-11-30", 12]);
+    assert.deepEqual(days(sub("z-a", "pro")), ["2026-11-21", "2026-11-30", 10]);
+    assert.deepEqual(days(sub("z-a", "advanced_cert_manager")), ["2026-11-21", "2026-11-30", 10]);
+    // Over the whole periods the invoices add up: $35 + $21.80 + $10.88.
+    const all = await cloudflare.collect!(ctx(C_OPTIONS, fakeVendors([]), [], "2026-11-01", "2026-12-31", "2027-01-01T20:00:00Z"));
+    assert.equal(total(all.facts.filter(subscription)), 67.68);
     // The invoice without a date is counted; March is outside the window.
     assert.equal(out.unreadable, 1);
-    assert.equal(total(out.facts), 235.85);
     assert.ok(logs.some((l) => l.event === "cloudflare_billing_read" && l.subscriptions === 5));
     assert.ok(logs.some((l) => l.event === "cloudflare_derived" && l.invoices_attributed === 3 && l.invoices_other === 3));
   });
@@ -392,9 +399,9 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     assert.equal(sum("cloudflare", true), 171.17);
     assert.equal(sum("expo", true), 199);
     assert.ok(sum("railway", false) > 0);
-    assert.equal(sum("cloudflare", false), 235.85);
-    // Booked through today (Dec 12): Expo's plan fee is spread over the period it pays, and the days after today are
-    // booked as the later collects reach them (the unit tests add the period up whole).
+    // Booked through today (Dec 12): a subscription invoice and Expo's plan fee are spread over the periods they pay, and
+    // the days after today are booked as the later collects reach them (the unit tests add those periods up whole).
+    assert.equal(sum("cloudflare", false), 221.22);
     assert.equal(sum("expo", false), 70.1);
 
     // Rederive from the raw store: the same facts.

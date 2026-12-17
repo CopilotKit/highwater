@@ -1,7 +1,9 @@
 import { envName, number, object, string } from "../../config/schema.ts";
 import { listField } from "../../http.ts";
 import { daySpans } from "../../time.ts";
+import { overDays, split } from "../allocate.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
+import { parseAmount } from "../money.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { focusDay, focusFacts, type FocusRow } from "../focus.ts";
 import { clipToSpan, readSpans, sideKind } from "../read-loop.ts";
@@ -18,8 +20,10 @@ import { historyCap } from "../history.ts";
  * An invoice has no line items in the API, so it is attributed here: a subscription created within `match_seconds` after
  * the invoice is its first (prorated) charge; an invoice on a subscription's monthly renewal day is split over the
  * subscriptions renewing that day, by price; anything else (Registrar purchases and renewals, one-time charges) is the
- * account's "Registrar and other charges" line. Line items: zone > service (product). Invoices are on the invoice basis
- * (their UTC day); pay-as-you-go rows are usage on their charge period's day.
+ * account's "Registrar and other charges" line. Line items: zone > service (product). Invoices are on the invoice basis:
+ * one that pays a subscription's period is spread over the period's days (a first charge to the next renewal, a renewal
+ * one period on), and one that pays no period we can see is on its UTC day. Pay-as-you-go rows are usage on their charge
+ * period's day.
  */
 const SOURCE = "cloudflare";
 const DEFAULT_SERVICE = "cloudflare";
@@ -120,38 +124,96 @@ const secondsOf = (iso: string | null | undefined) => (iso ? Date.parse(iso) / 1
 const zoneRef = (s: CloudflareSubscription): ContributorRef => (s.zone?.id ? { kind: "other", id: s.zone.id, name: s.zone.name || s.zone.id } : { kind: "other", id: ACCOUNT.id, name: ACCOUNT.name });
 const productRef = (s: CloudflareSubscription): ContributorRef => ({ kind: "sku", id: s.rate_plan?.id || "plan", name: s.rate_plan?.public_name || s.rate_plan?.id || "Plan" });
 
-/** Which subscriptions an invoice pays, with each one's share of it: a first charge, a monthly renewal, or none. */
-export function attribute(inv: CloudflareInvoice, subs: CloudflareSubscription[], matchSeconds: number): { sub: CloudflareSubscription; share: number }[] {
+/** Months a subscription's period runs (its `frequency`); null when it has none (free plans, one-time charges). */
+const PERIOD_MONTHS: Record<string, number> = { monthly: 1, quarterly: 3, yearly: 12, annual: 12 };
+
+/** `iso` moved `n` months on, its day of the month kept (clamped to the month's last day) and its time of day kept. */
+function monthsOn(iso: string, n: number): string {
+  const t = new Date(iso);
+  const day = t.getUTCDate();
+  const out = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + n, 1, t.getUTCHours(), t.getUTCMinutes(), t.getUTCSeconds(), t.getUTCMilliseconds()));
+  const last = new Date(Date.UTC(out.getUTCFullYear(), out.getUTCMonth() + 1, 0)).getUTCDate();
+  out.setUTCDate(Math.min(day, last));
+  return out.toISOString();
+}
+
+/** The end (exclusive) of the period a renewal from `at` pays for; null when the subscription has no period. */
+function renewalEnd(s: CloudflareSubscription, at: string): string | null {
+  const n = PERIOD_MONTHS[s.frequency ?? ""];
+  return n ? monthsOn(at, n) : null;
+}
+
+/** The end of the period a first (prorated) charge at `at` pays for: the subscription's next renewal after it. */
+function firstChargeEnd(s: CloudflareSubscription, at: string): string | null {
+  const n = PERIOD_MONTHS[s.frequency ?? ""];
+  if (!n) return null;
+  const start = s.current_period_start && Number.isFinite(Date.parse(s.current_period_start)) ? new Date(s.current_period_start).toISOString() : null;
+  if (!start) return monthsOn(at, n);
+  let end = start;
+  for (let i = 1; end <= at && i <= 1_000; i++) end = monthsOn(start, n * i);
+  return end > at ? end : monthsOn(at, n);
+}
+
+/**
+ * Which subscriptions an invoice pays, with each one's share of it and the end of the period it pays for: a first
+ * charge (to the subscription's next renewal), a renewal (one period on), or none.
+ */
+export function attribute(inv: CloudflareInvoice, subs: CloudflareSubscription[], matchSeconds: number): { sub: CloudflareSubscription; share: number; until: string | null }[] {
   const at = secondsOf(inv.occurred_at);
   if (!Number.isFinite(at)) return [];
+  const when = new Date(at * 1000).toISOString();
   const paid = subs.filter((s) => (s.price ?? 0) > 0);
   // The subscription created soonest after the invoice (a few seconds: the purchase), when no other is as close.
   const near = paid
     .map((s) => ({ s, d: secondsOf(s.created_date) - at }))
     .filter((x) => Number.isFinite(x.d) && x.d >= -5 && x.d <= matchSeconds)
     .sort((a, b) => a.d - b.d);
-  if (near.length && (near.length === 1 || near[1].d - near[0].d > 5)) return [{ sub: near[0].s, share: 1 }];
+  if (near.length && (near.length === 1 || near[1].d - near[0].d > 5)) return [{ sub: near[0].s, share: 1, until: firstChargeEnd(near[0].s, when) }];
   const day = invoiceDay(inv);
   const renewing = paid.filter((s) => s.frequency === "monthly" && s.current_period_start && s.current_period_start.slice(8, 10) === day.slice(8, 10) && (s.created_date ?? "") < (inv.occurred_at ?? ""));
   const sum = renewing.reduce((t, s) => t + (s.price ?? 0), 0);
-  return sum > 0 ? renewing.map((s) => ({ sub: s, share: (s.price ?? 0) / sum })) : [];
+  return sum > 0 ? renewing.map((s) => ({ sub: s, share: (s.price ?? 0) / sum, until: renewalEnd(s, when) })) : [];
 }
 
-/** Invoices and pay-as-you-go rows -> facts at zone > service, for days in [from, to]. */
+/**
+ * Invoices and pay-as-you-go rows -> facts at zone > service, for days in [from, to]. An invoice that pays a
+ * subscription's period is spread over that period's days by time, its parts in whole cents that add up to it
+ * (allocate); one that pays no period we can see (Registrar, one-time charges, refunds) is on its day.
+ */
 export function cloudflareFacts(invoices: CloudflareInvoice[], subs: CloudflareSubscription[], usage: CloudflareUsageRow[], o: Pick<CloudflareOptions, "service" | "match_seconds">, from: string, to: string): { facts: FactInput[]; unreadable: number; attributed: number; other: number } {
   const b = new FactRows({ from, to });
   let attributed = 0;
   let other = 0;
-  b.each(invoices, invoiceDay, (inv, day) => {
-    const amount = b.money.read(inv.amount);
-    if (amount == null) return;
+  type Part = { day: string; kind: FactInput["kind"]; path: ContributorRef[]; net: number; currency: string };
+  const parts: Part[] = [];
+  // Every invoice, wherever its day: one paid earlier can pay for days in the window.
+  for (const inv of invoices) {
+    const day = invoiceDay(inv);
+    if (!isDay(day)) {
+      if (!inv.occurred_at || (inv.occurred_at.slice(0, 10) >= from && inv.occurred_at.slice(0, 10) <= to)) b.unreadable();
+      continue;
+    }
+    const inWindow = day >= from && day <= to;
+    const amount = inWindow ? b.money.read(inv.amount) : parseAmount(inv.amount);
+    if (amount == null) continue;
     const kind: FactInput["kind"] = amount < 0 ? "refund" : "usage";
-    const parts = attribute(inv, subs, o.match_seconds);
-    if (parts.length) attributed++;
-    else other++;
-    const legs = parts.length ? parts.map((p) => ({ path: [zoneRef(p.sub), productRef(p.sub)], net: amount * p.share })) : [{ path: [{ kind: "other" as const, id: ACCOUNT.id, name: ACCOUNT.name }, { kind: "sku" as const, id: OTHER.id, name: OTHER.name }], net: amount }];
-    for (const leg of legs) b.add(`${kind}|${pathKey(day, leg.path)}`, fact({ service: o.service, date: day, kind, basis: "invoice", path: leg.path, net: leg.net, currency: (inv.currency || "usd").toUpperCase() }));
-  });
+    const currency = (inv.currency || "usd").toUpperCase();
+    const legs = attribute(inv, subs, o.match_seconds);
+    if (inWindow) {
+      if (legs.length) attributed++;
+      else other++;
+    }
+    if (!legs.length) {
+      parts.push({ day, kind, path: [{ kind: "other", id: ACCOUNT.id, name: ACCOUNT.name }, { kind: "sku", id: OTHER.id, name: OTHER.name }], net: amount, currency });
+      continue;
+    }
+    for (const { key: leg, amount: net } of split(amount, legs.map((l) => ({ key: l, weight: l.share })))) {
+      const path = [zoneRef(leg.sub), productRef(leg.sub)];
+      const days = leg.until && kind === "usage" ? overDays(net, inv.occurred_at!, leg.until) : [{ day, amount: net }];
+      for (const d of days) parts.push({ day: d.day, kind, path, net: d.amount, currency });
+    }
+  }
+  b.each(parts, (p) => p.day, (p, day) => b.add(`${p.kind}|${pathKey(day, p.path)}`, fact({ service: o.service, date: day, kind: p.kind, basis: "invoice", path: p.path, net: p.net, currency: p.currency })));
   focusFacts(b, usage, {
     service: o.service,
     path: (r) => [
@@ -204,6 +266,10 @@ export const cloudflare: Connector<CloudflareOptions> = {
     // reads 31 days a request, with no documented history limit.
     history: historyCap("Cloudflare documents no history limit for billable usage"),
     lookback: { days: 3 },
+    // An invoice is spread over the period it pays for (up to a year for a yearly plan's first charge): every derive
+    // rebooks the last year from the raw store, and the stored history is rebuilt once (1).
+    rederiveDays: 366,
+    deriveVersion: 1,
     onePerType: true,
   },
   options: optionsSchema as Connector<CloudflareOptions>["options"],

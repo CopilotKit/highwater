@@ -29,8 +29,6 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md).
 
 ![alerts](docs/images/alerts.png)
 
-The screenshots come from the website and use invented figures.
-
 ## Sources
 
 | Type | Reads |

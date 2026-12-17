@@ -15,7 +15,7 @@ function fmtHours(h: number): string {
 
 /** Pick a level for one watch. Pure: no I/O. */
 export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAULTS): Evaluation {
-  const T = { warnPct: t.warn_used, urgentPct: t.urgent_used, warnHours: t.warn_hours, urgentHours: t.urgent_hours, criticalHours: t.critical_hours, warnSpikeX: t.warn_spike_factor, urgentSpikeX: t.urgent_spike_factor, urgentSpikeUsd: t.urgent_spike_usd, criticalBalanceUsd: t.critical_balance_usd };
+  const T = { warnPct: t.warn_used, urgentPct: t.urgent_used, warnHours: t.warn_hours, urgentHours: t.urgent_hours, criticalHours: t.critical_hours, warnSpikeX: t.warn_spike_factor, urgentSpikeX: t.urgent_spike_factor, spikeFloorUsd: t.spike_floor_usd, urgentSpikeUsd: t.urgent_spike_usd, criticalBalanceUsd: t.critical_balance_usd };
   const reasons: Reason[] = [];
   // Runway reasons (time to empty, percent of limit used) are the ones a reset can undo.
   const runway: Reason[] = [];
@@ -62,7 +62,10 @@ export function evaluate(w: Watch, now: Date, t: ChecksConfig["runway"] = DEFAUL
   if (w.kind === "key" && w.spend24hUsd != null) {
     const avg = w.spend7dUsd != null ? w.spend7dUsd / 7 : null;
     if (w.spend24hUsd > T.urgentSpikeUsd) add(Level.URGENT, `$${w.spend24hUsd.toFixed(0)} in 24 h (> $${T.urgentSpikeUsd} on one key)`);
-    if (avg != null && avg > 0) {
+    // A ratio needs history and real money: some spend before the last 24 h (else 24 h is the whole 7 days and the
+    // ratio is ~7x by construction), and 24 h at least `spike_floor_usd` over the daily average (else it is pennies).
+    const prior = w.spend7dUsd != null ? w.spend7dUsd - w.spend24hUsd : 0;
+    if (avg != null && avg > 0 && prior > 0 && w.spend24hUsd - avg >= T.spikeFloorUsd) {
       const x = w.spend24hUsd / avg;
       if (x > T.urgentSpikeX) add(Level.URGENT, `24 h spend is ${x.toFixed(1)}x the 7 day average`);
       else if (x > T.warnSpikeX) add(Level.WARN, `24 h spend is ${x.toFixed(1)}x the 7 day average`);

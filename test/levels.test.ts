@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { evaluate } from "../src/levels.ts";
+import { defaultChecks } from "../src/config/index.ts";
 import { Level } from "../src/types.ts";
 import { NOW, watch } from "./helpers.ts";
 
@@ -49,10 +50,10 @@ describe("evaluate: percent of limit", () => {
 
 describe("evaluate: spikes (keys only)", () => {
   it("WARN when 24 h > 2x the 7 day average", () => {
-    assert.equal(evaluate(watch({ spend24hUsd: 25, spend7dUsd: 70 }), NOW).level, Level.WARN);
+    assert.equal(evaluate(watch({ spend24hUsd: 250, spend7dUsd: 700 }), NOW).level, Level.WARN);
   });
   it("URGENT when 24 h > 3x the 7 day average", () => {
-    assert.equal(evaluate(watch({ spend24hUsd: 35, spend7dUsd: 70 }), NOW).level, Level.URGENT);
+    assert.equal(evaluate(watch({ spend24hUsd: 280, spend7dUsd: 560 }), NOW).level, Level.URGENT);
   });
   it("URGENT when one key spends over $300 in 24 h", () => {
     assert.equal(evaluate(watch({ spend24hUsd: 301, spend7dUsd: 2100 }), NOW).level, Level.URGENT);
@@ -132,5 +133,49 @@ describe("evaluate: missing data", () => {
     const e = evaluate(watch({ limitUsd: 100, remainingUsd: null, spend24hUsd: 1, spend7dUsd: 7 }), NOW);
     assert.equal(e.level, Level.OK);
     assert.ok(e.reasons.some((r) => r.text.includes("remaining amount unknown")));
+  });
+});
+
+describe("evaluate: a spike needs real money and some history (alert review, Dec 16, 2026)", () => {
+  // The four shapes posted on pennies, as OpenAI keys. Each must post nothing.
+  const pennies = [
+    { name: "24 h $0.004, 7 d $0.004 (7.0x)", spend24hUsd: 0.004, spend7dUsd: 0.004 },
+    { name: "24 h $0.01, 7 d $0.013 (5.4x)", spend24hUsd: 0.01, spend7dUsd: 0.013 },
+    { name: "24 h $0.17, 7 d $0.17 (7.0x)", spend24hUsd: 0.17, spend7dUsd: 0.17 },
+    { name: "24 h $3.79, 7 d $10.49 (2.5x)", spend24hUsd: 3.79, spend7dUsd: 10.49 },
+  ];
+  for (const p of pennies) {
+    it(`no alert: ${p.name}`, () => {
+      const e = evaluate(watch({ platform: "openai", id: "openai#key#key_fake", spend24hUsd: p.spend24hUsd, spend7dUsd: p.spend7dUsd }), NOW);
+      assert.equal(e.level, Level.OK, e.reasons.map((r) => r.text).join("; "));
+      assert.ok(!e.reasons.some((r) => /7 day average/.test(r.text)));
+    });
+  }
+  it("no alert when all 7 day spend is in the last 24 h, even with real dollars (no history to compare)", () => {
+    const e = evaluate(watch({ spend24hUsd: 200, spend7dUsd: 200 }), NOW);
+    assert.equal(e.level, Level.OK, e.reasons.map((r) => r.text).join("; "));
+  });
+  it("no alert when 24 h is over 2x but less than $25 over the daily average", () => {
+    // avg $10/day, 24 h $34: 3.4x, but only $24 over.
+    const e = evaluate(watch({ spend24hUsd: 34, spend7dUsd: 70 }), NOW);
+    assert.equal(e.level, Level.OK, e.reasons.map((r) => r.text).join("; "));
+  });
+  it("no URGENT below the floor: a 6x ratio on small dollars posts nothing", () => {
+    // avg $3/day, 24 h $18: 6x, $15 over.
+    assert.equal(evaluate(watch({ spend24hUsd: 18, spend7dUsd: 21 }), NOW).level, Level.OK);
+  });
+  it("still alerts on a real spike: 24 h $200 vs 7 d $280", () => {
+    const e = evaluate(watch({ platform: "openai", spend24hUsd: 200, spend7dUsd: 280 }), NOW);
+    assert.equal(e.level, Level.URGENT);
+    assert.ok(e.reasons.some((r) => r.text === "24 h spend is 5.0x the 7 day average"));
+  });
+  it("the floor comes from config: checks.runway.spike_floor_usd", () => {
+    const t = { ...defaultChecks().runway, spike_floor_usd: 10 };
+    assert.equal(evaluate(watch({ spend24hUsd: 34, spend7dUsd: 70 }), NOW, t).level, Level.URGENT);
+  });
+  it("a used-up enforced limit is still CRITICAL on a penny key", () => {
+    const e = evaluate(watch({ platform: "openai", limitUsd: 5, remainingUsd: 0, spend24hUsd: 0.17, spend7dUsd: 0.17 }), NOW);
+    assert.equal(e.level, Level.CRITICAL);
+    assert.ok(e.reasons.some((r) => r.text === "limit reached, requests are blocked"));
   });
 });

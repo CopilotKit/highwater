@@ -1,4 +1,5 @@
 import { envName, object, string } from "../../config/schema.ts";
+import { safeError } from "../../errors.ts";
 import { addDays, daySpans } from "../../time.ts";
 import { bearer, vendorClient } from "../client.ts";
 import { derived, distinct, FactRows, isDay, nonZeroNetOrList } from "../facts.ts";
@@ -77,8 +78,27 @@ function trim(row: Record<string, unknown>): VercelCharge {
 export const chargeDay: (r: VercelCharge) => string = focusDay;
 const projectOf = (r: VercelCharge) => r.Tags?.ProjectId || TEAM.id;
 
-/** Raw record kind (raw store): charge rows by day, project and product (one record holds the product's region rows). */
-export const VERCEL_KINDS = { charge: "vercel.charge" } as const;
+/**
+ * Raw record kinds (raw store): charge rows by day, project and product (one record holds the product's region rows),
+ * and a mark for each day whose rows were read with ChargePeriodEnd kept (`period_read`; never removed by a read).
+ */
+export const VERCEL_KINDS = { charge: "vercel.charge", periodRead: "vercel.period_read" } as const;
+
+/**
+ * Weeks of charge days stored before ChargePeriodEnd was kept that one read reads again, newest first: a multi-day
+ * charge stored then is spread over its period once its rows are read again. A week is one request (a busy team's week
+ * is ~10 MB), so a year of history takes about 7 reads.
+ */
+const PERIOD_BACKFILL_WEEKS = 8;
+
+/** The first day of `day`'s week on a fixed grid (weeks from 1970-01-01): the unit a backfill reads and a derive keeps. */
+function gridWeek(day: string): string {
+  const n = Math.floor(Date.parse(`${day}T00:00:00Z`) / 86_400_000);
+  return addDays("1970-01-01", n - (((n % 7) + 7) % 7));
+}
+
+/** One mark per day read with ChargePeriodEnd kept. */
+const periodMarks = (from: string, to: string): RawRecord[] => (from > to ? [] : daySpans(from, to, 1).map((s) => ({ kind: VERCEL_KINDS.periodRead, key: s.from, day: s.from, payload: {} })));
 
 /** project > product category > product. */
 export function chargePath(r: VercelCharge): ContributorRef[] {
@@ -109,28 +129,62 @@ export function vercelFacts(rows: VercelCharge[], service: string, from: string,
  */
 export async function fetchVercel(ctx: CollectContext<VercelOptions>): Promise<FetchOutput> {
   const client = vendorClient({ source: SOURCE, base: "https://api.vercel.com", headers: { ...bearer(ctx.secrets.token_env), "Accept-Encoding": "gzip" }, fetchImpl: ctx.fetchImpl, log: ctx.log });
-  return readSpans<VercelCharge>(ctx, {
-    source: SOURCE,
-    kind: VERCEL_KINDS.charge,
-    spans: daySpans(ctx.window.from, ctx.window.to, SPAN_DAYS),
-    read: async (span) => {
-      const q = new URLSearchParams({ teamId: ctx.options.team_id, from: `${span.from}T00:00:00.000Z`, to: `${addDays(span.to, 1)}T12:00:00.000Z` });
-      const res = await client.getLines(`${PATH}?${q}`, { path: PATH });
-      const rows = res.rows.map((x) => trim(x as Record<string, unknown>));
-      // A line that is not JSON stays as a row with no day, so the loop counts it unreadable.
-      for (let i = 0; i < res.invalid; i++) rows.push({});
-      return { rows, log: { returned: res.rows.length, not_json: res.invalid } };
-    },
-    dayOf: chargeDay,
-    clip: true,
-    records: (rows) => bucketRecords(VERCEL_KINDS.charge, rows, chargeDay, (r) => `${chargeDay(r)}|${projectOf(r)}|${r.SkuId || r.ServiceName || ""}`),
-  });
+  const read = async (span: { from: string; to: string }) => {
+    const q = new URLSearchParams({ teamId: ctx.options.team_id, from: `${span.from}T00:00:00.000Z`, to: `${addDays(span.to, 1)}T12:00:00.000Z` });
+    const res = await client.getLines(`${PATH}?${q}`, { path: PATH });
+    const rows = res.rows.map((x) => trim(x as Record<string, unknown>));
+    // A line that is not JSON stays as a row with no day, so the loop counts it unreadable.
+    for (let i = 0; i < res.invalid; i++) rows.push({});
+    return { rows, log: { returned: res.rows.length, not_json: res.invalid } };
+  };
+  const records = (rows: VercelCharge[]) => bucketRecords(VERCEL_KINDS.charge, rows, chargeDay, (r) => `${chargeDay(r)}|${projectOf(r)}|${r.SkuId || r.ServiceName || ""}`);
+  const out = await readSpans<VercelCharge>(ctx, { source: SOURCE, kind: VERCEL_KINDS.charge, spans: daySpans(ctx.window.from, ctx.window.to, SPAN_DAYS), read, dayOf: chargeDay, clip: true, records });
+  return { ...out, records: [...out.records, ...periodMarks(ctx.window.from, ctx.window.to), ...(await periodBackfill(ctx, read, records))] };
+}
+
+/**
+ * Charge days stored before ChargePeriodEnd was kept (no `period_read` mark), read again a week at a time, newest
+ * first, at most PERIOD_BACKFILL_WEEKS a read (across the chunks of one read): their rows replace the stored ones, with
+ * the period end, and their days are marked. Rows are upserted (charge buckets of those days are not removed). A week
+ * whose read fails is logged and read again on a later read.
+ */
+async function periodBackfill(ctx: CollectContext<VercelOptions>, read: (span: { from: string; to: string }) => Promise<{ rows: VercelCharge[] }>, records: (rows: VercelCharge[]) => RawRecord[]): Promise<RawRecord[]> {
+  if (!ctx.storedKeys) return [];
+  const marked = new Set(await ctx.storedKeys(VERCEL_KINDS.periodRead));
+  const done = (ctx.readCache?.get("vercel.period_weeks") as Set<string> | undefined) ?? new Set<string>();
+  ctx.readCache?.set("vercel.period_weeks", done);
+  const days = (await ctx.storedKeys(VERCEL_KINDS.charge)).map((k) => k.slice(0, 10)).filter((d) => isDay(d) && d < ctx.window.from && !marked.has(d));
+  const weeks = [...new Set(days.map(gridWeek))].filter((w) => !done.has(w)).sort().reverse();
+  const take = weeks.slice(0, Math.max(0, PERIOD_BACKFILL_WEEKS - done.size));
+  if (!take.length) return [];
+  ctx.log({ event: "vercel_period_backfill", weeks: take, later: weeks.length - take.length, reason: `charge days stored before ChargePeriodEnd was kept: read again, at most ${PERIOD_BACKFILL_WEEKS} weeks a read, newest first` });
+  const out: RawRecord[] = [];
+  for (const week of take) {
+    done.add(week);
+    const span = { from: week, to: [addDays(week, 6), addDays(ctx.window.from, -1)].sort()[0] };
+    try {
+      const rows = (await read(span)).rows.filter((r) => {
+        const d = chargeDay(r);
+        return isDay(d) && d >= span.from && d <= span.to;
+      });
+      out.push(...records(rows), ...periodMarks(span.from, span.to));
+    } catch (err) {
+      ctx.log({ event: "vercel_period_backfill_gap", week, error: safeError(err), reason: "this week's rows keep no period end yet: a later read reads it again" });
+    }
+  }
+  return out;
 }
 
 /** Stored charge rows -> facts at project > product category > product. No vendor call. */
 export function deriveVercel(records: RawRecord[], ctx: DeriveContext<VercelOptions>): CollectOutput {
   const r = vercelFacts(bucketRows<VercelCharge>(records, VERCEL_KINDS.charge), ctx.options.service, ctx.window.from, ctx.window.to);
-  return derived(ctx, "vercel_derived", r, { projects: distinct(r.facts, 0), products: distinct(r.facts, 2) });
+  // Days whose rows were stored before ChargePeriodEnd was kept: their stored facts stay (keep) until a read stores
+  // them again (periodBackfill), so the derive-version rebuild waits for them, a week of days at a time.
+  const marked = new Set(records.filter((x) => x.kind === VERCEL_KINDS.periodRead).map((x) => x.key));
+  const weeks = [...new Set(records.filter((x) => x.kind === VERCEL_KINDS.charge && x.day && x.day >= ctx.window.from && x.day <= ctx.window.to && !marked.has(x.day)).map((x) => gridWeek(x.day!)))].sort();
+  const keep = weeks.map((w) => ({ from: w < ctx.window.from ? ctx.window.from : w, to: [addDays(w, 6), ctx.window.to].sort()[0] }));
+  const out = derived(ctx, "vercel_derived", r, { projects: distinct(r.facts, 0), products: distinct(r.facts, 2), ...(keep.length ? { kept_weeks: keep.length } : {}) });
+  return keep.length ? { ...out, keep } : out;
 }
 
 /** Spend facts for the window (fetch, then derive). Read-only and safe to re-run. */
@@ -171,6 +225,9 @@ export const vercel: Connector<VercelOptions> = {
     // A charge whose period is longer than a day (a month of seats) is stored on its first day and spread over its days:
     // every derive rebooks the last month and a day from the raw store.
     rederiveDays: 32,
+    // A charge longer than a day spread over its days (1): rebuild the stored history once from the raw store; days
+    // stored before ChargePeriodEnd was kept wait (keep) until a read stores them again.
+    deriveVersion: 1,
     onePerType: true,
   },
   options: optionsSchema as Connector<VercelOptions>["options"],

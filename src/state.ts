@@ -1,8 +1,10 @@
 import type { Db } from "./db.ts";
 import { DAY_MS } from "./time.ts";
-import type { AlertState, StateStore, UsageSnapshot } from "./types.ts";
+import type { AlertState, DisabledSince, StateStore, UsageSnapshot } from "./types.ts";
 
 export const SNAPSHOT_TTL_DAYS = 35;
+/** A first-seen-disabled time outlives this only if the key stays disabled that long; it then restarts at the next sighting. */
+export const DISABLED_SINCE_TTL_DAYS = 365;
 const DAY_S = DAY_MS / 1000;
 
 /** Key layout in the key-value store (pk, sk). */
@@ -11,6 +13,7 @@ export const keys = {
   failures: (source: string) => ({ pk: `fail#${source}`, sk: "state" }),
   snapshot: (watchId: string, hourIso: string) => ({ pk: watchId, sk: hourIso }),
   marker: (name: string) => ({ pk: "marker", sk: name }),
+  disabledSince: (watchId: string) => ({ pk: `disabled#${watchId}`, sk: "since" }),
 };
 
 /** In-memory store for tests and dry runs. */
@@ -36,6 +39,12 @@ export class MemoryState implements StateStore {
   }
   async putSnapshot(id: string, h: string, s: UsageSnapshot) {
     this.items.set(this.k(keys.snapshot(id, h)), s);
+  }
+  async getDisabledSince(id: string) {
+    return (this.items.get(this.k(keys.disabledSince(id))) as DisabledSince | null | undefined) ?? null;
+  }
+  async putDisabledSince(id: string, s: DisabledSince | null) {
+    this.items.set(this.k(keys.disabledSince(id)), s);
   }
   async getMarker(name: string) {
     return this.items.has(this.k(keys.marker(name)));
@@ -104,6 +113,14 @@ export class KvState implements StateStore {
   putSnapshot(id: string, h: string, s: UsageSnapshot) {
     const k = keys.snapshot(id, h);
     return this.db.put(k.pk, k.sk, JSON.stringify(s), this.ttl(SNAPSHOT_TTL_DAYS));
+  }
+  getDisabledSince(id: string) {
+    return this.read<DisabledSince>(keys.disabledSince(id));
+  }
+  /** null clears it: the key was turned back on, so a later disable starts a new time. */
+  putDisabledSince(id: string, s: DisabledSince | null) {
+    const k = keys.disabledSince(id);
+    return this.db.put(k.pk, k.sk, JSON.stringify(s), this.ttl(DISABLED_SINCE_TTL_DAYS));
   }
   async getMarker(name: string) {
     return (await this.read<boolean>(keys.marker(name))) === true;

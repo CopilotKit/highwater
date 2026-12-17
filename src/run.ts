@@ -2,6 +2,7 @@ import { platformLimits, type Config } from "./ai-config.ts";
 import { clearFailures, decide, markFailureWarned, recordFailure } from "./dedupe.ts";
 import { errorDetail, SafeError, safeError } from "./errors.ts";
 import { writeHistory, type HistoryResult, type HistoryStore } from "./history.ts";
+import { withDisabledSince } from "./disabled-keys.ts";
 import { evaluate } from "./levels.ts";
 import { monitoredConnectors } from "./connectors/registry.ts";
 import type { MonitorResult } from "./connectors/types.ts";
@@ -108,7 +109,9 @@ export async function runOnce(deps: RunDeps): Promise<RunResult> {
     }
   }
 
-  const evaluations = results.flatMap((r) => r.watches).map((w) => evaluate(w, now, config.runway));
+  // Disabled keys get their disabled time (the provider's, else first seen, kept across runs) before the rules run.
+  const watches = await withDisabledSince(results.flatMap((r) => r.watches), state, now);
+  const evaluations = watches.map((w) => evaluate(w, now, config.runway));
 
   let alertsSent = 0;
   let history: HistoryResult | null = null;

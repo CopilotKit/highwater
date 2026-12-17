@@ -34,6 +34,19 @@ export interface Watch {
   /** false = alert-only limit: passing it does not stop requests. */
   enforced: boolean;
   disabled: boolean;
+  /**
+   * When the key became disabled. A monitor sets it from the provider's own time (an expiry), with `disabledAtFrom:
+   * "provider"`; else the runner sets when highwater first saw the key disabled (`"first_seen"`, disabled-keys.ts).
+   * Absent: unknown, and the disabled-key rule never alerts on an unknown time (levels.ts spendSinceDisabled).
+   */
+  disabledAt?: Date;
+  disabledAtFrom?: "provider" | "first_seen";
+  /** Spend by hour (bucket start, epoch ms; USD) in the 7 day window, from a provider that reports hourly cost by key. */
+  hourlySpend?: { startMs: number; usd: number }[];
+  /** A cumulative usage counter in USD (OpenRouter `usage`), for a provider with no hourly cost. */
+  usageUsd?: number;
+  /** `usageUsd` when highwater first saw the key disabled. Set by the runner (disabled-keys.ts). */
+  usageAtDisabledUsd?: number;
   /** When the provider made the key. null = unknown (counts as an old key). A key under 48 h old gets no spike ratio (levels.ts). */
   createdAt: Date | null;
   source: "api" | "config";
@@ -83,6 +96,12 @@ export interface UsageSnapshot {
   at: string;
 }
 
+/** When highwater first saw a key disabled, and its cumulative usage counter then (null when it has none). */
+export interface DisabledSince {
+  at: string;
+  usageUsd: number | null;
+}
+
 export interface AlertState {
   level: LevelValue;
   sentLevel: LevelValue;
@@ -97,6 +116,9 @@ export interface StateStore {
   putFailures(source: string, count: number): Promise<void>;
   getSnapshot(watchId: string, hourIso: string): Promise<UsageSnapshot | null>;
   putSnapshot(watchId: string, hourIso: string, snap: UsageSnapshot): Promise<void>;
+  /** When highwater first saw a key disabled. null = not stored (never seen disabled, or turned back on since). */
+  getDisabledSince(watchId: string): Promise<DisabledSince | null>;
+  putDisabledSince(watchId: string, s: DisabledSince | null): Promise<void>;
   /** Once-only markers, e.g. `digest#2026-12-09`, `leaderboard#2026-12-14`, `history#2026-12-09`. */
   getMarker(name: string): Promise<boolean>;
   putMarker(name: string): Promise<void>;

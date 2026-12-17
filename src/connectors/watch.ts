@@ -33,6 +33,10 @@ export function watch(s: WatchSpec): Watch {
     consoleUrl: s.consoleUrl,
     notes: s.notes ?? [],
     ...(s.unit ? { unit: s.unit } : {}),
+    // Only what the provider gave: absent stays absent (an unknown disabled time never alerts).
+    ...(s.disabledAt ? { disabledAt: s.disabledAt, disabledAtFrom: s.disabledAtFrom ?? "provider" } : {}),
+    ...(s.hourlySpend ? { hourlySpend: s.hourlySpend } : {}),
+    ...(s.usageUsd != null ? { usageUsd: s.usageUsd } : {}),
   };
 }
 

@@ -109,11 +109,39 @@ describe("evaluate: reset before empty", () => {
 });
 
 describe("evaluate: disabled keys", () => {
-  it("CRITICAL when a key in use is disabled", () => {
-    assert.equal(evaluate(watch({ disabled: true, spend7dUsd: 40 }), NOW).level, Level.CRITICAL);
+  const ago = (h: number) => new Date(NOW.getTime() - h * 3_600_000);
+  const bucket = (hAgo: number, usd: number) => ({ startMs: Math.floor(ago(hAgo).getTime() / 3_600_000) * 3_600_000, usd });
+  it("no alert for 7 day spend when the disabled time is unknown (it may all be from before)", () => {
+    assert.equal(evaluate(watch({ disabled: true, spend24hUsd: 40, spend7dUsd: 400 }), NOW).level, Level.OK);
   });
   it("ignores an old disabled key with no recent spend", () => {
-    assert.equal(evaluate(watch({ disabled: true, spend24hUsd: 0, spend7dUsd: 0 }), NOW).level, Level.OK);
+    assert.equal(evaluate(watch({ disabled: true, spend24hUsd: 0, spend7dUsd: 0, disabledAt: ago(48), disabledAtFrom: "first_seen" }), NOW).level, Level.OK);
+  });
+  it("hourly buckets: only buckets that start after the disable count; the disable's own hour does not", () => {
+    const base = { disabled: true, spend24hUsd: 100, spend7dUsd: 1000, disabledAt: ago(5.5), disabledAtFrom: "provider" as const };
+    assert.equal(evaluate(watch({ ...base, hourlySpend: [bucket(30, 400), bucket(6, 600)] }), NOW).level, Level.OK);
+    assert.equal(evaluate(watch({ ...base, hourlySpend: [bucket(30, 400), bucket(5.5, 600)] }), NOW).level, Level.OK, "the bucket the disable falls in");
+    const leak = evaluate(watch({ ...base, hourlySpend: [bucket(30, 400), bucket(2, 6)] }), NOW);
+    assert.equal(leak.level, Level.CRITICAL);
+    assert.ok(leak.reasons.some((r) => r.text === "key is disabled but spent $6.00 since it was disabled 5.5 h ago"), leak.reasons.map((r) => r.text).join("; "));
+  });
+  it("spend after the disable at or under the $0.01 floor is not news", () => {
+    const base = { disabled: true, disabledAt: ago(10), disabledAtFrom: "first_seen" as const };
+    assert.equal(evaluate(watch({ ...base, hourlySpend: [bucket(2, 0.004), bucket(1, 0.006)] }), NOW).level, Level.OK);
+    assert.equal(evaluate(watch({ ...base, hourlySpend: [bucket(2, 0.02)] }), NOW).level, Level.CRITICAL);
+  });
+  it("a usage counter: its rise since the first sighting counts; a counter that went down is unknown", () => {
+    const base = { disabled: true, spend24hUsd: 50, spend7dUsd: 300, disabledAt: ago(3), disabledAtFrom: "first_seen" as const };
+    assert.equal(evaluate(watch({ ...base, usageUsd: 1000, usageAtDisabledUsd: 1000 }), NOW).level, Level.OK);
+    assert.equal(evaluate(watch({ ...base, usageUsd: 1004, usageAtDisabledUsd: 1000 }), NOW).level, Level.CRITICAL);
+    assert.equal(evaluate(watch({ ...base, usageUsd: 10, usageAtDisabledUsd: 1000 }), NOW).level, Level.OK, "counter reset, disabled under 24 h");
+  });
+  it("only 24 h and 7 day totals: the 24 h spend counts once the key has been disabled for 24 h, never before", () => {
+    const base = { disabled: true, spend24hUsd: 50, spend7dUsd: 350, disabledAtFrom: "first_seen" as const };
+    assert.equal(evaluate(watch({ ...base, disabledAt: ago(23) }), NOW).level, Level.OK, "the 24 h window still holds spend from before");
+    assert.equal(evaluate(watch({ ...base, disabledAt: ago(24) }), NOW).level, Level.CRITICAL);
+    assert.equal(evaluate(watch({ ...base, spend24hUsd: 0, disabledAt: ago(30) }), NOW).level, Level.OK);
+    assert.equal(evaluate(watch({ ...base, spend24hUsd: null, disabledAt: ago(30) }), NOW).level, Level.OK, "missing data invents no alert");
   });
 });
 
@@ -202,8 +230,8 @@ describe("evaluate: a key under 48 h old gets no spike ratio, whatever the provi
     assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(-0.05) }), NOW).level, Level.OK);
     assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(-24) }), NOW).level, Level.URGENT);
   });
-  it("other rules still apply to a young key: disabled with spend, used-up limit, $300 in 24 h", () => {
-    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(30), disabled: true }), NOW).level, Level.CRITICAL);
+  it("other rules still apply to a young key: disabled and still spending, used-up limit, $300 in 24 h", () => {
+    assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(30), disabled: true, disabledAt: hoursAgo(10), hourlySpend: [{ startMs: hoursAgo(2).getTime(), usd: 5 }] }), NOW).level, Level.CRITICAL);
     assert.equal(evaluate(watch({ ...shape, createdAt: hoursAgo(30), limitUsd: 100, remainingUsd: 0 }), NOW).level, Level.CRITICAL);
     const big = evaluate(watch({ spend24hUsd: 400, spend7dUsd: 450, createdAt: hoursAgo(30) }), NOW);
     assert.equal(big.level, Level.URGENT);

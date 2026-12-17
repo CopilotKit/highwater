@@ -42,6 +42,8 @@ export interface AnthropicApiKey {
   status?: string;
   /** RFC 3339. */
   created_at?: string;
+  /** RFC 3339; null for a key that never expires. */
+  expires_at?: string | null;
   /** null when the creator is not recorded (legacy, federated or system-made keys). */
   created_by?: { type: "user" | "service_account"; id: string } | null;
   /** e.g. "sk-ant-api03-R2D...igAA": a prefix and the last 4 characters only. */

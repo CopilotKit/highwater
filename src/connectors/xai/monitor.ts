@@ -38,7 +38,7 @@ export async function collectXai(ctx: XaiMonitorContext): Promise<MonitorResult>
 
   const money = new AmountCounter();
   const end = now.getTime();
-  const spend = new Map<string, { d1: number; d7: number }>();
+  const spend = new Map<string, { d1: number; d7: number; hours: { startMs: number; usd: number }[] }>();
   const total = { d1: 0, d7: 0, mtd: 0 };
   let undated = 0;
   for (const s of series) {
@@ -57,15 +57,20 @@ export async function collectXai(ctx: XaiMonitorContext): Promise<MonitorResult>
       total.d7 += usd;
       if (inDay) total.d1 += usd;
       if (!id) continue;
-      const k = spend.get(id) ?? { d1: 0, d7: 0 };
+      const k = spend.get(id) ?? { d1: 0, d7: 0, hours: [] };
       k.d7 += usd;
+      k.hours.push({ startMs: at, usd });
       if (inDay) k.d1 += usd;
       spend.set(id, k);
     }
   }
 
   const watches: Watch[] = keys.map((k) => {
-    const s = spend.get(k.apiKeyId) ?? { d1: 0, d7: 0 };
+    const s = spend.get(k.apiKeyId) ?? { d1: 0, d7: 0, hours: [] };
+    // The API gives no time a key was disabled; a key past its expiry has that. Without one, the runner uses the time
+    // highwater first saw the key disabled (disabled-keys.ts).
+    const expires = k.expireTime ? Date.parse(k.expireTime) : NaN;
+    const disabledAt = Number.isFinite(expires) && expires <= now.getTime() ? new Date(expires) : undefined;
     return watch({
       id: `xai#key#${k.apiKeyId}`,
       platform: "xai",
@@ -77,6 +82,8 @@ export async function collectXai(ctx: XaiMonitorContext): Promise<MonitorResult>
       spend24hUsd: s.d1,
       spend7dUsd: s.d7,
       disabled: keyDisabled(k, now),
+      disabledAt,
+      hourlySpend: s.hours,
       createdAt: createdAtFrom(k.createTime ? Date.parse(k.createTime) : NaN),
       source: "api",
       consoleUrl: XAI_KEYS_URL,

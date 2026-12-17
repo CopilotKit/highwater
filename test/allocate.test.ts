@@ -97,4 +97,26 @@ describe("connectors that book provider totals add up to them", () => {
             assert.equal(sum(out.facts.map((f) => cents(f.net))), cents(sum(billed.map((b) => b.value))), `run ${i}`);
         }
     });
+    
+    it("langsmith: a meter split by workspace books every cent of it", () => {
+        // $1.00 over three workspaces at 0.333/0.333/0.334: each workspace rounded on its own booked 99 cents.
+        const O = { service: "langsmith", host: "https://api.smith.langchain.com", auth: { api_key_env: "K" } } as LangsmithOptions;
+        const rows: LangsmithUsageRow[] = ["w-a", "w-b", "w-c"].map((w) => ({ day: "2026-11-05", read: "deployments", workspace_id: w, workspace_name: w, project_id: `p-${w}`, project_name: "p", traces: null, nodes_executed: 1, agent_runs: null, agent_uptime_seconds: 3_600 }));
+        const billed: LangsmithBilledRow[] = [{ month: "2026-11-01", meter: "Deployment", value: 1, groups: { "w-a": 0.333, "w-b": 0.333, "w-c": 0.334 } }];
+        const out = langsmithFacts(rows, billed, O, "2026-11-01", "2026-11-30");
+        assert.equal(sum(out.facts.map((f) => cents(f.net))), 100);
+        const r = rng(5);
+        for (let i = 0; i < 200; i++) {
+            const n = 2 + Math.floor(r() * 6);
+            const value = Math.round(r() * 100_000) / 100;
+            const w = Array.from({ length: n }, () => r());
+            const tw = sum(w);
+            const groups = Object.fromEntries(w.map((x, k) => [`w-${k}`, Math.round((value * x) / tw * 1000) / 1000]));
+            const fix = value - sum(Object.values(groups));
+            groups["w-0"] = Math.round((groups["w-0"] + fix) * 1000) / 1000;
+            const rs: LangsmithUsageRow[] = Object.keys(groups).map((ws) => ({ day: "2026-11-05", read: "deployments", workspace_id: ws, workspace_name: ws, project_id: `p-${ws}`, project_name: "p", traces: null, nodes_executed: 1, agent_runs: null, agent_uptime_seconds: 1 + Math.floor(r() * 86_400) }));
+            const o = langsmithFacts(rs, [{ month: "2026-11-01", meter: "Deployment", value, groups }], O, "2026-11-01", "2026-11-30");
+            assert.equal(sum(o.facts.map((f) => cents(f.net))), cents(value), `run ${i}`);
+        }
+    });
 });

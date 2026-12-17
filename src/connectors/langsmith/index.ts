@@ -177,7 +177,8 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
         const by = SPLIT_BY[m.meter];
         // Per workspace when the groups add up to the meter; else the whole meter over every workspace.
         const groups = Object.entries(m.groups ?? {}).filter((e): e is [string, number] => typeof e[1] === "number");
-        const parts: [string | null, number][] = groups.length && Math.abs(groups.reduce((t, [, v]) => t + v, 0) - m.value) < 0.005 ? groups : [[null, m.value]];
+        // The meter is split over its groups first (whole cents that add up to it), then each share over its counts.
+        const parts: [string | null, number][] = groups.length && Math.abs(groups.reduce((t, [, v]) => t + v, 0) - m.value) < 0.005 ? split(m.value, groups.map(([ws, v]) => ({ key: ws, weight: v }))).map((x): [string, number] => [x.key, x.amount]) : [[null, m.value]];
         for (const [ws, usd] of parts) {
             const of = (w: string | null) => (by ? counts.filter((c) => c.meter === by && monthStart(c.day) === m.month && (w == null || c.ws === w)) : []);
             // Granular usage grouped by project names no workspace: a workspace's meter then splits over those counts.
@@ -382,7 +383,7 @@ export const langsmith: Connector<LangsmithOptions> = {
         onePerType: true,
     },
     options: optionsSchema as Connector<LangsmithOptions>["options"],
-    serviceRefs: (o) => (o.service !== DEFAULT_SERVICE ? [{ path: "service", id: o.service }] : []),
+    serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],
     serviceChargesOf: (o) => o.service,
     fetch: fetchLangsmith,
     derive: deriveLangsmith,

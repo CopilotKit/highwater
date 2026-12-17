@@ -942,6 +942,12 @@ code {
 /* Accrued vs cash: cumulative spend, two lines on one scale.
    Colours live on the SVG elements themselves, so a stale cached
    stylesheet can never leave them at the SVG default of black. */
+.ac-panel {
+  align-self: start;
+}
+.ac-panel .demo-body {
+  padding-top: 16px;
+}
 .ac-panel svg {
   max-width: 480px;
   margin: 0 auto;

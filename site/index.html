@@ -88,13 +88,17 @@
             </div>
             <div class="install-line">
                 <span class="prompt">$</span>
-                <span class="cmd">docker build -t highwater .</span>
+                <span class="cmd">cp .env.example .env</span>
             </div>
-            <div class="install-divider">then, once an hour</div>
             <div class="install-line">
                 <span class="prompt">$</span>
-                <span class="cmd">docker run --env-file .env highwater collect</span>
+                <span class="cmd">cp config/highwater.example.yaml config/highwater.yaml</span>
             </div>
+            <div class="install-line">
+                <span class="prompt">$</span>
+                <span class="cmd">docker compose up -d</span>
+            </div>
+            <div class="install-divider">then open http://localhost:8080</div>
         </div>
 
         <div class="demo-grid">
@@ -470,41 +474,40 @@ Excluded <span class="c">(admins only)</span>           $950
 
     <section class="section" id="start" aria-labelledby="start-title">
         <h2 id="start-title" class="fade-in">Quick start</h2>
-        <p class="section-sub fade-in">You need Postgres and a scheduler that can run a container once an hour.</p>
+        <p class="section-sub fade-in">Run it on one machine with Docker Compose, or host it on a platform such as Railway.</p>
         <div class="start-grid">
             <div class="fade-in">
                 <div class="demo-panel">
-                    <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> docker</div>
-                    <div class="demo-body" tabindex="0" aria-label="Docker commands">
-<pre><span class="prompt-line">$</span> docker build -t highwater .
+                    <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> docker compose</div>
+                    <div class="demo-body" tabindex="0" aria-label="Docker Compose commands">
+<pre><span class="prompt-line">$</span> git clone \
+    https://github.com/CopilotKit/highwater
+<span class="prompt-line">$</span> cd highwater
+<span class="prompt-line">$</span> cp .env.example .env
 <span class="prompt-line">$</span> cp config/highwater.example.yaml \
     config/highwater.yaml
+<span class="prompt-line">$</span> docker compose up -d
 
-<span class="prompt-line">$</span> docker run --rm --env-file .env \
-    -e HIGHWATER_CONFIG=/cfg/highwater.yaml \
-    -v "$PWD/config:/cfg:ro" \
-    highwater config check
-
-<span class="prompt-line">$</span> docker run --rm --env-file .env \
-    -e HIGHWATER_CONFIG=/cfg/highwater.yaml \
-    -v "$PWD/config:/cfg:ro" \
-    highwater collect</pre>
+<span class="c"># then open http://localhost:8080</span></pre>
                     </div>
                 </div>
-                <p class="start-note">The collector runs once and exits. Schedule it hourly with cron, a Kubernetes CronJob or your platform's equivalent. It applies migrations first. <code>highwater web</code> serves the dashboard; without a sign-in provider it listens on localhost only. Back up the database: it holds the raw vendor data every total is derived from.</p>
+                <p class="start-note">One command starts Postgres, the migrations, the hourly collector and the dashboard. It runs as is, with no edits, in local mode: no sign-in, this machine only. To read your spend, enable connectors in <code>config/highwater.yaml</code>, put their credentials in <code>.env</code>, and run <code>docker compose up -d</code> again. Alerts stay in dry run until you set <code>HIGHWATER_LIVE=true</code> in <code>.env</code>. To run the image yourself, see <a href="https://github.com/CopilotKit/highwater/blob/main/docs/deploy.md">docs/deploy.md</a>.</p>
             </div>
-            <div class="demo-panel fade-in" style="transition-delay: 0.08s">
-                <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> railway</div>
-                <div class="demo-body">
-                    <ol class="steps-list">
-                        <li>Add a Postgres service.</li>
-                        <li>Add a service from your repo, built from the Dockerfile, with your config baked in.</li>
-                        <li>Set the start command to <code>node dist/highwater.mjs collect</code> and the cron schedule to <code>5 * * * *</code>.</li>
-                        <li>Set <code>DATABASE_URL</code> from the Postgres service, plus the variables your config names. Turn on database backups (daily, weekly, monthly).</li>
-                        <li>Run it once by hand and read the logs: one JSON line per event, <code>collect_done</code> at the end.</li>
-                        <li>When the dry-run alerts look right, set <code>HIGHWATER_LIVE=true</code>.</li>
-                    </ol>
+            <div class="fade-in" style="transition-delay: 0.08s">
+                <div class="demo-panel">
+                    <div class="demo-header"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span> railway</div>
+                    <div class="demo-body">
+                        <ol class="steps-list">
+                            <li>Add a Postgres service. Turn on database backups.</li>
+                            <li>Collector: a service from your repo, built from the Dockerfile, with your config baked in. Start command <code>node dist/highwater.mjs collect</code>, cron schedule <code>5 * * * *</code>, pre-deploy command <code>node dist/highwater.mjs migrate</code>, restart policy "never".</li>
+                            <li>Set <code>DATABASE_URL</code> from the Postgres service, plus the variables your config names.</li>
+                            <li>Web: a second service from the same source. Start command <code>node dist/highwater.mjs web</code>, pre-deploy command <code>node dist/schema-check.mjs</code>, health check path <code>/livez</code>. Give it a read-only database login and the sign-in variables.</li>
+                            <li>Run the collector once by hand and read the logs: one JSON line per event, <code>collect_done</code> at the end.</li>
+                            <li>When the dry-run alerts look right, set <code>HIGHWATER_LIVE=true</code> on the collector.</li>
+                        </ol>
+                    </div>
                 </div>
+                <p class="start-note">Database logins, sign-in and the config-as-code files for both services: <a href="https://github.com/CopilotKit/highwater/blob/main/docs/deploy.md#railway-one-worked-example">docs/deploy.md</a>.</p>
             </div>
         </div>
     </section>

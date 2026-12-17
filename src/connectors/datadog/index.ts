@@ -98,9 +98,10 @@ const fact = (service: string, date: string, basis: FactInput["basis"], path: Co
 
 /**
  * Month-to-date running totals per day -> one fact per day and charge: the running total minus the one before it in
- * the same month. When days between two rows are missing (or the month's first row is after its 1st), the difference
- * covers them all, so it is spread over them by time (allocate.overDays), never booked on the later row's day. Only
- * days in [from, to] are kept (earlier days of the month are read to take the difference).
+ * the same month, in whole cents (a remainder under a cent is carried to the next row). When days between two rows
+ * are missing (or the month's first row is after its 1st), the difference covers them all, so it is spread over them
+ * by time (allocate.overDays), never booked on the later row's day. Only days in [from, to] are kept (earlier days of
+ * the month are read to take the difference).
  */
 export function dailyFacts(rows: CostRow[], service: string, from: string, to: string): { facts: FactInput[]; unreadable: number } {
   const b = new FactRows(null);
@@ -118,8 +119,11 @@ export function dailyFacts(rows: CostRow[], service: string, from: string, to: s
     const since = addDays(last, 1);
     last = day;
     for (const [k, c] of charges(r, b.money)) {
-      const usd = c.cost - (prior.get(k) ?? 0);
-      prior.set(k, c.cost);
+      // Book the month to date in whole cents, less what is booked already: a remainder under a cent is carried to the
+      // next row, so the days add up to the month-to-date total to the cent and a small cost is never dropped.
+      const toDate = Math.round(c.cost * 100);
+      const usd = (toDate - (prior.get(k) ?? 0)) / 100;
+      prior.set(k, toDate);
       if (Math.abs(usd) <= 1e-9) continue;
       for (const d of overDays(usd, `${since}T00:00:00.000Z`, `${addDays(day, 1)}T00:00:00.000Z`)) if (d.day >= from && d.day <= to) b.push(fact(service, d.day, "usage", c.path, d.amount));
     }

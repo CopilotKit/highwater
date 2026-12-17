@@ -263,3 +263,16 @@ describe("cloudflare: a first charge read after its subscription renewed", () =>
     });
 });
 
+describe("datadog: month-to-date running totals under a cent a day", () => {
+    // estimated_cost (cumulative) for a product that costs $0.004 a day.
+    const row = (day: string, cost: number): CostRow => ({ type: "cost_by_org", attributes: { date: `${day}T00:00:00Z`, charges: [{ product_name: "synthetics_api", charge_type: "on_demand", cost }] } });
+
+    it("books every cent of the month to date, with the remainder carried, not dropped", () => {
+        const rows = Array.from({ length: 10 }, (_, i) => row(`2026-11-${String(i + 1).padStart(2, "0")}`, Math.round(0.004 * (i + 1) * 1e6) / 1e6));
+        const r = dailyFacts(rows, "datadog", "2026-11-01", "2026-11-10");
+        // Month to date on Nov 10: $0.04. Booked: $0.04, to the cent.
+        assert.equal(total(r.facts), 0.04);
+        // Through Nov 2 ($0.008 so far): $0.01.
+        assert.equal(total(r.facts.filter((f) => f.date <= "2026-11-02")), 0.01);
+    });
+});

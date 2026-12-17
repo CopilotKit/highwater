@@ -155,7 +155,9 @@ describe("every other connector that books provider totals adds up to them, to t
             // Running totals on a few days of the month (the 1st always: the read starts there), each charge rising.
             const days = [month, ...Array.from({ length: 27 }, (_, d) => addDays(month, d + 1)).filter(() => r() < 0.3)];
             const run = new Map(products.map((p) => [p, 0]));
-            const rows: CostRow[] = days.map((d) => ({ type: "cost_by_org", attributes: { date: `${d}T00:00:00Z`, charges: products.map((p) => ({ product_name: p, charge_type: "on_demand", cost: run.set(p, run.get(p)! + Math.round(r() * 5_000) / 100).get(p)! })) } }));
+            // A day's rise: whole cents, or (a cheap product) a fraction of a cent, as Datadog reports it.
+            const rise = () => (r() < 0.4 ? Math.round(r() * 900) / 1e5 : Math.round(r() * 5_000) / 100);
+            const rows: CostRow[] = days.map((d) => ({ type: "cost_by_org", attributes: { date: `${d}T00:00:00Z`, charges: products.map((p) => ({ product_name: p, charge_type: "on_demand", cost: run.set(p, run.get(p)! + rise()).get(p)! })) } }));
             const last = days.at(-1)!;
             const e = dailyFacts(rows, "datadog", month, last);
             assert.equal(sum(e.facts.map((f) => cents(f.net))), sum([...run.values()].map(cents)), `estimated run ${i}`);

@@ -227,8 +227,8 @@ describe("readSpans options", () => {
 describe("watch factory", () => {
   it("fills the defaults in Watch field order, and maps a resolved owner", () => {
     const w = watch({ id: "p#key#1", platform: "openrouter", kind: "key", name: "k", ref: "1", source: "api", consoleUrl: "https://example.invalid" });
-    assert.deepEqual(Object.keys(w), ["id", "platform", "kind", "name", "ref", "owner", "ownerPersonId", "ownerSlackId", "project", "team", "limitUsd", "remainingUsd", "spend24hUsd", "spend7dUsd", "resetAt", "resetLabel", "enforced", "disabled", "source", "consoleUrl", "notes"]);
-    assert.deepEqual([w.owner, w.limitUsd, w.enforced, w.disabled, w.notes], [null, null, true, false, []]);
+    assert.deepEqual(Object.keys(w), ["id", "platform", "kind", "name", "ref", "owner", "ownerPersonId", "ownerSlackId", "project", "team", "limitUsd", "remainingUsd", "spend24hUsd", "spend7dUsd", "resetAt", "resetLabel", "enforced", "disabled", "noSpikeRatio", "source", "consoleUrl", "notes"]);
+    assert.deepEqual([w.owner, w.limitUsd, w.enforced, w.disabled, w.noSpikeRatio, w.notes], [null, null, true, false, false, []]);
     const o = ownerFields({ owner: "Robin", team: "learning", person: { id: "robin", name: "Robin", slackId: "U0ROBIN", emails: [], team: "learning" }, slackId: "U0ROBIN" });
     assert.deepEqual(o, { owner: "Robin", ownerPersonId: "robin", ownerSlackId: "U0ROBIN", team: "learning" });
   });

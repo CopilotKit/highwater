@@ -6,7 +6,7 @@ export type WatchSpec = Pick<Watch, "id" | "platform" | "kind" | "name" | "ref" 
 
 /**
  * One runway watch (a key, a project budget, an org limit, a balance) with the defaults: no owner, project or team, no
- * limit, nothing known about spend or reset, enforced, not disabled, no notes. Fields keep the Watch order.
+ * limit, nothing known about spend or reset, enforced, not disabled, spike ratio on, no notes. Fields keep the Watch order.
  */
 export function watch(s: WatchSpec): Watch {
   return {
@@ -28,6 +28,7 @@ export function watch(s: WatchSpec): Watch {
     resetLabel: s.resetLabel ?? null,
     enforced: s.enforced ?? true,
     disabled: s.disabled ?? false,
+    noSpikeRatio: s.noSpikeRatio ?? false,
     source: s.source,
     consoleUrl: s.consoleUrl,
     notes: s.notes ?? [],

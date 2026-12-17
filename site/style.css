@@ -938,6 +938,30 @@ code {
   padding: 0 16px 14px;
   font-family: var(--sans);
 }
+
+/* Accrued vs cash: two small bar charts on one scale */
+.ac-panel .axis text,
+.ac-panel .note {
+  font-size: 12.5px;
+}
+.ac-panel .ttl {
+  fill: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+.ac-panel .note.hi {
+  fill: var(--text-primary);
+}
+.ac-panel .bars path {
+  fill: var(--blue);
+}
+.ac-panel .chart-cap {
+  color: var(--text-secondary);
+}
+.ac-panel .chart-cap b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
 .two-col {
   display: grid;
   grid-template-columns: 1fr 1fr;

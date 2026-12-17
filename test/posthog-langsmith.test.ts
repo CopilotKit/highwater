@@ -124,11 +124,11 @@ describe("langsmith usage connector", () => {
         assert.deepEqual(out.facts.map(line).sort(), [
             // Base traces: Production's $2 over its 14,000 traces, Dev's $1 over its 2,000. Deployment: $20 over the uptime.
             // Nodes and extended traces are counts (no billed meter split by them this month).
-            "2026-11-01 account:Production > project:chat-agent > sku:Base traces net 1.143 qty 8000 trace",
+            "2026-11-01 account:Production > project:chat-agent > sku:Base traces net 1.140 qty 8000 trace",
             "2026-11-01 account:Production > project:chat-agent > sku:Deployment nodes executed net 0.000 qty 20000 node",
             "2026-11-01 account:Production > project:chat-agent > sku:Deployment uptime (instance minutes) net 20.000 qty 1440 minute",
             "2026-11-02 account:Dev > project:evals > sku:Base traces net 1.000 qty 2000 trace",
-            "2026-11-02 account:Production > project:chat-agent > sku:Base traces net 0.857 qty 6000 trace",
+            "2026-11-02 account:Production > project:chat-agent > sku:Base traces net 0.860 qty 6000 trace",
             "2026-11-02 account:Production > project:chat-agent > sku:Extended traces net 0.000 qty 1000 trace",
         ].sort());
         assert.equal(out.unreadable, 1);

@@ -144,14 +144,16 @@ describe("railway dollars come from Railway", () => {
         const span = Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-11-13T23:09:58.000Z");
         const inDecember = 1_480 * ((Date.parse("2026-12-13T23:09:58.000Z") - Date.parse("2026-12-01T00:00:00.000Z")) / span);
         const unsplit = (from: string, to: string) => usd(r.facts, (f) => f.path.at(-1)?.id === "usage-unsplit" && f.date >= from && f.date < to);
-        assert.ok(Math.abs(unsplit("2026-12-01", "2027-01-01") - inDecember) < 0.02, String(unsplit("2026-12-01", "2027-01-01")));
-        assert.ok(Math.abs(unsplit("2026-11-01", "2026-12-01") - (1_480 - inDecember)) < 0.02);
+        // Each day is whole cents (allocate.split): a month's part is within a few cents, and the parts add up exactly.
+        assert.ok(Math.abs(unsplit("2026-12-01", "2027-01-01") - inDecember) < 0.1, String(unsplit("2026-12-01", "2027-01-01")));
+        assert.ok(Math.abs(unsplit("2026-11-01", "2026-12-01") - (1_480 - inDecember)) < 0.1);
+        assert.equal(unsplit("2026-11-01", "2027-01-01"), 1_480);
         assert.ok(unsplit("2026-12-13", "2026-12-14") < 60);
         // The open period's $200 goes over its days so far (Dec 13 23:09 to the end of today).
         const open = usd(r.facts, (f) => f.path.at(-1)?.id === "usage-current" && f.date >= "2026-12-13");
         assert.equal(open, 200);
         // December: its share of the closed invoice, the plan line, and the open period so far.
-        assert.ok(Math.abs(usd(r.facts, (f) => f.date >= "2026-12-01") - (inDecember + 20 + 200)) < 0.02);
+        assert.ok(Math.abs(usd(r.facts, (f) => f.date >= "2026-12-01") - (inDecember + 20 + 200)) < 0.1);
     });
 
     it("the open period's usage dollars add up to Railway's current-usage dollars", async () => {

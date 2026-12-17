@@ -87,11 +87,15 @@ describe("langsmith dollars come from the billed meters", () => {
         assert.equal(total(out.facts), 231.35);
         // The deployment meter is split over the deployments by their uptime: 2 : 2 : 1 (the free one ran half the day).
         const dep = (p: string) => total(out.facts, (f) => f.path[1]?.id === p && f.path[2]?.id === "agent_uptime_seconds");
-        assert.ok(Math.abs(dep("p-a") - (224.85 * 2) / 5) < 1e-6 && Math.abs(dep("p-free") - 224.85 / 5) < 1e-6, `deployment split ${dep("p-a")} ${dep("p-free")}`);
-        // Base traces go to the project that traced; a meter with no usage to split is one workspace line on the 1st.
+        // Whole cents per row (allocate.split): within a few cents of the exact share.
+        assert.ok(Math.abs(dep("p-a") - (224.85 * 2) / 5) < 0.05 && Math.abs(dep("p-free") - 224.85 / 5) < 0.05, `deployment split ${dep("p-a")} ${dep("p-free")}`);
+        // Base traces go to the project that traced; a meter with no usage to split is one workspace line, spread over
+        // the month's days (never lumped on the 1st), adding up to the meter.
         assert.equal(total(out.facts, (f) => f.path[2]?.id === "traces_shortlived"), 1.5);
         const fleet = out.facts.filter((f) => f.path.at(-1)?.name.startsWith("Fleet"));
-        assert.deepEqual(fleet.map((f) => `${f.date} ${f.path.map((p) => p.name).join(" > ")} ${f.net}`), ["2026-11-01 w-prod > Fleet (not split) 5"]);
+        assert.equal(new Set(fleet.map((f) => f.date)).size, 30);
+        assert.ok(fleet.every((f) => f.path.map((p) => p.name).join(" > ") === "w-prod > Fleet (not split)"));
+        assert.equal(total(fleet), 5);
         // The counts stay facts: uptime as reported (2,880 instance minutes a deployment a day), nodes, traces.
         const qty = (meterId: string) => out.facts.filter((f) => f.path[2]?.id === meterId).reduce((t, f) => t + (f.quantity ?? 0), 0);
         assert.equal(qty("agent_uptime_seconds"), 30 * (2880 + 2880 + 1440));

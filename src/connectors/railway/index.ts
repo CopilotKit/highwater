@@ -2,6 +2,7 @@ import { envName, number, object, record, string } from "../../config/schema.ts"
 import { safeError } from "../../errors.ts";
 import { ApiError, unexpectedShape } from "../../http.ts";
 import { addDays, addMonths, isoDay, monthStart, tieredSpans } from "../../time.ts";
+import { overDays, split } from "../allocate.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
@@ -498,24 +499,6 @@ interface Billed {
   source: "invoice" | "current";
 }
 
-const DAY_MS = 86_400_000;
-
-/**
- * [start, end) instants -> each UTC day it touches and that day's share of it, by time. A span read in one query (a
- * month, a billing period) and a period with no usage read are spread over their own days: booked on one day, a
- * period that starts on Nov 13 and ends on Dec 13 put all of November's spend on one side of the month line.
- */
-export function dayShares(start: string, end: string): { day: string; share: number }[] {
-  const a = Date.parse(start);
-  const b = Date.parse(end);
-  if (!(b > a)) return [{ day: start.slice(0, 10), share: 1 }];
-  const out: { day: string; share: number }[] = [];
-  for (let t = Math.floor(a / DAY_MS) * DAY_MS; t < b; t += DAY_MS) {
-    const part = Math.min(b, t + DAY_MS) - Math.max(a, t);
-    if (part > 0) out.push({ day: new Date(t).toISOString().slice(0, 10), share: part / (b - a) });
-  }
-  return out;
-}
 
 /**
  * The days Railway put a dollar figure on: each closed invoice's period [start, end), then each period's last
@@ -569,14 +552,22 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     if (p) weights.set(p, weights.get(p)! + weight(u));
   }
   let estimated = 0;
+  // Each period's dollars over its rows by usage share (allocate.split: whole cents that add up to the period's figure).
+  const dollars = new Map<RailwayUsage, number>();
+  for (const p of periods) {
+    if (!(weights.get(p)! > 0)) continue;
+    const rows = usage.filter((u) => isDay(u.day) && periodOf(rowAt(u)) === p);
+    for (const x of split(p.usd, rows.map((u) => ({ key: u, weight: weight(u) })))) dollars.set(x.key, x.amount);
+  }
   // A row of more than a day (a month or a period read whole) is spread over its days, ending at its period's end.
   const rowParts = (u: RailwayUsage) => {
-    if (!isDay(u.day) || !isDay(u.to) || u.to === u.day) return [{ u, day: u.day, share: 1 }];
+    const amount = dollars.get(u) ?? weight(u);
+    if (!isDay(u.day) || !isDay(u.to) || u.to === u.day) return [{ u, day: u.day, share: 1, amount }];
     const p = periodOf(rowAt(u));
     const end = `${addDays(u.to, 1)}T00:00:00.000Z`;
-    return dayShares(rowAt(u), p && p.until < end ? p.until : end).map((d) => ({ u, ...d }));
+    return overDays(amount, rowAt(u), p && p.until < end ? p.until : end).map((d) => ({ u, ...d }));
   };
-  b.each(usage.flatMap(rowParts), (x) => x.day, ({ u, share }, day) => {
+  b.each(usage.flatMap(rowParts), (x) => x.day, ({ u, share, amount }, day) => {
     const def = MEASUREMENTS[u.measurement];
     if (!def) {
       unpriced.add(u.measurement);
@@ -585,10 +576,8 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
     const whole = b.money.read(u.value);
     if (whole == null || whole === 0) return;
     const q = whole * share;
-    const p = periodOf(rowAt(u));
-    const w = p ? weights.get(p)! : 0;
-    const net = (p && w > 0 ? (p.usd * weight(u)) / w : weight(u)) * share;
-    if (!(p && w > 0)) estimated += net;
+    const net = amount;
+    if (!dollars.has(u)) estimated += net;
     const path: ContributorRef[] = [
       { kind: "project", id: u.project_id, name: projectName.get(u.project_id) ?? `${u.project_id.slice(0, 8)} (deleted)` },
       { kind: "other", id: u.service_id ?? "no-service", name: u.service_id ? (serviceName.get(u.service_id) ?? `${u.service_id.slice(0, 8)} (deleted)`) : "(no service)" },
@@ -613,7 +602,7 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
       { kind: "project", id: WORKSPACE.id, name: WORKSPACE.name },
       closed ? { kind: "sku", id: "usage-unsplit", name: "Usage (no usage read to split it)" } : { kind: "sku", id: "usage-current", name: "Usage so far (no usage read to split it)" },
     ];
-    b.each(dayShares(p.from, until), (x) => x.day, (x, day) => b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: p.usd * x.share, ...(closed ? { basis: "invoice" as const } : {}) })));
+    b.each(overDays(p.usd, p.from, until), (x) => x.day, (x, day) => b.add(pathKey(day, path), fact({ service: o.service, date: day, path, net: x.amount, ...(closed ? { basis: "invoice" as const } : {}) })));
   }
   // A prepayment pays a later invoice: a payment, not spend.
   b.each(invoices.filter((i) => !i.spendCommitmentPrepayment && !/^(draft|void)$/i.test(i.status ?? "")), (i) => i.periodEnd?.slice(0, 10), (inv, day) => {

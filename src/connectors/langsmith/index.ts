@@ -2,6 +2,7 @@ import { envName, object, string } from "../../config/schema.ts";
 import { safeError } from "../../errors.ts";
 import { listField } from "../../http.ts";
 import { addDays, addMonths, daySpans, monthEnd, monthStart, monthStarts } from "../../time.ts";
+import { overDays, split } from "../allocate.ts";
 import { vendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, pathKey } from "../facts.ts";
 import { readSpans, sideKind } from "../read-loop.ts";
@@ -20,7 +21,7 @@ import { historyCap } from "../history.ts";
  *       kind=langsmith_deployments (nodes executed, agent runs, uptime seconds).
  * Dollars are the billed meters only: each month's meter is split over its workspace's projects and days by the
  * matching count (deployment dollars by uptime, base traces by base traces, extended upgrades by extended traces); a
- * meter with no count to split it is one workspace line on the month's 1st. Counts are never priced: granular uptime
+ * meter with no count to split it is one workspace line spread over the month's days (allocate). Counts are never priced: granular uptime
  * counts instances (about two a deployment), includes the free deployment, and the plan bills compute and storage, not
  * minutes. A month before the plan's meters is counts only. Line items: workspace > project > meter.
  * Not the spend source: the card charges are; this is the langsmith service's breakdown, never added.
@@ -177,16 +178,21 @@ export function langsmithFacts(rows: LangsmithUsageRow[], billed: LangsmithBille
             if (ws != null && !over.length) over = of(NO_WORKSPACE);
             const weight = over.reduce((t, c) => t + c.qty, 0);
             if (weight > 0) {
-                for (const c of over) c.net += (usd * c.qty) / weight;
+                for (const x of split(usd, over.map((c) => ({ key: c, weight: c.qty })))) x.key.net += x.amount;
                 continue;
             }
+            // No count to split it by: one workspace line, spread over the month's days (through `to` for the month so far).
             unsplit += usd;
-            if (m.month < from || m.month > to) continue;
             const path: ContributorRef[] = [
                 { kind: "account", id: ws ?? "(organization)", name: (ws && wsNames.get(ws)) || ws || "(organization)" },
                 { kind: "sku", id: `lsu:${m.meter}`, name: `${m.meter} (not split)` },
             ];
-            b.add(pathKey(m.month, path), fact({ service: o.service, date: m.month, path, net: usd }));
+            const next = addMonths(m.month, 1);
+            const end = addDays(to, 1) < next && addDays(to, 1) > m.month ? addDays(to, 1) : next;
+            for (const d of overDays(usd, `${m.month}T00:00:00.000Z`, `${end}T00:00:00.000Z`)) {
+                if (d.day < from || d.day > to) continue;
+                b.add(pathKey(d.day, path), fact({ service: o.service, date: d.day, path, net: d.amount }));
+            }
         }
     }
     for (const c of counts) {

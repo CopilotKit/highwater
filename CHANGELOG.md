@@ -2,20 +2,22 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## 0.11.8 (2026-12-17)
+## Unreleased
 
 - **Every connector that books a provider total spreads it with the shared allocator.** Before, a total was booked whole on one day. Now it is spread over the days of its period by usage share, or evenly by time when there is no usage (a plan, seats or a subscription has none). Each total is booked in whole cents that add up to it.
   - **Railway:** an invoice's plan and top-up lines were booked on the period's end. Now they are spread over the billing period.
-  - **Datadog:** a closed month's final cost (per product) was booked on the 1st. Now it is spread over the month's days. A month-to-date total's rise over days not read was booked on the next day read. Now it is spread over those days.
+  - **Datadog:** a closed month's final cost (per product) was booked on the 1st. Now it is spread over the month's days. A month-to-date total's rise over days not read was booked on the next day read. Now it is spread over those days. Each row books the month to date in whole cents less what is booked already, so a cost under a cent a day is carried, not dropped.
   - **Depot:** the plan's monthly fee was booked on the 1st. Now it is spread over the month's days.
   - **Neon:** a monthly total (the part of a month the daily range does not read) was booked on the 1st. Now it is spread over those days.
   - **Expo:** a period's plan fee and overage were booked on the period's first day. Now they are spread over the period's days: the plan over the whole period, and the overage over the days so far. An unsplit API build cost is spread over the days so far. A build split now uses the allocator's whole cents, so no cent is lost.
-  - **Cloudflare:** an invoice that renews or starts a subscription was booked on the invoice day. Now it is spread over the period it pays for, a month or a year. Registrar, one-time and refund invoices show no period, so they stay on their day.
-  - **Vercel:** a FOCUS row whose charge period is longer than a day (a recurring charge such as seats) was booked on its first day. Now it is spread over its days. The raw store now keeps `ChargePeriodEnd`.
+  - **Cloudflare:** an invoice that renews or starts a subscription was booked on the invoice day. Now it is spread over the period it pays for, a month or a year. A first charge runs to the first renewal after it, on the subscription's renewal series, so it does not move when the current period does. Registrar, one-time and refund invoices show no period, so they stay on their day.
+  - **Vercel:** a FOCUS row whose charge period is longer than a day (a recurring charge such as seats) was booked on its first day. Now it is spread over its days. The raw store now keeps `ChargePeriodEnd`. Charge days stored before it are read again, newest first, at most 8 weeks a read (`vercel_period_backfill`), and their days are marked (`vercel.period_read`). Until then the derive keeps their stored facts, and the rebuild waits for them.
   - **ElevenLabs:** the rise in the period's overage since the last snapshot was booked on the day it was read. Now it is spread over the days since the snapshot before it, or since its period began.
-  - **Rebuild:** `deriveVersion` is 4 for `railway`, 3 for `expo`, and 1 for `datadog`, `depot`, `neon`, `cloudflare` and `elevenlabs`. The next collect that reads each one rebuilds its stored history once, from the raw store.
+  - **Rebuild:** `deriveVersion` is 4 for `railway`, 3 for `expo`, and 1 for `datadog`, `depot`, `neon`, `cloudflare`, `vercel` and `elevenlabs`. The next collect that reads each one rebuilds its stored history once, from the raw store.
   - **`rederiveDays`:** `expo`, `vercel` and `elevenlabs` use 32, and `cloudflare` uses 366 (a yearly subscription), so each derive rebooks a whole period.
   - **Property test:** `test/allocate.test.ts` now checks all of them, with seeded runs. The booked days must add up to the provider total to the cent, and no one day holds a period's total.
+
+## 0.11.8 (2026-12-17)
 
 - **Railway: a billing period is booked on its own days.** A period whose usage was not read (a rate-limit gap) was booked whole on its last day, so the Nov 13–Dec 13 invoice put November's spend in December, and the open period's current-usage dollars were not booked at all. Now a period with no usage read is spread over its days by time (the open one over its days so far, under "Usage so far"), and a usage row read for a whole month or billing period is spread over its days the same way, instead of being booked on its first day. `deriveVersion` 3: the next collect that reads Railway rebuilds its stored history once.
 - **One allocator for provider totals** (`src/connectors/allocate.ts`). Railway (invoices, the open period's current usage) and LangSmith (billed meters, card charges) book every total through it: split by usage share, or evenly over the period's days when there is no usage, in whole cents that add up to the total exactly; never on one day, never dropped. A LangSmith meter with no count to split it is spread over its month's days, no longer booked on the 1st. A property test checks, for both, that the booked days add up to the totals.

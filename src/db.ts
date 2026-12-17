@@ -722,11 +722,6 @@ export async function lastRuns(db: Db): Promise<Map<string, RunInfo>> {
   return new Map(r.rows.map((x) => [x.connector, { connector: x.connector, lastOkAt: x.last_ok, lastAttemptAt: x.last_attempt, lastError: x.last_error, newestDay: x.newest_day, unparsed: x.unparsed ?? 0 }]));
 }
 
-export async function hasFacts(db: Db, connector: string): Promise<boolean> {
-  const r = await db.query("select 1 from spend_fact where connector = $1 limit 1", [connector]);
-  return r.rows.length > 0;
-}
-
 /** One fact row with its contributor chain, as the checks need it. */
 export interface FactRow {
   service: string;

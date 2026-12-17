@@ -29,7 +29,7 @@ Do not tell the person to run `npx highwater` from a clone. The package is priva
 - The Postgres URL comes from the env var that `storage.database_url_env` names (default `DATABASE_URL`).
 - Validate: `node src/cli.ts config check` (add `--no-env` to skip the env var check). It reports every problem at once, with its path.
 - Show the resolved config, env var names only: `node src/cli.ts config print`.
-- Top-level keys: `version` (required, must be `1`), `org`, `storage`, `collect`, `connectors`, `services`, `taxonomy`, `people`, `contributors`, `budgets`, `checks`, `alerts`, `outputs`, `fx` (currency rates: `provider: static` and `rates`) and `web`. The schema is `rootSchema` in `src/config/index.ts`. The `README.md` "Configuration" table describes each key.
+- Top-level keys: `version` (required, must be `1`), `org`, `storage`, `collect`, `connectors`, `services`, `taxonomy`, `people`, `contributors`, `budgets`, `checks`, `alerts`, `outputs` and `web`. The schema is `rootSchema` in `src/config/index.ts`. The `README.md` "Configuration" table describes each key.
 
 ### Connectors
 
@@ -191,7 +191,7 @@ Run these from the repository root. None of them needs a credential, and none pr
 
 1. `npm ci && npm run leak-check`: no real ids or secrets in the tree. On a checkout with a `.env` or a real config it reports those files too (masked); run it in a fresh clone to check the tracked files only.
 2. `grep -rhoE 'https://[a-zA-Z0-9.-]+' src | sort -u`: every hard-coded URL host, including some that are not called (OAuth scope names, links shown on the dashboard, `example.com`). Compare with the list above. Hosts that come from config, env vars or OIDC discovery are not in it.
-3. `grep -rnE 'vendorClient\(|fetchWithRetry\(|requestJson(Lines)?\(|getJson\(|fetchImpl\(|[^.a-zA-Z]fetch\(|\.send\(new |createRemoteJWKSet\(' src`: every outbound call site, the AWS SDK and jose included. `src/dashboard/v2/client.ts` is browser code that calls the dashboard itself, and `src/connectors/raw.ts` and `spend-source/index.ts` match the connector method named `fetch`, not HTTP.
+3. `grep -rnE 'vendorClient\(|fetchWithRetry\(|requestJson(Lines)?\(|fetchImpl\(|[^.a-zA-Z]fetch\(|\.send\(new |createRemoteJWKSet\(' src`: every outbound call site, the AWS SDK and jose included. `src/dashboard/v2/client.ts` is browser code that calls the dashboard itself, and `src/connectors/raw.ts` and `spend-source/index.ts` match the connector method named `fetch`, not HTTP.
 4. `node --input-type=module -e 'import { connectorTypes, connectorFor } from "./src/connectors/registry.ts"; for (const t of connectorTypes()) for (const c of connectorFor(t).describe.credentials) console.log([t, "auth." + c.option, c.readOnly ? "read-only" : "NOT read-only", c.scope].join("\t"))'`: every connector's credentials, from `describe.credentials`, with `readOnly` and scope. The same list is in `docs/reference.md` "Credentials and minimum scopes".
 5. Read `migrations/*.sql` in order: what is stored.
 6. `HIGHWATER_CONFIG=<their config> node src/cli.ts config print`: what is enabled, live or dry run, and which env vars are named.

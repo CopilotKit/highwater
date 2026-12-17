@@ -142,11 +142,6 @@ export async function requestJsonLines(fetchImpl: FetchLike, source: string, url
   return { rows, invalid };
 }
 
-/** GET JSON with one retry on 429/5xx/network error. */
-export function getJson(fetchImpl: FetchLike, platform: string, url: string, headers: Record<string, string>, o: Pick<RetryOptions, "log" | "sleep"> = {}): Promise<unknown> {
-  return requestJson(fetchImpl, platform, url, { headers, ...o });
-}
-
 /** One page of a paged list: its items and the cursor of the next page (null = last page). */
 export interface Page<T, C> {
   items: T[];

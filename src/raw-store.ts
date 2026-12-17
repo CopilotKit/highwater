@@ -106,14 +106,6 @@ export async function loadCoverage(db: Db, connector: string): Promise<DayRange[
   return mergeRanges(r.rows.map((x) => ({ from: x.from_day, to: x.to_day })));
 }
 
-/** Records per connector and kind, for logs and reports. */
-export async function rawCounts(db: Db): Promise<{ connector: string; kind: string; records: number; firstDay: string | null; lastDay: string | null }[]> {
-  const r = await db.query<{ connector: string; kind: string; n: number; first: string | null; last: string | null }>(
-    "select connector, kind, count(*)::int as n, min(day) as first, max(day) as last from raw_record group by connector, kind order by connector, kind",
-  );
-  return r.rows.map((x) => ({ connector: x.connector, kind: x.kind, records: x.n, firstDay: x.first, lastDay: x.last }));
-}
-
 
 type Client = Pick<pg.PoolClient, "query">;
 

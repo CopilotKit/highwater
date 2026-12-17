@@ -186,6 +186,20 @@ describe("config validation (CR round 1)", () => {
     }
   });
 
+  it("keys nothing reads are config errors, not silently accepted: fx, org.week_start, taxonomy.tags, contributor set.tags", () => {
+    const base = "version: 1\norg: { name: X }\n";
+    const cases: [string, string][] = [
+      [`${base}fx: { provider: static, rates: { EUR: 1.1 } }\n`, "fx"],
+      ["version: 1\norg: { name: X, week_start: sunday }\n", "org.week_start"],
+      [`${base}taxonomy: { tags: { team: { values: [a] } } }\n`, "taxonomy.tags"],
+      [`${base}contributors:\n  - match: { connector: oa, kind: key, id: k1 }\n    set: { owner: alex, tags: { team: platform } }\n`, "contributors[0].set.tags"],
+    ];
+    for (const [text, path] of cases) {
+      const found = issues(text);
+      assert.ok(found.some((m) => m.startsWith(path) && m.includes("unknown key")), `${path}: ${found.join("\n")}`);
+    }
+  });
+
   it("E27: limits that only openai reads are rejected on openrouter and anthropic", () => {
     for (const t of ["openrouter", "anthropic"]) {
       const found = issues(`version: 1\norg: { name: X }\nconnectors:\n  ai: { type: ${t}, limits: { balance: { amount: 5, as_of: "2026-12-01" } } }\n`);

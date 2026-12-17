@@ -104,7 +104,7 @@ Give each connector the narrowest read-only access its vendor offers. The config
 | `billing-mail` | An internal OAuth client and refresh token for the billing mailbox, scope `gmail.readonly` |
 | `openai`, `anthropic`, `openrouter` | The vendor's admin or management key (read usage and keys) |
 | Slack output | An incoming webhook per channel. For the digest chart (`outputs.digest.chart`): a bot token (`outputs.slack.bot_token_env`) with `files:write`, `channels:read` and `groups:read`, and the bot a member of the channel |
-| Notion output | An internal integration shared only with the spend page and its alerts database |
+| Notion output | An internal integration shared only with the spend page and the databases in it (alerts, and the runway's daily history if `history_database_id` is set). A database created inside the shared page inherits the share |
 
 ## Railway (one worked example)
 

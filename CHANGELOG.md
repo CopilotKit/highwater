@@ -6,6 +6,7 @@ Each release has a section here. The release workflow uses the section as the Gi
 
 - **OpenAI org and project spend limits are read from the API.** The runway monitor reads the org hard spend limit (`GET /v1/organization/spend_limit`) and each active project's (`GET /v1/organization/projects/{id}/spend_limit`) with the admin key it already has, so the org-limit and project-budget watches need no hand-kept config. `limits.org_limit` and `limits.project_limits` are removed from the `openai` connector: a config that still has them fails `config check`. A 404 or an amount of 0 is no limit. If the key may not read a limit (401 or 403), that watch is skipped and `openai_spend_limit_unreadable` is logged; the key watches still come. The prepaid credit balance stays hand-kept in `limits.balance`: no Admin API endpoint reads it.
 - **Config keys that did nothing are gone.** `fx`, `org.week_start`, `taxonomy.tags` and a contributor rule's `set.tags` were accepted but nothing read them: no amount was ever converted, dashboard weeks are always Monday to Sunday, and no tag was ever stored or shown. A config that still has one now fails `config check` with "unknown key", instead of looking like it works. Service `tags` are unchanged. Unused code (`hasFacts`, `rawCounts`, `lastMonthTotal`, `getJson`) is removed.
+- **Docs: the runway's Notion history database.** `docs/reference.md` lists the 16 properties `outputs.notion.history_database_id` must have, and that history is not written while it is unset.
 
 ## 0.11.3 (2026-12-16)
 

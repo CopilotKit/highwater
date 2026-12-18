@@ -33,9 +33,11 @@ const holds = (s: string, e: string, day: string) => Date.parse(s) < Date.parse(
 
 /**
  * Two projects. p-hbr's usage query fails whenever its span holds BAD_DAY: for every measurement, or (`measurement`) only
- * when that measurement is asked for. `transient`: only its first query fails. `healthy`: none fails.
+ * when that measurement is asked for. `transient`: only its first query fails. `healthy`: none fails. `bad`: another bad
+ * day. `fails`: p-hbr's query fails when it says so (instead of the rules above). `status`: fail with that HTTP status, not
+ * the GraphQL processing error. `invoices`: the workspace's invoices.
  */
-function fakeRailway(o: { measurement?: string; transient?: boolean; healthy?: boolean } = {}) {
+function fakeRailway(o: { measurement?: string; transient?: boolean; healthy?: boolean; bad?: string; fails?: (s: string, e: string, m: string[]) => boolean; status?: number; invoices?: unknown[] } = {}) {
     const s = { usage: 0, failed: 0 };
     const fetchImpl: FetchLike = async (_url, init) => {
         const b = init?.body ? (JSON.parse(init.body) as Json) : null;
@@ -43,24 +45,25 @@ function fakeRailway(o: { measurement?: string; transient?: boolean; healthy?: b
         const v = (b?.variables ?? {}) as Json;
         const node = (id: string, name: string) => ({ node: { id, name, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
         if (q.includes("projects(")) return ok({ data: { projects: { pageInfo: { hasNextPage: false }, edges: [node("p-hbr", "harbor"), node("p-web", "website")] } } });
-        if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: [], currentUsage: null, billingPeriod: null } } } });
+        if (q.includes("workspace(")) return ok({ data: { workspace: { customer: { invoices: o.invoices ?? [], currentUsage: null, billingPeriod: null } } } });
         if (!q.includes("usage(")) return { ok: false, status: 404, json: async () => ({}) };
         s.usage++;
         const m = v.m as string[];
         if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-hbr", "p-web"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
         const span = String(v.s);
         const end = String(v.e);
-        if (!o.healthy && v.p === "p-hbr" && holds(span, end, BAD_DAY) && (!o.measurement || m.includes(o.measurement)) && (!o.transient || s.failed === 0)) {
+        const fail = o.fails ? o.fails(span, end, m) : holds(span, end, o.bad ?? BAD_DAY) && (!o.measurement || m.includes(o.measurement)) && (!o.transient || s.failed === 0);
+        if (!o.healthy && v.p === "p-hbr" && fail) {
             s.failed++;
-            return ok(PROBLEM);
+            return o.status ? { ok: false, status: o.status, json: async () => ({}) } : ok(PROBLEM);
         }
         return ok({ data: { usage: m.map((x) => ({ measurement: x, value: 1440 * days(span, end), tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } })) } });
     };
     return { fetchImpl, s };
 }
 
-function ctx(fetchImpl: FetchLike, logs: Json[] = []): CollectContext<R.RailwayOptions> {
-    return { id: "rw", options: OPTIONS, secrets: { token_env: "t" }, window: { from: "2026-10-01", to: "2026-10-31", backfill: false }, now: new Date("2026-12-17T20:00:00Z"), fetchImpl, log: (m) => logs.push(m), readCache: new Map() };
+function ctx(fetchImpl: FetchLike, logs: Json[] = [], window = { from: "2026-10-01", to: "2026-10-31" }): CollectContext<R.RailwayOptions> {
+    return { id: "rw", options: OPTIONS, secrets: { token_env: "t" }, window: { ...window, backfill: false }, now: new Date("2026-12-17T20:00:00Z"), fetchImpl, log: (m) => logs.push(m), readCache: new Map() };
 }
 
 const usageOf = (records: { kind: string; key: string; payload: unknown }[], project: string) =>
@@ -124,6 +127,26 @@ describe("railway: a span that fails on one day is split until only that day is 
         const bounds = ["2026-10-13T23:09:58.000Z", "2026-11-13T23:09:58.000Z", "2026-12-13T23:09:58.000Z"];
         assert.deepEqual(R.railwaySpanPlan(BAD_DAY, BAD_DAY, "2026-12-17", 7, bounds).spans, [{ from: "2026-10-13", to: "2026-11-12", month: true, s: bounds[0], e: bounds[1] }]);
         assert.deepEqual(R.railwaySpanPlan(BAD_DAY, BAD_DAY, "2026-12-17", 7).spans, [{ from: "2026-10-01", to: "2026-10-31", month: true }]);
+    });
+
+    it("a period's last day read on its own is spread to the period's end, as a whole read of the period is", async () => {
+        // Billing period Oct 13 23:09:58 -> Nov 13 23:09:58 UTC. A bad Nov 11 leaves Nov 12 as its own part, queried up to
+        // the period's end (Nov 13 23:09:58): its usage runs into Nov 13, so Nov 13 holds its share.
+        const P0 = "2026-10-13T23:09:58.000Z";
+        const P1 = "2026-11-13T23:09:58.000Z";
+        const invoices = [{ invoiceId: "inv-oct", periodStart: P0, periodEnd: P1, total: 100_000, status: "paid", spendCommitmentPrepayment: false, items: [] }];
+        const f = fakeRailway({ bad: "2026-11-11", invoices });
+        const c = ctx(f.fetchImpl, [], { from: "2026-10-13", to: "2026-11-12" });
+        const read = await R.railway.fetch!(c);
+        const out = R.deriveRailway(read.records, { ...c, window: { from: "2026-10-13", to: "2026-11-14", backfill: false } });
+        const harbor = out.facts.filter((x) => x.path[0]?.name === "harbor");
+        const on = (day: string) => Math.round(harbor.filter((x) => x.date === day && x.path.at(-1)?.id === "CPU_USAGE").reduce((t, x) => t + (x.quantity ?? 0), 0));
+        assert.equal(on("2026-11-11"), 0, "the bad day");
+        // Nov 12 00:00 -> Nov 13 23:09:58 is 47.17 hours of 1,440 vCPU-minutes a day: 1,440 on Nov 12, 1,390 on Nov 13.
+        assert.equal(on("2026-11-12"), 1440);
+        assert.equal(on("2026-11-13"), 1390);
+        // A whole read of the same period (website) is spread the same way.
+        assert.ok(out.facts.some((x) => x.path[0]?.name === "website" && x.date === "2026-11-13"));
     });
 
     it("an unreadable day is retried a day later, then less often", () => {

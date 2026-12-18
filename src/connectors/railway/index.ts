@@ -707,10 +707,11 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
   }
   // A row of more than a day (a month or a period read whole) is spread over its days, ending at its period's end. A
   // span read up to a period's end that is not midnight (Nov 13 23:09 to Dec 13 23:09) has its last whole day the day
-  // before (Dec 12): its query ran on to the period's end, so the spread does too.
+  // before (Dec 12): its query ran on to the period's end, so the spread does too. A part of a span read on its own
+  // (RailwayUsage.of) is spread the same way, a single day too: the span's last day ran on to the period's end.
   const rowParts = (u: RailwayUsage) => {
     const amount = dollars.get(u) ?? weight(u);
-    if (!isDay(u.day) || !isDay(u.to) || u.to === u.day) return [{ u, day: u.day, share: 1, amount }];
+    if (!isDay(u.day) || !isDay(u.to) || (u.to === u.day && !u.of)) return [{ u, day: u.day, share: 1, amount }];
     const p = periodOf(rowAt(u));
     const next = addDays(u.to, 1);
     const end = `${next}T00:00:00.000Z`;

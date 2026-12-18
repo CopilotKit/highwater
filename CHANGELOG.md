@@ -2,6 +2,14 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **A derive-version rebuild has the connector's time budget, and the whole collect has a 10-minute budget.** On 0.11.9 an hourly collect took 15m57s, 10.2 minutes of it Vercel rebuilding its stored history after its `deriveVersion` went up. A deploy whose first collect did that would miss the deploy check (`collect_done` within 15 minutes) and roll back.
+  - A rebuild now has what is left of the connector's 4-minute budget after its read. It rebuilds the newest days first, at least a month at a time, and stops at the budget (`derive_version_rebuild_progress`). The next run goes on from where it stopped, whether or not it reads the connector. This is in the shared collector, so every connector with a `deriveVersion` has it.
+  - Each step ends on a day where the stored facts before it add up, for each service, to what the new derive books for those days. So a period is never cut in two, and the totals are right after every run. When no such day comes, the step runs to the start of the range.
+  - No read or rebuild starts after the collect's 10-minute budget (`collectBudgetMs`). A connector not read then is skipped (`collect time budget`) and stays due; a rebuild not started is deferred (`derive_version_rebuild_deferred`) and does not use a try.
+  - The test: a fake Vercel with a year of charges, where a fact write takes 200 ms on a virtual clock. Before, the first collect took 13.9 minutes. Now the runs took 2.7, 3.4, 3.4, 2.2, 2.2 and 0.03 minutes, and the total was the new derive's after each run.
+
 ## 0.11.9 (2026-12-17)
 
 - **Each connector's read has a 4-minute time budget.** On 0.11.8 the deploy's first Railway read took 12 minutes (a month or billing period is about 4 minutes, one project at a time), writing its facts took 2.5 more, and the deploy check (`collect_done` within 15 minutes) rolled the deploy back. Now a read starts no span, and the collector no chunk, that the longest span read so far would carry past 4 minutes (`READ_BUDGET_MS`, `CollectContext.deadline`, checked in the shared read loop). A span already started is read to its end, and a read's first span is always read, so every run moves on. What was read is stored, marked read and derived. The spans not started are gaps (`read time budget`, logged as `read_budget_stop`), and the next collect reads on from the first of them, whatever the connector's schedule.

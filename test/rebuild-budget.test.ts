@@ -5,10 +5,11 @@ import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import * as ReadLoop from "../src/connectors/read-loop.ts";
 import { vercel, vercelFacts, type VercelCharge, type VercelOptions } from "../src/connectors/vercel/index.ts";
+import { railwayTiming } from "../src/connectors/railway/index.ts";
 import { connect, migrate, syncRegistry, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
 import { writeRaw } from "../src/raw-store.ts";
-import { deriveAndStore } from "../src/spend/derive.ts";
+import { deriveAndStore, derivePlan, storeDerived } from "../src/spend/derive.ts";
 import { collectOnce } from "../src/spend/run.ts";
 import { addDays } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
@@ -34,12 +35,12 @@ const SEATS = 300;
 
 const at = (day: string) => `${day}T08:00:00.000Z`;
 /** The charge rows of one day: usage per project and product (one day), and on the 2nd the month's seats. */
-function rowsOf(day: string, periodEnd: boolean): VercelCharge[] {
+function rowsOf(day: string, periodEnd: boolean, factor = 1): VercelCharge[] {
     const n = Number(day.slice(8, 10));
     const rows: VercelCharge[] = [];
     PROJECTS.forEach((p, i) =>
         PRODUCTS.forEach((x, j) => {
-            const cost = Math.round((1 + i + j * 0.5 + (n % 7) * 0.25) * 100) / 100;
+            const cost = Math.round((1 + i + j * 0.5 + (n % 7) * 0.25) * factor * 100) / 100;
             rows.push({ BilledCost: cost, EffectiveCost: cost, BillingCurrency: "USD", ChargeCategory: "Usage", ChargePeriodStart: at(day), ...(periodEnd ? { ChargePeriodEnd: at(addDays(day, 1)) } : {}), ServiceName: x.name, x_ServiceCategory: x.category, SkuId: x.sku, Tags: { ProjectId: p, ProjectName: p } });
         }),
     );
@@ -57,13 +58,13 @@ const daysOf = (from: string, to: string) => {
 };
 
 /** The billing charges API: JSONL rows of each Pacific day in [from, to) (to is noon UTC after the last day). */
-function fakeVercel(periodEnd: boolean): FetchLike {
+function fakeVercel(periodEnd: boolean, factor = 1): FetchLike {
     return async (url) => {
         const u = new URL(url);
         if (u.pathname !== "/v1/billing/charges") return { ok: false, status: 404, json: async () => ({}) };
         const from = u.searchParams.get("from")!.slice(0, 10);
         const to = addDays(u.searchParams.get("to")!.slice(0, 10), -1);
-        const text = daysOf(from, to).flatMap((d) => rowsOf(d, periodEnd)).map((r) => JSON.stringify(r)).join("\n");
+        const text = daysOf(from, to).flatMap((d) => rowsOf(d, periodEnd, factor)).map((r) => JSON.stringify(r)).join("\n");
         return { ok: true, status: 200, json: async () => ({}), text: async () => text };
     };
 }
@@ -90,16 +91,16 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     const options = config.connectors[0].options as VercelOptions;
 
     /** What the earlier version stored: charges Jan 1 to Dec 9 read without their period end, seats booked on the 2nd; then the same days read again with it. */
-    async function seed() {
+    async function seed(oldFactor = 1) {
         await db.query("drop schema if exists public cascade; create schema public");
         await migrate(db, MIGRATIONS);
         await syncRegistry(db, config);
         const log = () => {};
         const window = { from: "2026-01-01", to: "2026-12-09", backfill: true };
-        const old = await vercel.fetch!({ id: "vc", options, secrets: { token_env: "v" }, window, now: new Date("2026-12-10T20:00:00Z"), fetchImpl: fakeVercel(false), log });
+        const old = await vercel.fetch!({ id: "vc", options, secrets: { token_env: "v" }, window, now: new Date("2026-12-10T20:00:00Z"), fetchImpl: fakeVercel(false, oldFactor), log });
         await writeRaw(db, "vc", { records: old.records, complete: old.complete, covered: { from: window.from, to: window.to }, mode: "initial" });
         await deriveAndStore({ config, db, now: new Date("2026-12-10T20:00:00Z"), log }, config.connectors[0], { from: window.from, to: window.to });
-        assert.equal(await dayNet("2026-11-02"), Math.round((SEATS + usageNet("2026-11-02")) * 100) / 100, "the earlier version books November's seats on Nov 2");
+        if (oldFactor === 1) assert.equal(await dayNet("2026-11-02"), Math.round((SEATS + usageNet("2026-11-02")) * 100) / 100, "the earlier version books November's seats on Nov 2");
         const now = await vercel.fetch!({ id: "vc", options, secrets: { token_env: "v" }, window, now: new Date("2026-12-10T20:00:00Z"), fetchImpl: fakeVercel(true), log });
         await writeRaw(db, "vc", { records: now.records, complete: now.complete, covered: { from: window.from, to: window.to }, mode: "initial" });
     }
@@ -111,7 +112,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     const expected = (today: string) => Math.round(vercelFacts(daysOf("2026-01-01", today).flatMap((d) => rowsOf(d, true)), "vercel", "2026-01-01", today).facts.reduce((t, f) => t + f.net, 0) * 100) / 100;
 
     /** A collect on the virtual clock: each fact written costs FACT_WRITE_MS. */
-    function runner(clock: { t: number }, logs: Json[], extra: { collectBudgetMs?: number } = {}) {
+    function runner(clock: { t: number }, logs: Json[], extra: { collectBudgetMs?: number; readBudgetMs?: number; db?: Db } = {}) {
         return async (now: string) => {
             const t0 = clock.t;
             const log = (m: Json) => {
@@ -171,5 +172,48 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         } finally {
             Object.assign(readClock, saved);
         }
+    });
+
+    /** Run `fn` with the read loop and Railway on a virtual clock. */
+    async function withClock(fn: (clock: { t: number }) => Promise<void>) {
+        const readClock = (ReadLoop as { readClock: { now: () => number } }).readClock;
+        const saved = { ...readClock };
+        const savedRailway = { ...railwayTiming };
+        const clock = { t: 1_000_000_000 };
+        Object.assign(readClock, { now: () => clock.t });
+        Object.assign(railwayTiming, { now: () => clock.t, sleep: async (ms: number) => void (clock.t += ms) });
+        try {
+            await fn(clock);
+        } finally {
+            Object.assign(readClock, saved);
+            Object.assign(railwayTiming, savedRailway);
+        }
+    }
+
+    it("a crash while the rebuild records how far it got keeps the last step's progress", async () => {
+        await seed();
+        await withClock(async (clock) => {
+            const logs: Json[] = [];
+            // The first run stops at the budget; in the next, the first write of the progress marker crashes (the connection
+            // drops): the progress of the run before must stay.
+            await runner(clock, logs)("2026-12-12T12:00:00Z");
+            assert.equal((await db.query("select 1 from marker where starts_with(name, 'derive-version-progress#vc#1#')")).rows.length, 1);
+            let writes = 0;
+            const crashing = new Proxy(db, {
+                get(t, p) {
+                    if (p === "query")
+                        return async (text: unknown, params?: unknown[]) => {
+                            if (/insert into marker/.test(String(text)) && (params ?? []).some((x) => String(x).startsWith("derive-version-progress#")) && ++writes === 1) throw new Error("connection terminated");
+                            return (t.query as (a: unknown, b?: unknown[]) => Promise<unknown>)(text, params);
+                        };
+                    const v = Reflect.get(t, p);
+                    return typeof v === "function" ? v.bind(t) : v;
+                },
+            });
+            await runner(clock, logs, { db: crashing })("2026-12-12T13:00:00Z");
+            assert.ok(logs.some((l) => l.event === "derive_version_rebuild_failed"), "the crash was not a failed try");
+            const names = (await db.query<{ name: string }>("select name from marker where starts_with(name, 'derive-version-progress#vc#1#')")).rows.map((r) => r.name);
+            assert.equal(names.length, 1, `the progress of the run before was lost: ${JSON.stringify(names)}`);
+        });
     });
 });

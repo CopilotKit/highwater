@@ -16,6 +16,7 @@ import {
   loadServices,
   markerNames,
   putMarker,
+  replaceMarkers,
   startRun,
   syncRegistry,
   type Db,
@@ -459,8 +460,7 @@ async function rebuildNewDerives(o: CollectOptions, sources: SourceResult[], bud
         onStep: async (day, step) => {
           kept += step.kept;
           unreadable += step.unreadable;
-          await deleteMarkers(o.db, progressPrefix);
-          await putMarker(o.db, `${progressPrefix}${day}#${kept}#${unreadable}`);
+          await replaceMarkers(o.db, progressPrefix, `${progressPrefix}${day}#${kept}#${unreadable}`);
         },
       });
       // Days the rebuild had no dollars for are shown on the connector's latest run, as its own gaps are.

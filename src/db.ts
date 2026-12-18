@@ -892,6 +892,11 @@ export async function markerNames(db: Db, prefix: string): Promise<string[]> {
   return (await db.query<{ name: string }>("select name from marker where starts_with(name, $1) order by name", [prefix])).rows.map((r) => r.name);
 }
 
+/** Replace the markers that start with `prefix` by `name`, in one statement: a crash leaves the old ones or the new one. */
+export async function replaceMarkers(db: Db, prefix: string, name: string): Promise<void> {
+  await db.query("with gone as (delete from marker where starts_with(name, $1) and name <> $2) insert into marker (name) values ($2) on conflict do nothing", [prefix, name]);
+}
+
 export async function putMarker(db: Db, name: string): Promise<void> {
   await db.query("insert into marker (name) values ($1) on conflict do nothing", [name]);
 }

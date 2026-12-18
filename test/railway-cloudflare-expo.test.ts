@@ -114,6 +114,8 @@ function ctx<O>(options: O, fetchImpl: FetchLike, logs: Json[], from: string, to
 }
 
 const line = (f: FactInput) => `${f.date} ${f.kind} ${f.basis} ${f.path.map((p) => p.name).join(" > ")} net ${f.net.toFixed(2)} list ${f.list.toFixed(2)}${f.quantity != null ? ` qty ${f.quantity}` : ""}`;
+/** A usage query's [s, e) overlaps the calendar month `ym` (YYYY-MM): a fake whose project fails that whole month. */
+const inMonth = (v: Json, ym: string) => String(v.s) < `${ym}-32` && String(v.e) > `${ym}-01T00:00:00.000Z`;
 const total = (facts: FactInput[]) => Math.round(facts.reduce((t, f) => t + f.net, 0) * 100) / 100;
 
 describe("railway usage connector", () => {
@@ -182,7 +184,7 @@ it("checks an invoice's metered lines against the priced usage only when every d
     const logs: Json[] = [];
     const f = fakeVendors([], threeProjects((p) => (p === "p-bad" ? problem : projectDay("s-api"))));
     const out = await railway.fetch!(ctx(R_OPTIONS, f, logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
-    assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true }]);
+    assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true, persistentRetryHours: 24 }]);
     const usage = out.records.filter((r) => r.kind === "railway.usage").map((r) => r.key).sort();
     // Nothing for the failed project: a record a good read stored for it stays as it is (no stand-in that would replace it).
     // Two parts of Nov 13 per project (a period boundary at 23:09 UTC); one gap for p-bad's two failed parts.
@@ -439,7 +441,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (!q.includes("usage(")) return missing;
       if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
-      if (failNov && v.p === "p-bad" && String(v.s).startsWith("2026-11-01")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
+      if (failNov && v.p === "p-bad" && inMonth(v, "2026-11")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
       return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
     };
     const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
@@ -576,7 +578,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (!q.includes("usage(")) return missing;
       if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
-      if (v.p === "p-bad" && String(v.s).startsWith("2026-06-01")) {
+      if (v.p === "p-bad" && inMonth(v, "2026-06")) {
         juneAsked++;
         return ok({ errors: [{ message: "Problem processing request" }], data: null });
       }
@@ -588,9 +590,10 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
     // Two months a run: May-Jun, Jul-Aug, Sep-Oct, Nov-Dec. Before, every run restarted at June and never got past July.
     const cov = await db.query<{ to_day: string }>("select max(to_day)::text as to_day from raw_fetch where connector = 'rw_stuck'");
     assert.equal(cov.rows[0].to_day, "2026-12-11");
-    // June stays a gap, and is not asked again until its retry is due.
+    // June stays a gap, and is not asked again until its retry is due. It was asked 3 times: the month, then its two
+    // halves (the read splits a failed span; both halves failed too, so June stays one gap).
     assert.match((await lastRuns(db)).get("rw_stuck")?.gaps ?? "", /project broken 2026-06-01\.\.2026-06-30/);
-    assert.equal(juneAsked, 1);
+    assert.equal(juneAsked, 3);
   });
 
   it("a retry gap is remembered with the coverage that moved past it, even when the derive then fails", async () => {
@@ -615,7 +618,7 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
       if (!q.includes("usage(")) return missing;
       if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return ok({ data: { usage: [] } });
       if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-web", "p-bad"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
-      if (v.p === "p-bad" && String(v.s).startsWith("2026-11-01")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
+      if (v.p === "p-bad" && inMonth(v, "2026-11")) return ok({ errors: [{ message: "Problem processing request" }], data: null });
       return ok({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
     };
     const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };

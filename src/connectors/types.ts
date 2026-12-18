@@ -152,6 +152,17 @@ export interface ReadGap {
    * it, nothing from the gap's first day on is marked read, so the next run reads from there (the rate limit, the cap).
    */
   retry?: boolean;
+  /**
+   * Hours before the first retry (default 6), doubling after each failure, at most 7 days. 0: read again at the next
+   * run (a part not read for the time budget, or a transient error such as a timeout or a 5xx).
+   */
+  retryAfterHours?: number;
+  /**
+   * Hours before the retry once the same gap has failed on 2 or more runs, doubling after each failure, at most 7 days:
+   * a smallest unreadable piece (a day, a measurement) that keeps failing then waits longer, so it does not use the read
+   * budget every run. The first failure waits `retryAfterHours`.
+   */
+  persistentRetryHours?: number;
 }
 
 /** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */
@@ -367,6 +378,8 @@ export interface CollectContext<O> {
   readCache?: Map<string, unknown>;
   /** The keys of this connector's stored raw records of a kind (what an earlier read already stored). Absent outside a collect. */
   storedKeys?: (kind: string) => Promise<string[]>;
+  /** One stored raw record of this connector, by kind and key (null: none). Absent outside a collect. */
+  storedRecord?: (kind: string, key: string) => Promise<RawRecord | null>;
   /** Spans that failed before and wait for their retry (ReadGap.retry): not to be read before it is due. */
   retrying?: { from: string; to: string }[];
   /**

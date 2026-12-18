@@ -6,7 +6,7 @@ import { overDays, split } from "../allocate.ts";
 import { bearer, vendorClient, type VendorClient } from "../client.ts";
 import { derived, distinct, fact, FactRows, isDay, nonZeroNet, pathKey } from "../facts.ts";
 import { graphql } from "../graphql.ts";
-import { readSpans, type Span } from "../read-loop.ts";
+import { readClock, readSpans, type Span } from "../read-loop.ts";
 import { bucketRecords, bucketRows, entityRecords, payloads, viaRaw } from "../raw.ts";
 import { type CollectContext, type CollectOutput, type Connector, type ContributorRef, type DeriveContext, type FactInput, type FetchOutput, type RawRecord, type ReadGap } from "../types.ts";
 import { historyCap } from "../history.ts";
@@ -98,6 +98,11 @@ export interface RailwayUsage {
    * the part of a day after a period boundary). The row belongs to the period that holds this instant.
    */
   at?: string;
+  /**
+   * A part of a span read on its own (a span that failed was split: bisectProject): the span it belongs to. The row is
+   * stored in that span's record, so a later whole read of the span replaces every part of it.
+   */
+  of?: { day: string; to: string; at?: string };
 }
 
 export interface RailwayProject {
@@ -188,7 +193,9 @@ export function railwaySpanPlan(from: string, to: string, today: string, dailyDa
     for (const d of [...at.keys()].sort()) if (d < hi) out.push(d);
     return [...new Set(out)].sort();
   };
-  const end = to < cutoff ? addDays(to, 1) : cutoff;
+  // A window that ends inside a period (a retried day, a chunk's last day) reads on to that period's end, so its span is
+  // the whole period and its record has the key every read of the period has: never a part a whole-period record doubles.
+  const end = to < cutoff ? (cuts(from, cutoff).find((c) => c > to) ?? cutoff) : cutoff;
   const all = from < cutoff ? cuts(from, end) : [];
   const start = from < cutoff ? (all.filter((c) => c <= from).at(-1) ?? from) : from;
   const marks = [start, ...all.filter((c) => c > start && c < end), end];
@@ -247,13 +254,26 @@ interface RailwayReadState {
   months: number;
   /** The rate-limit error that stopped the read, once it has. */
   stopped: string | null;
+  /** Usage queries the read may still spend splitting failed spans (RAILWAY_BISECT_QUERIES). */
+  bisectLeft: number;
 }
+
+/**
+ * Usage queries one read spends at most splitting the spans that failed (bisectProject). One bad day in a month costs
+ * about 15 (two per halving, then one per measurement); when Railway fails everything, the read stops splitting here.
+ */
+export const RAILWAY_BISECT_QUERIES = 60;
+/**
+ * Hours before the retry of a smallest part (a day, or a day's measurement) Railway could not process on 2 or more runs:
+ * then doubling, at most 7 days. Its first failure is retried after the usual 6 hours.
+ */
+export const RAILWAY_PIECE_RETRY_HOURS = 24;
 
 function readState(ctx: CollectContext<RailwayOptions>): RailwayReadState {
   const key = "railway.read";
   const had = ctx.readCache?.get(key) as RailwayReadState | undefined;
   if (had) return had;
-  const st: RailwayReadState = { budget: new UsageBudget(RAILWAY_USAGE_PER_MINUTE), months: 0, stopped: null };
+  const st: RailwayReadState = { budget: new UsageBudget(RAILWAY_USAGE_PER_MINUTE), months: 0, stopped: null, bisectLeft: RAILWAY_BISECT_QUERIES };
   ctx.readCache?.set(key, st);
   return st;
 }
@@ -334,6 +354,129 @@ function refused(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.status === 403 || /not authori[sz]ed/i.test(err.message));
 }
 
+/** A usage record's key: its span's first and last day and the project, and the start instant of a day's later part. */
+const usageKey = (day: string, to: string, project: string, at?: string) => `${day}|${to}|${project}${at && day === to ? `|${at}` : ""}`;
+
+/** A part of one project's span, read on its own: whole UTC days [from, to], the query's start and end instants, measurements. */
+interface Piece {
+  from: string;
+  to: string;
+  s: string;
+  e: string;
+  m: string[];
+}
+
+/**
+ * Why a part was not read: Railway could not process it (`processing`: the same query fails again), the query failed
+ * for a passing reason (`transient`: a timeout, a 5xx, a reset), or it was never asked (`unqueried`: the read's split
+ * budget or time was used).
+ */
+type Failure = "processing" | "transient" | "unqueried";
+
+/** What splitting a failed span read: each part that answered, with its rows, and the smallest parts that still failed. */
+interface Bisected {
+  good: { piece: Piece; rows: UsageRow[] }[];
+  bad: { piece: Piece; error: string; kind: Failure }[];
+  queries: number;
+}
+
+/**
+ * Railway answered but could not process the query: an HTTP 200 GraphQL error ("Problem processing request"). Any
+ * other failure (no response, a timeout, a 5xx after the HTTP client's retry) is transient: read again next run.
+ */
+const processingError = (err: unknown): boolean => err instanceof ApiError && err.status === 200;
+
+/** The error of a part that was not asked: the read's split budget or time was used. */
+const NOT_QUERIED = "not read yet: the read's split budget or time is used; the next run reads it";
+
+/**
+ * A usage record's payload: its rows and, for a span read only in part, the cells read (`day|measurement`, a cell with
+ * no usage too). No `read`: the whole span was read.
+ */
+export interface RailwayUsagePayload {
+  rows: RailwayUsage[];
+  read?: string[];
+}
+
+/** The cells (`day|measurement`) of whole UTC days [from, to] for some measurements. */
+function cells(from: string, to: string, ms: string[]): string[] {
+  const out: string[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) for (const m of ms) out.push(`${d}|${m}`);
+  return out;
+}
+
+const midnight = (day: string) => `${day}T00:00:00.000Z`;
+const dayCount = (from: string, to: string) => Math.round((Date.parse(midnight(to)) - Date.parse(midnight(from))) / 86_400_000) + 1;
+
+/**
+ * One project's span whose usage query Railway could not process ("Problem processing request": processingError):
+ * split it in two at a UTC midnight and read each half, and split again each half that fails so, down to single days,
+ * then a single day per measurement. Returns the parts read and the smallest parts that still fail. When nothing of a
+ * split reads, the part split is one failed part and is not split further, so a span that fails all over costs two
+ * more queries and stays one failed part. A part that fails for a passing reason is not split (`transient`), and a part
+ * not asked because `canQuery` is false (the read's split budget or time is used) is `unqueried`: both are read again
+ * at the next run. A rate-limit or auth error is thrown, as for any usage query.
+ */
+async function bisectProject(top: Piece, error: unknown, query: (x: Piece) => Promise<UsageRow[]>, canQuery: () => boolean): Promise<Bisected> {
+  const out: Bisected = { good: [], bad: [], queries: 0 };
+  const split = (x: Piece): Piece[] | null => {
+    if (x.from < x.to) {
+      const mid = addDays(x.from, Math.ceil(dayCount(x.from, x.to) / 2) - 1);
+      const cut = midnight(addDays(mid, 1));
+      return [{ ...x, to: mid, e: cut }, { ...x, from: addDays(mid, 1), s: cut }];
+    }
+    return x.m.length > 1 ? x.m.map((m) => ({ ...x, m: [m] })) : null;
+  };
+  const go = async (x: Piece, err: unknown): Promise<void> => {
+    const parts = split(x);
+    if (!parts) {
+      out.bad.push({ piece: x, error: safeError(err), kind: "processing" });
+      return;
+    }
+    const good = out.good.length;
+    const failed: { part: Piece; err: unknown; kind: Failure }[] = [];
+    for (const part of parts) {
+      if (!canQuery()) {
+        failed.push({ part, err: null, kind: "unqueried" });
+        continue;
+      }
+      out.queries++;
+      try {
+        out.good.push({ piece: part, rows: await query(part) });
+      } catch (e) {
+        if (e instanceof RailwayRateLimited || refused(e)) throw e;
+        failed.push({ part, err: e, kind: processingError(e) ? "processing" : "transient" });
+      }
+    }
+    // Nothing of the split read: the failure is not in one part, so `x` stays one failed part (no deeper splits). It
+    // is read again at the next run if any part failed for a passing reason or was not asked.
+    if (out.good.length === good) {
+      const kind = failed.some((f) => f.kind === "transient") ? "transient" : failed.some((f) => f.kind === "unqueried") ? "unqueried" : "processing";
+      const first = failed.find((f) => f.err != null);
+      out.bad.push({ piece: x, error: first ? safeError(first.err) : NOT_QUERIED, kind });
+      return;
+    }
+    for (const f of failed) {
+      if (f.kind === "processing") await go(f.part, f.err);
+      else out.bad.push({ piece: f.part, error: f.err != null ? safeError(f.err) : NOT_QUERIED, kind: f.kind });
+    }
+  };
+  await go(top, error);
+  return out;
+}
+
+/** Usage rows of the parts of one span as the span's rows: each service, environment and measurement summed. */
+function mergeRows(rows: UsageRow[]): UsageRow[] {
+  const by = new Map<string, UsageRow>();
+  for (const r of rows) {
+    const k = `${r.tags?.serviceId ?? ""}|${r.tags?.environmentId ?? ""}|${r.measurement ?? ""}`;
+    const had = by.get(k);
+    if (!had) by.set(k, { ...r });
+    else if (typeof r.value === "number") had.value = (had.value ?? 0) + r.value;
+  }
+  return [...by.values()];
+}
+
 /**
  * The vendor read: project names, invoices and current usage, then per span the usage. A month or a settled day is the
  * projects that used anything, then each one's usage per service and environment (Railway refuses a workspace query
@@ -349,11 +492,16 @@ function refused(err: unknown): boolean {
  * stored, and the next run reads on from the first gap. At most `backfill_months_per_run` months are read per run; the
  * months past that are a gap too, so a first backfill moves forward a few months a run instead of all at once.
  *
- * One project's usage query that fails (Railway answers some project-days with "Problem processing request") is a gap,
- * not a failed read: it is logged (`railway_usage_gap`), the other projects are read, and the gap goes back to the run
- * (FetchOutput.gaps), which reads that span again next time. Nothing is returned for that project and span, so the
- * record a good read stored for it stays, and so do its facts (the gap keeps the derive from removing them). A
- * project-total stand-in would replace that record with rows under other path keys, and the spend would count twice.
+ * One project's usage query that fails (Railway answers some project-spans with "Problem processing request") is not a
+ * failed read. The span is split in halves, down to single days, and a day per measurement (bisectProject, within
+ * RAILWAY_BISECT_QUERIES a read and the read's time budget). Every part read goes in the span's one record (keyed as a
+ * whole read of the span is), so a later good read of the span replaces it; if every part reads, the record is the one
+ * a single query would have given. Only the parts that still fail are gaps (`railway_usage_gap`, FetchOutput.gaps),
+ * retried a day later and then less often (RAILWAY_PIECE_RETRY_HOURS); a retried day is read with its whole period
+ * (railwaySpanPlan). When every part fails, the span is one gap as before and nothing is returned for it, so the record
+ * a good read stored for it stays, and so do its facts (the gap keeps the derive from removing them); the parts read are
+ * not stored over a whole read stored before either. A project-total stand-in would replace that record with rows
+ * under other path keys, and the spend would count twice.
  * The read fails when the project names, the invoices or a span's workspace query fail (other than the rate limit),
  * when every project query fails, or when a project query is refused for auth (HTTP 401/403, GraphQL "Not
  * Authorized"): the token is wrong.
@@ -379,6 +527,21 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
   let firstError: unknown = null;
   /** The rate limit stopped the read: what is left of the span is a gap. */
   const stoppedGap = (span: Span, what: string): ReadGap => ({ from: span.from, to: span.to, what, error: st.stopped ?? "" });
+  /**
+   * A project part that was not read, as a retry gap. Read again at the next run when it failed for a passing reason or
+   * was not asked; Railway could not process it: after the usual 6 hours, and a smallest piece (one day, or one
+   * measurement of it) that fails so again on a later run waits RAILWAY_PIECE_RETRY_HOURS, then longer.
+   */
+  const gapOf = (x: Piece, kind: Failure, error: string, name: string): ReadGap => {
+    const part = x.m.length < measurements.length ? ` (${x.m.map((m) => MEASUREMENTS[m]?.name ?? m).join(", ")})` : "";
+    const timing = kind !== "processing" ? { retryAfterHours: 0 } : x.from === x.to ? { persistentRetryHours: RAILWAY_PIECE_RETRY_HOURS } : {};
+    return { from: x.from, to: x.to, what: `project ${name}${part}`, error, retry: true, ...timing };
+  };
+  /**
+   * Usage records read only in part (key -> the span's first day and the cells read): their payload carries the cells,
+   * so a later read of the span merges with them (RailwayUsagePayload.read).
+   */
+  const partial = new Map<string, { day: string; read: string[] }>();
   const stop = (err: RailwayRateLimited, span: Span) => {
     if (!st.stopped) ctx.log({ event: "railway_rate_limited", from: span.from, to: span.to, queries: st.budget.used, error: err.message, reason: "Railway refused usage queries after two retries: the rest of this read is a gap, and the next run reads on from it" });
     st.stopped ??= err.message;
@@ -419,22 +582,87 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         gaps.push(stoppedGap(span, `project ${names.get(p) ?? p} (rate limited)`));
         return;
       }
+      const query = (x: Piece) => usageCall(st, () => usageRows(client, { p, s: x.s, e: x.e, m: x.m, g: ["SERVICE_ID", "ENVIRONMENT_ID"] }));
+      const whole: Piece = { from: span.from, to: span.to, s, e, m: measurements };
+      const name = names.get(p) ?? p;
+      let b: Bisected;
       try {
-        perProject.set(p, (await usageCall(st, () => usageRows(client, { p, s, e, m: measurements, g: ["SERVICE_ID", "ENVIRONMENT_ID"] }))).map((r) => row(p, r)));
-        queried++;
-      } catch (err) {
-        if (err instanceof RailwayRateLimited) {
-          stop(err, span);
-          gaps.push(stoppedGap(span, `project ${names.get(p) ?? p} (rate limited)`));
+        try {
+          perProject.set(p, (await query(whole)).map((r) => row(p, r)));
+          queried++;
           return;
+        } catch (err) {
+          if (err instanceof RailwayRateLimited || refused(err)) throw err;
+          queried++;
+          // A passing failure (a timeout, a 5xx, a reset) is not split: the span is read again at the next run.
+          if (!processingError(err)) {
+            failed++;
+            firstError ??= err;
+            const error = safeError(err);
+            ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed for a passing reason: what was stored for it stays, and the next run reads this span again" });
+            gaps.push(gapOf(whole, "transient", error, name));
+            return;
+          }
+          b = await bisectProject(whole, err, (x) => {
+            st.bisectLeft--;
+            return query(x);
+          }, () => st.bisectLeft > 0 && !st.stopped && !(ctx.deadline != null && readClock.now() >= ctx.deadline));
+          if (!b.good.length) firstError ??= err;
         }
-        if (refused(err)) throw err;
-        queried++;
+      } catch (err) {
+        if (!(err instanceof RailwayRateLimited)) throw err;
+        stop(err, span);
+        gaps.push(stoppedGap(span, `project ${name} (rate limited)`));
+        return;
+      }
+      ctx.log({ event: "railway_usage_bisect", project: p, from: span.from, to: span.to, queries: b.queries, read: b.good.length, bad: b.bad.length, reason: "this project's usage query failed: the span was split into parts, and only the parts that still fail are gaps" });
+      // Nothing read: the span fails as a whole, as one gap (what was stored for it stays).
+      if (!b.good.length) {
         failed++;
-        firstError ??= err;
-        const error = safeError(err);
+        const error = b.bad[0]?.error ?? "";
         ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: what was stored for it stays, and the next run reads this span again" });
-        gaps.push({ from: span.from, to: span.to, what: `project ${names.get(p) ?? p}`, error, retry: true });
+        gaps.push(gapOf(whole, b.bad[0]?.kind ?? "processing", error, name));
+        return;
+      }
+      // Every part read: the span's rows, as one query of it would have returned them.
+      if (!b.bad.length) {
+        perProject.set(p, mergeRows(b.good.flatMap((g) => g.rows)).map((r) => row(p, r)));
+        return;
+      }
+      // Some parts read: merged with what is stored for the span, by day and measurement (cells). A whole read stored
+      // before stays whole. Else a stored row is kept unless this read covers one of its cells (then this read's rows
+      // stand for them), and every part read now is kept: no read is dropped.
+      const key = usageKey(span.from, span.to, p, span.s);
+      const old = (ctx.storedRecord ? await ctx.storedRecord(RAILWAY_KINDS.usage, key) : null)?.payload as RailwayUsagePayload | undefined;
+      const of = { day: span.from, to: span.to, ...(span.s ? { at: span.s } : {}) };
+      const fresh = b.good.flatMap((g) => g.rows.map((r): RailwayUsage => {
+        const { at: _at, ...base } = row(p, r);
+        return { ...base, day: g.piece.from, to: g.piece.to, ...(g.piece.s === midnight(g.piece.from) ? {} : { at: g.piece.s }), of };
+      }));
+      const all = cells(span.from, span.to, measurements);
+      let read: Set<string>;
+      if (old?.rows && !old.read) {
+        // A whole read of the span is stored: it stays as it is (sent again, so the read keeps it).
+        read = new Set(all);
+        perProject.set(p, old.rows);
+        ctx.log({ event: "railway_usage_parts_kept_whole", project: p, from: span.from, to: span.to, reason: "a whole read of this span is stored: it stays, and the parts read now add nothing to it" });
+      } else {
+        const now = new Set(b.good.flatMap((g) => cells(g.piece.from, g.piece.to, g.piece.m)));
+        read = new Set(old?.read ?? []);
+        const kept: RailwayUsage[] = [];
+        for (const u of old?.rows ?? []) {
+          const c = cells(u.day, u.to, [u.measurement]);
+          if (!c.some((x) => now.has(x))) kept.push(u);
+          else for (const x of c) read.delete(x);
+        }
+        for (const x of now) read.add(x);
+        perProject.set(p, [...kept, ...fresh]);
+        if (all.some((x) => !read.has(x))) partial.set(key, { day: span.from, read: all.filter((x) => read.has(x)) });
+      }
+      // Every piece still missing is a gap: a failed part with a cell no read has stored.
+      for (const x of b.bad.filter((x) => cells(x.piece.from, x.piece.to, x.piece.m).some((c) => !read.has(c)))) {
+        ctx.log({ event: "railway_usage_gap", project: p, from: x.piece.from, to: x.piece.to, measurements: x.piece.m, kind: x.kind, error: x.error, reason: "this part of the project's usage still fails after the span was split: the rest is stored, and this part is read again later" });
+        gaps.push(gapOf(x.piece, x.kind, x.error, name));
       }
     });
     for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);
@@ -459,7 +687,17 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
     },
     dayOf: (u) => u.day,
     // A day split at a period boundary is two records: the part after the boundary is keyed by its start instant.
-    records: (rows) => bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.day, (u) => `${u.day}|${u.to}|${u.project_id}${u.at && u.day === u.to ? `|${u.at}` : ""}`),
+    // A part of a span read on its own (RailwayUsage.of) goes in its span's record; a span read only in part says which
+    // cells were read (RailwayUsagePayload.read), even when they had no usage.
+    records: (rows) => {
+      const recs = bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.of?.day ?? u.day, (u) => (u.of ? usageKey(u.of.day, u.of.to, u.project_id, u.of.at) : usageKey(u.day, u.to, u.project_id, u.at)));
+      for (const [key, x] of partial) {
+        const r = recs.find((y) => y.key === key);
+        if (r) (r.payload as RailwayUsagePayload).read = x.read;
+        else recs.push({ kind: RAILWAY_KINDS.usage, key, day: x.day, payload: { rows: [], read: x.read } satisfies RailwayUsagePayload });
+      }
+      return recs;
+    },
     meta: [...entityRecords(RAILWAY_KINDS.project, projects, (p) => p.id), ...entityRecords(RAILWAY_KINDS.invoice, invoices, (i) => i.invoiceId), ...entityRecords(RAILWAY_KINDS.current, current, (c) => c.periodStart)],
     started,
   });
@@ -561,10 +799,11 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
   }
   // A row of more than a day (a month or a period read whole) is spread over its days, ending at its period's end. A
   // span read up to a period's end that is not midnight (Nov 13 23:09 to Dec 13 23:09) has its last whole day the day
-  // before (Dec 12): its query ran on to the period's end, so the spread does too.
+  // before (Dec 12): its query ran on to the period's end, so the spread does too. A part of a span read on its own
+  // (RailwayUsage.of) is spread the same way, a single day too: the span's last day ran on to the period's end.
   const rowParts = (u: RailwayUsage) => {
     const amount = dollars.get(u) ?? weight(u);
-    if (!isDay(u.day) || !isDay(u.to) || u.to === u.day) return [{ u, day: u.day, share: 1, amount }];
+    if (!isDay(u.day) || !isDay(u.to) || (u.to === u.day && !u.of)) return [{ u, day: u.day, share: 1, amount }];
     const p = periodOf(rowAt(u));
     const next = addDays(u.to, 1);
     const end = `${next}T00:00:00.000Z`;
@@ -631,7 +870,7 @@ export function railwayFacts(usage: RailwayUsage[], projects: RailwayProject[], 
  * period every day of which was read day by day (a month read whole is one value: its days cannot be told apart).
  */
 export function invoiceChecks(usage: RailwayUsage[], invoices: RailwayInvoice[], prices: Record<string, number>): { period: string; invoice_usage: number; priced: number }[] {
-  const daily = usage.filter((u) => u.day === u.to);
+  const daily = usage.filter((u) => u.day === u.to && !u.of);
   const days = new Set(daily.map((u) => u.day));
   return invoices
     .filter((i) => !i.spendCommitmentPrepayment && isDay(i.periodStart?.slice(0, 10)) && isDay(i.periodEnd?.slice(0, 10)) && i.periodStart !== i.periodEnd)

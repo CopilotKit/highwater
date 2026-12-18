@@ -26,7 +26,7 @@ import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
 import { rawPair } from "../connectors/raw.ts";
 import { BUDGET_GAP, budgetGap, pastDeadline, readClock } from "../connectors/read-loop.ts";
 import { errorDetail, errorFields, safeError } from "../errors.ts";
-import { loadCoverage, mergeRanges, rawKeys, writeRaw } from "../raw-store.ts";
+import { loadCoverage, mergeRanges, rawKeys, rawRecord, writeRaw } from "../raw-store.ts";
 import type { NotionApi } from "../notion-http.ts";
 import { rewritePage, updateServiceRow, upsertAlerts } from "../outputs/notion.ts";
 import { digestChartSvg, readDigestChart, renderPng } from "../outputs/chart.ts";
@@ -150,8 +150,16 @@ interface GapRetry {
   what: string;
 }
 const gapRetryPrefix = (id: string) => `gap-retry#${id}#`;
-/** The wait before a retry: 6 hours after the first failure, doubling, at most 7 days. */
-export const gapRetryWaitMs = (tries: number) => Math.min(6 * HOUR_MS * 2 ** (tries - 1), 7 * DAY_MS);
+/** The wait before a retry: `firstHours` (6 by default) after the first failure, doubling, at most 7 days. */
+export const gapRetryWaitMs = (tries: number, firstHours = 6) => Math.min(firstHours * HOUR_MS * 2 ** (tries - 1), 7 * DAY_MS);
+/**
+ * The wait before a gap's next retry after its `tries`-th failure: `retryAfterHours` after the first, and from the
+ * second failing run on, `persistentRetryHours` (doubling) when the gap has it.
+ */
+export function gapRetryWait(tries: number, g: Pick<ReadGap, "retryAfterHours" | "persistentRetryHours">): number {
+  if (tries >= 2 && g.persistentRetryHours != null) return gapRetryWaitMs(tries - 1, g.persistentRetryHours);
+  return gapRetryWaitMs(tries, g.retryAfterHours);
+}
 
 async function loadGapRetries(db: CollectOptions["db"], id: string): Promise<GapRetry[]> {
   return (await markerNames(db, gapRetryPrefix(id))).flatMap((name) => {
@@ -171,7 +179,7 @@ function retryMarks(o: CollectOptions, id: string, pending: GapRetry[], gaps: Re
   for (const g of gaps.filter((x) => x.retry)) {
     const was = pending.find((r) => sameGap(r, g));
     const tries = (was?.tries ?? 0) + 1;
-    const next = new Date(o.now.getTime() + gapRetryWaitMs(tries)).toISOString();
+    const next = new Date(o.now.getTime() + gapRetryWait(tries, g)).toISOString();
     if (was) marks.drop.push(was.name);
     marks.put.push(`${gapRetryPrefix(id)}${g.from}#${g.to}#${tries}#${next}#${g.what}`);
     o.log({ event: "gap_retry_scheduled", connector: id, from: g.from, to: g.to, what: g.what, tries, next });
@@ -310,7 +318,7 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
         }
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
         const retrying = retries.filter((r) => r.next > nowIso).map((r) => ({ from: r.from, to: r.to }));
-        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => rawKeys(o.db, k.id, kind), retrying, deadline });
+        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => rawKeys(o.db, k.id, kind), storedRecord: (kind, key) => rawRecord(o.db, k.id, kind, key), retrying, deadline });
         // The connector's covered days: from earlier when it reads whole months, to earlier when its last days can still
         // change (they are not marked read, so the next run reads them again).
         const read = f.covered ? { from: f.covered.from < range.from ? f.covered.from : range.from, to: f.covered.to < range.to ? f.covered.to : range.to } : range;

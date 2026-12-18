@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.11 (2026-12-18)
 
 - **Railway: a project-span that fails is split, so only the part that keeps failing is a gap.** Railway answers some project usage queries with "Problem processing request" (an HTTP 200 GraphQL error). Before, the project's whole month or billing period was one gap: its per-project, per-service and per-environment detail was missing for the period (the dollars stayed right), and each retry read the whole period for every project again, using the read's 4-minute budget.
   - Now a failed span is split in halves at a UTC midnight, each half that fails is split again down to single days, and a single day that fails is read per measurement (`railway_usage_bisect`). Every part that reads is stored in the span's one raw record, keyed as a whole read is, so a later good read replaces it. If every part reads, the record is the one a single query would have given and there is no gap. If every part of a split fails, it is not split further (a span that fails all over costs two more queries and stays one gap, as before). A read spends at most 60 queries on splits (`RAILWAY_BISECT_QUERIES`) and stops at its time budget.

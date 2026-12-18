@@ -152,6 +152,12 @@ export interface ReadGap {
    * it, nothing from the gap's first day on is marked read, so the next run reads from there (the rate limit, the cap).
    */
   retry?: boolean;
+  /**
+   * Hours before the first retry (default 6), doubling after each failure, at most 7 days: a part the connector already
+   * narrowed down to its smallest unreadable piece (a day, a measurement) waits longer, so it does not use the read
+   * budget every run.
+   */
+  retryAfterHours?: number;
 }
 
 /** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */

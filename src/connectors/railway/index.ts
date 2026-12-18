@@ -389,6 +389,22 @@ const processingError = (err: unknown): boolean => err instanceof ApiError && er
 /** The error of a part that was not asked: the read's split budget or time was used. */
 const NOT_QUERIED = "not read yet: the read's split budget or time is used; the next run reads it";
 
+/**
+ * A usage record's payload: its rows and, for a span read only in part, the cells read (`day|measurement`, a cell with
+ * no usage too). No `read`: the whole span was read.
+ */
+export interface RailwayUsagePayload {
+  rows: RailwayUsage[];
+  read?: string[];
+}
+
+/** The cells (`day|measurement`) of whole UTC days [from, to] for some measurements. */
+function cells(from: string, to: string, ms: string[]): string[] {
+  const out: string[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) for (const m of ms) out.push(`${d}|${m}`);
+  return out;
+}
+
 const midnight = (day: string) => `${day}T00:00:00.000Z`;
 const dayCount = (from: string, to: string) => Math.round((Date.parse(midnight(to)) - Date.parse(midnight(from))) / 86_400_000) + 1;
 
@@ -521,9 +537,11 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
     const timing = kind !== "processing" ? { retryAfterHours: 0 } : x.from === x.to ? { persistentRetryHours: RAILWAY_PIECE_RETRY_HOURS } : {};
     return { from: x.from, to: x.to, what: `project ${name}${part}`, error, retry: true, ...timing };
   };
-  /** The usage records stored before this read (their keys), loaded once, when a span is read only in part. */
-  let stored: Promise<Set<string>> | null = null;
-  const storedUsage = () => (stored ??= ctx.storedKeys ? ctx.storedKeys(RAILWAY_KINDS.usage).then((k) => new Set(k)) : Promise.resolve(new Set<string>()));
+  /**
+   * Usage records read only in part (key -> the span's first day and the cells read): their payload carries the cells,
+   * so a later read of the span merges with them (RailwayUsagePayload.read).
+   */
+  const partial = new Map<string, { day: string; read: string[] }>();
   const stop = (err: RailwayRateLimited, span: Span) => {
     if (!st.stopped) ctx.log({ event: "railway_rate_limited", from: span.from, to: span.to, queries: st.budget.used, error: err.message, reason: "Railway refused usage queries after two retries: the rest of this read is a gap, and the next run reads on from it" });
     st.stopped ??= err.message;
@@ -611,17 +629,38 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         perProject.set(p, mergeRows(b.good.flatMap((g) => g.rows)).map((r) => row(p, r)));
         return;
       }
-      // Some parts read: kept in the span's record, unless a good read already stored the whole span (that stays).
-      if ((await storedUsage()).has(usageKey(span.from, span.to, p, span.s))) {
-        ctx.log({ event: "railway_usage_parts_dropped", project: p, from: span.from, to: span.to, reason: "a whole read of this span is stored: it stays, and the parts read now are not stored over it" });
+      // Some parts read: merged with what is stored for the span, by day and measurement (cells). A whole read stored
+      // before stays whole. Else a stored row is kept unless this read covers one of its cells (then this read's rows
+      // stand for them), and every part read now is kept: no read is dropped.
+      const key = usageKey(span.from, span.to, p, span.s);
+      const old = (ctx.storedRecord ? await ctx.storedRecord(RAILWAY_KINDS.usage, key) : null)?.payload as RailwayUsagePayload | undefined;
+      const of = { day: span.from, to: span.to, ...(span.s ? { at: span.s } : {}) };
+      const fresh = b.good.flatMap((g) => g.rows.map((r): RailwayUsage => {
+        const { at: _at, ...base } = row(p, r);
+        return { ...base, day: g.piece.from, to: g.piece.to, ...(g.piece.s === midnight(g.piece.from) ? {} : { at: g.piece.s }), of };
+      }));
+      const all = cells(span.from, span.to, measurements);
+      let read: Set<string>;
+      if (old?.rows && !old.read) {
+        // A whole read of the span is stored: it stays as it is (sent again, so the read keeps it).
+        read = new Set(all);
+        perProject.set(p, old.rows);
+        ctx.log({ event: "railway_usage_parts_kept_whole", project: p, from: span.from, to: span.to, reason: "a whole read of this span is stored: it stays, and the parts read now add nothing to it" });
       } else {
-        const of = { day: span.from, to: span.to, ...(span.s ? { at: span.s } : {}) };
-        perProject.set(p, b.good.flatMap((g) => g.rows.map((r): RailwayUsage => {
-          const { at: _at, ...base } = row(p, r);
-          return { ...base, day: g.piece.from, to: g.piece.to, ...(g.piece.s === midnight(g.piece.from) ? {} : { at: g.piece.s }), of };
-        })));
+        const now = new Set(b.good.flatMap((g) => cells(g.piece.from, g.piece.to, g.piece.m)));
+        read = new Set(old?.read ?? []);
+        const kept: RailwayUsage[] = [];
+        for (const u of old?.rows ?? []) {
+          const c = cells(u.day, u.to, [u.measurement]);
+          if (!c.some((x) => now.has(x))) kept.push(u);
+          else for (const x of c) read.delete(x);
+        }
+        for (const x of now) read.add(x);
+        perProject.set(p, [...kept, ...fresh]);
+        if (all.some((x) => !read.has(x))) partial.set(key, { day: span.from, read: all.filter((x) => read.has(x)) });
       }
-      for (const x of b.bad) {
+      // Every piece still missing is a gap: a failed part with a cell no read has stored.
+      for (const x of b.bad.filter((x) => cells(x.piece.from, x.piece.to, x.piece.m).some((c) => !read.has(c)))) {
         ctx.log({ event: "railway_usage_gap", project: p, from: x.piece.from, to: x.piece.to, measurements: x.piece.m, kind: x.kind, error: x.error, reason: "this part of the project's usage still fails after the span was split: the rest is stored, and this part is read again later" });
         gaps.push(gapOf(x.piece, x.kind, x.error, name));
       }
@@ -648,8 +687,17 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
     },
     dayOf: (u) => u.day,
     // A day split at a period boundary is two records: the part after the boundary is keyed by its start instant.
-    // A part of a span read on its own (RailwayUsage.of) goes in its span's record.
-    records: (rows) => bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.of?.day ?? u.day, (u) => (u.of ? usageKey(u.of.day, u.of.to, u.project_id, u.of.at) : usageKey(u.day, u.to, u.project_id, u.at))),
+    // A part of a span read on its own (RailwayUsage.of) goes in its span's record; a span read only in part says which
+    // cells were read (RailwayUsagePayload.read), even when they had no usage.
+    records: (rows) => {
+      const recs = bucketRecords(RAILWAY_KINDS.usage, rows, (u) => u.of?.day ?? u.day, (u) => (u.of ? usageKey(u.of.day, u.of.to, u.project_id, u.of.at) : usageKey(u.day, u.to, u.project_id, u.at)));
+      for (const [key, x] of partial) {
+        const r = recs.find((y) => y.key === key);
+        if (r) (r.payload as RailwayUsagePayload).read = x.read;
+        else recs.push({ kind: RAILWAY_KINDS.usage, key, day: x.day, payload: { rows: [], read: x.read } satisfies RailwayUsagePayload });
+      }
+      return recs;
+    },
     meta: [...entityRecords(RAILWAY_KINDS.project, projects, (p) => p.id), ...entityRecords(RAILWAY_KINDS.invoice, invoices, (i) => i.invoiceId), ...entityRecords(RAILWAY_KINDS.current, current, (c) => c.periodStart)],
     started,
   });

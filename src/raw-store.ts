@@ -91,6 +91,13 @@ export async function rawKeys(db: Db, connector: string, kind: string): Promise<
   return (await db.query<{ key: string }>("select key from raw_record where connector = $1 and kind = $2", [connector, kind])).rows.map((r) => r.key);
 }
 
+/** One stored record of a connector, by kind and key; null when there is none. */
+export async function rawRecord(db: Db, connector: string, kind: string, key: string): Promise<RawRecord | null> {
+  const r = await db.query<{ kind: string; key: string; day: string | null; payload: unknown }>("select kind, key, day, payload from raw_record where connector = $1 and kind = $2 and key = $3", [connector, kind, key]);
+  const x = r.rows[0];
+  return x ? { kind: x.kind, key: x.key, day: x.day, payload: x.payload } : null;
+}
+
 /** A connector's stored records: metadata (no day) and every record dated in [from, to]. */
 export async function loadRaw(db: Db, connector: string, range: DayRange): Promise<RawRecord[]> {
   const r = await db.query<{ kind: string; key: string; day: string | null; payload: unknown }>(

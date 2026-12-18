@@ -378,6 +378,8 @@ export interface CollectContext<O> {
   readCache?: Map<string, unknown>;
   /** The keys of this connector's stored raw records of a kind (what an earlier read already stored). Absent outside a collect. */
   storedKeys?: (kind: string) => Promise<string[]>;
+  /** One stored raw record of this connector, by kind and key (null: none). Absent outside a collect. */
+  storedRecord?: (kind: string, key: string) => Promise<RawRecord | null>;
   /** Spans that failed before and wait for their retry (ReadGap.retry): not to be read before it is due. */
   retrying?: { from: string; to: string }[];
   /**

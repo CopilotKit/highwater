@@ -257,4 +257,44 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         assert.deepEqual(await outRecords(), ["2026-10-01|2026-10-31|p-hbr"]);
         assert.ok(Math.abs((await october()) - 62 * perDay) < 0.5, `October ${await october()} vs ${62 * perDay}`);
     });
+
+    it("a part read on a later run is merged with the parts stored before, by day and measurement: no read is dropped, every missing piece is a gap", async () => {
+        const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-10-01 }
+connectors:
+  rw_mrg: { type: railway, workspace_id: ${WS}, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+        const env = { TEST_RAILWAY: "r", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+        const run = (fetchImpl: FetchLike, now: string) => collectOnce({ config, db, env, now: new Date(now), fetchImpl, log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["rw_mrg"], force: true });
+        /** p-hbr fails (Railway could not process it) on `day` for measurement `m`. */
+        const failsOn = (day: string, m: string) => fakeRailway({ fails: (s, e, ms) => holds(s, e, day) && ms.includes(m) }).fetchImpl;
+        const stored = async () => {
+            const r = await db.query<{ payload: { rows: R.RailwayUsage[] } }>("select payload from raw_record where connector = 'rw_mrg' and kind = 'railway.usage' and key = '2026-10-01|2026-10-31|p-hbr'");
+            const rows = r.rows.flatMap((x) => x.payload.rows);
+            const sum = (m: string) => rows.filter((u) => u.measurement === m).reduce((t, u) => t + (u.value ?? 0), 0) / 1440;
+            return { records: r.rows.length, cpu: sum("CPU_USAGE"), memory: sum("MEMORY_USAGE_GB"), disk: sum("DISK_USAGE_GB") };
+        };
+
+        // Run 1: Oct 5's vCPU fails. Every other day and measurement is stored; Oct 5's vCPU is a gap.
+        await run(failsOn("2026-10-05", "CPU_USAGE"), "2026-12-12T21:00:00Z");
+        assert.deepEqual(await stored(), { records: 1, cpu: 30, memory: 31, disk: 31 });
+        assert.equal((await lastRuns(db)).get("rw_mrg")?.gaps, "project harbor (vCPU) 2026-10-05..2026-10-05: railway /graphql/v2 usage failed (HTTP 200): Problem processing request");
+
+        // Run 2, when that retry is due: Oct 5's vCPU reads now, but Oct 20's memory fails. Both reads are kept: vCPU
+        // is whole again, memory misses Oct 20 only, and Oct 20's memory is the only gap.
+        await run(failsOn("2026-10-20", "MEMORY_USAGE_GB"), "2026-12-13T04:00:00Z");
+        assert.deepEqual(await stored(), { records: 1, cpu: 31, memory: 30, disk: 31 });
+        assert.equal((await lastRuns(db)).get("rw_mrg")?.gaps, "project harbor (Memory) 2026-10-20..2026-10-20: railway /graphql/v2 usage failed (HTTP 200): Problem processing request");
+
+        // Run 3, when that retry is due, reads cleanly: the month is whole and there is no gap.
+        await run(fakeRailway({ healthy: true }).fetchImpl, "2026-12-13T11:00:00Z");
+        assert.deepEqual(await stored(), { records: 1, cpu: 31, memory: 31, disk: 31 });
+        assert.equal((await lastRuns(db)).get("rw_mrg")?.gaps ?? null, null);
+    });
 });

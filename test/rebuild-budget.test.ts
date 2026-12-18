@@ -154,26 +154,28 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         }
     });
 
-    it("the whole collect has its own budget: a rebuild does not start after it", async () => {
-        await seed();
-        const readClock = (ReadLoop as { readClock: { now: () => number } }).readClock;
-        const saved = { ...readClock };
-        const clock = { t: 1_000_000_000 };
-        Object.assign(readClock, { now: () => clock.t });
-        try {
-            const logs: Json[] = [];
-            // A collect budget shorter than the read: the read's facts use it up, and the rebuild waits for the next run.
-            const run = runner(clock, logs, { collectBudgetMs: 5_000 });
-            const r = await run("2026-12-12T12:00:00Z");
-            assert.deepEqual(r.s.sources.map((x) => `${x.connector} ${x.state}`), ["vc ok"]);
-            assert.ok(logs.some((l) => l.event === "derive_version_rebuild_deferred" && l.connector === "vc"), "the rebuild was not deferred");
-            assert.ok(!logs.some((l) => l.event === "derive_version_rebuild_failed"));
-            assert.equal(await done(), false);
-        } finally {
-            Object.assign(readClock, saved);
-        }
-    });
-
+it("the whole collect has its own budget: past it, a pass the read started takes only its first step", async () => {
+    await seed();
+    const readClock = (ReadLoop as { readClock: { now: () => number } }).readClock;
+    const saved = { ...readClock };
+    const clock = { t: 1_000_000_000 };
+    Object.assign(readClock, { now: () => clock.t });
+    try {
+        const logs: Json[] = [];
+        // A collect budget shorter than the read: the read's facts use it up. The pass takes the step that books the
+        // days the read cut (so the total is right), and goes on at the next collect.
+        const run = runner(clock, logs, { collectBudgetMs: 5_000 });
+        const r = await run("2026-12-12T12:00:00Z");
+        assert.deepEqual(r.s.sources.map((x) => `${x.connector} ${x.state}`), ["vc ok"]);
+        const progress = logs.filter((l) => l.event === "derive_version_rebuild_progress" && l.connector === "vc");
+        assert.deepEqual(progress.map((l) => l.steps), [1]);
+        assert.ok(!logs.some((l) => l.event === "derive_version_rebuild_failed"));
+        assert.equal(await done(), false);
+        assert.equal(await total(), expected("2026-12-12"));
+    } finally {
+        Object.assign(readClock, saved);
+    }
+});
     /** Run `fn` with the read loop and Railway on a virtual clock. */
     async function withClock(fn: (clock: { t: number }) => Promise<void>) {
         const readClock = (ReadLoop as { readClock: { now: () => number } }).readClock;
@@ -233,6 +235,58 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
             assert.ok(logs.some((l) => l.event === "derive_version_rebuild_failed"), "the crash was not a failed try");
             const names = (await db.query<{ name: string }>("select name from marker where starts_with(name, 'derive-version-progress#vc#1#')")).rows.map((r) => r.name);
             assert.equal(names.length, 1, `the progress of the run before was lost: ${JSON.stringify(names)}`);
+        });
+    });
+
+    it("a connector after one that is always due is not starved: it is read, and its rebuild goes on", async () => {
+        await seed();
+        const both = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-06-01 }
+connectors:
+  rw_slow: { type: railway, workspace_id: 019072d5-0000-0000-0000-000000000001, daily_days: 7, auth: { token_env: TEST_RAILWAY } }
+  vc: { type: vercel, team_id: team_test, auth: { token_env: TEST_VERCEL } }
+services:
+  railway: { name: Railway, vendor: railway, category: hosting }
+  vercel: { name: Vercel, vendor: vercel, category: hosting }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+        // Railway reads from June, a month of 5 projects in 2 minutes: it stops at its read budget each run, so it is
+        // due at every collect, and one month is more than the collect's 2-minute budget here.
+        const projects = ["p-a", "p-b", "p-c", "p-d", "p-e"];
+        const node = (id: string) => ({ node: { id, name: id, services: { edges: [{ node: { id: `s-${id}`, name: "api" } }] }, environments: { edges: [{ node: { id: "e-prod", name: "production" } }] } } });
+        await withClock(async (clock) => {
+            const okJ = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+            const vc = fakeVercel(true);
+            const vendor: FetchLike = async (url, init) => {
+                if (new URL(url).host === "api.vercel.com") return vc(url, init);
+                const b = init?.body ? (JSON.parse(init.body) as Json) : null;
+                const q = String(b?.query ?? "");
+                const v = (b?.variables ?? {}) as Json;
+                if (q.includes("projects(")) return okJ({ data: { projects: { pageInfo: { hasNextPage: false }, edges: projects.map(node) } } });
+                if (q.includes("workspace(")) return okJ({ data: { workspace: { customer: { invoices: [] } } } });
+                if (!q.includes("usage(")) return { ok: false, status: 404, json: async () => ({}) };
+                clock.t += 20_000;
+                if (JSON.stringify(v.g) === '["PROJECT_ID","SERVICE_ID"]') return okJ({ data: { usage: projects.map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p, serviceId: `s-${p}` } })) } });
+                if (JSON.stringify(v.g) === '["PROJECT_ID"]') return okJ({ data: { usage: projects.map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
+                return okJ({ data: { usage: [{ measurement: "CPU_USAGE", value: 1440, tags: { serviceId: `s-${v.p}`, environmentId: "e-prod" } }] } });
+            };
+            const logs: Json[] = [];
+            const log = (m: Json) => {
+                logs.push(m);
+                if (m.event === "facts_written") clock.t += Number(m.rows ?? 0) * FACT_WRITE_MS;
+            };
+            const states: string[][] = [];
+            for (const h of ["12", "13", "14"]) {
+                const s = await collectOnce({ config: both, db, env: { ...env, TEST_RAILWAY: "r" }, now: new Date(`2026-12-12T${h}:00:00Z`), fetchImpl: vendor, log, outputs: new LogOutputs(() => {}), notion: null, collectBudgetMs: 2 * 60_000 });
+                states.push(s.sources.map((x) => `${x.connector} ${x.state}`));
+            }
+            const vcRead = states.map((s) => s.includes("vc ok"));
+            assert.ok(vcRead[0] || vcRead[1], `vc was not read in two runs in a row: ${JSON.stringify(states)}`);
+            const progress = (await db.query("select 1 from marker where starts_with(name, 'derive-version-progress#vc#1#') or name = 'derive-version#vc#1'")).rows.length;
+            assert.ok(progress > 0, "vc's rebuild made no progress in three runs");
         });
     });
 

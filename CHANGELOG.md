@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.10 (2026-12-17)
 
 - **A derive-version rebuild has the connector's time budget, and the whole collect has a 10-minute budget.** On 0.11.9 an hourly collect took 15m57s, 10.2 minutes of it Vercel rebuilding its stored history after its `deriveVersion` went up. A deploy whose first collect did that would miss the deploy check (`collect_done` within 15 minutes) and roll back.
   - A rebuild runs right after its connector's read, with what is left of the connector's 4-minute budget. It rebuilds the newest days first, in steps of 31 to 62 days, and stops at the budget (`derive_version_rebuild_progress`). The next run goes on from where it stopped, whether or not it reads the connector. This is in the shared collector, so every connector with a `deriveVersion` has it.

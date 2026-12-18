@@ -62,9 +62,11 @@ export interface DerivePlan {
 /**
  * One connector's facts, held charges, payment events and cards for `asked` from the raw store, not stored yet.
  * `fetchUnreadable`: rows the read just before could not store; with any, nothing stored is zeroed. `loadTo`: load
- * records through this day too (a rebuild resumed below where it stopped sees the records of the days above).
+ * records through this day too (a rebuild resumed below where it stopped sees the records of the days above). `floor`:
+ * book no day before this one (a rebuild in progress has not rebuilt them yet: their stored facts are the earlier
+ * version's, and new-derive facts beside them would count a period twice).
  */
-export async function derivePlan(d: DeriveDeps, k: ConnectorConfig, asked: DayRange, fetchUnreadable = 0, loadTo?: string): Promise<DerivePlan> {
+export async function derivePlan(d: DeriveDeps, k: ConnectorConfig, asked: DayRange, fetchUnreadable = 0, loadTo?: string, floor?: string): Promise<DerivePlan> {
   const pair = derivable(k);
   if (!pair) throw new Error(`connector ${k.id} does not collect`);
   const today = isoDay(d.now);
@@ -72,10 +74,11 @@ export async function derivePlan(d: DeriveDeps, k: ConnectorConfig, asked: DayRa
   // that many days before its window and through today, so a billing period it splits is whole on both sides (Railway:
   // the invoice of the month just ended; the open period, whose days after the window are stored but not yet marked read).
   const back = k.connector.describe.rederiveDays ?? 0;
-  const window = back && addDays(today, -back) < asked.from ? { from: addDays(today, -back), to: asked.to } : asked;
+  const wide = back && addDays(today, -back) < asked.from ? { from: addDays(today, -back), to: asked.to } : asked;
+  const window = floor && wide.from < floor ? { from: floor, to: wide.to } : wide;
   // From the 1st of the window's month: a derive can need the month so far (Depot's allowances are used up from the 1st).
   const to = back ? today : loadTo && loadTo > window.to ? loadTo : window.to;
-  const records = await loadRaw(d.db, k.id, { from: monthStart(addDays(window.from, -back)), to });
+  const records = await loadRaw(d.db, k.id, { from: monthStart(addDays(wide.from, -back)), to });
   // A spend source also applies the reviews given in the dashboard (charge_review), after its config's reviewed_charges.
   const chargeReviews = k.connector.reviewedCharges ? await loadChargeReviews(d.db) : undefined;
   const serviceCharges = k.connector.serviceChargesOf ? (await loadCardCharges(d.db, [k.connector.serviceChargesOf(k.options)])).map((c) => ({ day: c.day, amount: Number(c.amount) })) : undefined;
@@ -127,10 +130,11 @@ export async function storeDerived(d: DeriveDeps, k: ConnectorConfig, p: DeriveP
 
 /**
  * Rebuild one connector's facts, held charges, payment events and cards for `window` from the raw store, and store
- * them. `fetchUnreadable`: rows the read just before could not store; with any, nothing stored is zeroed.
+ * them. `fetchUnreadable`: rows the read just before could not store; with any, nothing stored is zeroed. `floor`: book
+ * no day before this one (derivePlan).
  */
-export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, asked: DayRange, fetchUnreadable = 0): Promise<Derived> {
-  return storeDerived(d, k, await derivePlan(d, k, asked, fetchUnreadable));
+export async function deriveAndStore(d: DeriveDeps, k: ConnectorConfig, asked: DayRange, fetchUnreadable = 0, floor?: string): Promise<Derived> {
+  return storeDerived(d, k, await derivePlan(d, k, asked, fetchUnreadable, undefined, floor));
 }
 
 /** A connector's derive (and whether it is native fetch + derive): collectors through rawPair, push sources by their derive alone. */

@@ -235,4 +235,20 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
             assert.equal(names.length, 1, `the progress of the run before was lost: ${JSON.stringify(names)}`);
         });
     });
+
+    it("a read during a rebuild books no new-derive days below where the rebuild got to", async () => {
+        await seed();
+        // A pass that rebuilt Dec 2 on (Dec 1 ends November's seats, so the totals agree there) and stopped.
+        const d = { config, db, now: new Date("2026-12-10T20:00:00Z"), log: () => {} };
+        const p = await derivePlan(d, config.connectors[0], { from: "2026-01-01", to: "2026-12-09" });
+        await storeDerived(d, config.connectors[0], p, { from: "2026-12-02", to: "2026-12-09" });
+        await db.query("insert into marker (name) values ('derive-version-progress#vc#1#2026-12-02#0#0')");
+        assert.equal(await total(), expected("2026-12-09"));
+        await withClock(async (clock) => {
+            // The read derives from Nov 10 (Vercel rebooks its last 32 days); the collect's budget is used before the rebuild goes on.
+            const r = await runner(clock, [], { collectBudgetMs: 5_000 })("2026-12-12T12:00:00Z");
+            assert.deepEqual(r.s.sources.map((x) => `${x.connector} ${x.state}`), ["vc ok"]);
+            assert.equal(await total(), expected("2026-12-12"), "November's seats are booked twice");
+        });
+    });
 });

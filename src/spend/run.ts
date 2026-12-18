@@ -304,7 +304,10 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
       // removes only facts whose records were replaced (an open Railway day read again per environment).
       // Spans waiting for their next try stay visible as gaps until a read covers them cleanly.
       const waiting = await settleGapRetries(o, retries, chunks, gaps);
-      const d = await deriveAndStore(o, k, { from, to: today }, unreadable);
+      // A derive-version rebuild in progress: the days below where it got to keep the earlier version's facts until it gets there.
+      const floor = await rebuildLower(o, k);
+      if (floor && floor > from) o.log({ event: "derive_held_for_rebuild", connector: k.id, from, floor, reason: "days below where the derive-version rebuild got to keep their stored facts until the rebuild reaches them" });
+      const d = await deriveAndStore(o, k, { from, to: today }, unreadable, floor);
       gaps.push(...waiting, ...d.gaps);
       // A time-budget gap first, so the run's gap line says the read is not done (due: read on at the next collect).
       const gapLine = gapText([...gaps.filter((g) => g.what === BUDGET_GAP), ...gaps.filter((g) => g.what !== BUDGET_GAP)]);
@@ -317,7 +320,10 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
       // Chunks already stored are derived now, so their facts are there; the next run reads on from their high-water mark.
       if (stored) {
         try {
-          const d = await deriveAndStore(o, k, stored, unreadable);
+          const floor = await rebuildLower(o, k);
+          // All of it below where a rebuild in progress got to: those days keep their stored facts.
+          if (floor && stored.to < floor) throw new Error(`the days read are below the rebuild in progress (from ${floor})`);
+          const d = await deriveAndStore(o, k, stored, unreadable, floor);
           o.log({ event: "source_read_partial", connector: k.id, mode: plan.mode, from: stored.from, to: stored.to, ...d.facts_written, reason: "the read failed after these days were stored; the next run reads on from them" });
         } catch (de) {
           o.log({ event: "source_partial_derive_failed", connector: k.id, from: stored.from, to: stored.to, ...errorFields(de) });
@@ -418,6 +424,14 @@ const deriveVersionWaitingPrefix = (id: string, v: number) => `derive-version-wa
  * The next run rebuilds the days below that day.
  */
 const deriveVersionProgressPrefix = (id: string, v: number) => `derive-version-progress#${id}#${v}#`;
+/** Where a connector's derive-version rebuild in progress got to (the first day rebuilt), if one is in progress. */
+async function rebuildLower(o: CollectOptions, k: ConnectorConfig): Promise<string | undefined> {
+  const v = k.connector.describe.deriveVersion;
+  if (!v || (await getMarker(o.db, deriveVersionMarker(k.id, v)))) return undefined;
+  const prefix = deriveVersionProgressPrefix(k.id, v);
+  return (await markerNames(o.db, prefix))[0]?.slice(prefix.length).split("#")[0] || undefined;
+}
+
 /** Tries at a connector's rebuild, one per run, before it is given up. */
 export const DERIVE_REBUILD_TRIES = 3;
 

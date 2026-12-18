@@ -230,6 +230,11 @@ export async function factTotals(db: Db): Promise<Record<string, { facts: number
 
 /** Days one rebuild step books at least (it goes on further back to a day where the totals agree, see safeDays). */
 export const REBUILD_STEP_DAYS = 31;
+/**
+ * Days one rebuild step books at most. With no day where the totals agree within them (a derive that changes the
+ * dollars, not only the days they are on), the step books REBUILD_STEP_DAYS: a step never grows with the history.
+ */
+export const REBUILD_STEP_MAX_DAYS = 62;
 
 export interface RebuildOptions {
   /** Stop before a step the slowest step so far would carry past this (ms on the read loop's clock). */
@@ -287,10 +292,10 @@ async function safeDays(d: DeriveDeps, k: ConnectorConfig, p: DerivePlan): Promi
 /**
  * A derive-version rebuild of one connector under a time budget: its covered days, newest first, a step of at least
  * REBUILD_STEP_DAYS at a time, each step stored on its own (stored facts are replaced for its days only). A step ends
- * on a day the totals agree on (safeDays), so the totals are right after every step; when no such day comes, the step
- * runs to the start of the range. The first step always runs, so every run moves on; no step starts that the slowest
- * step so far would carry past `deadline`. Newest first, so the days a read has just booked with the new derive are
- * rebuilt first. No vendor call.
+ * on a day the totals agree on (safeDays), so the totals are right after every step. When no such day comes within
+ * REBUILD_STEP_MAX_DAYS, the step stops at REBUILD_STEP_DAYS, so a step is bounded whatever the dollars do. The first
+ * step always runs, so every run moves on; no step starts that the slowest step so far would carry past `deadline`.
+ * Newest first, so the days a read has just booked with the new derive are rebuilt first. No vendor call.
  */
 export async function rebuildWithin(d: DeriveDeps, k: ConnectorConfig, o: RebuildOptions): Promise<RebuildProgress> {
   const out: RebuildProgress = { done: false, lower: o.below ?? null, ranges: 0, steps: 0, facts: 0, revised: 0, removed: 0, unreadable: 0, kept: 0, gaps: [] };
@@ -308,9 +313,13 @@ export async function rebuildWithin(d: DeriveDeps, k: ConnectorConfig, o: Rebuil
     while (top >= p.window.from) {
       if (out.steps > 0 && readClock.now() + slowest >= o.deadline) return out;
       const t0 = readClock.now();
-      // The step's first day: at least REBUILD_STEP_DAYS below the top, on a day after one the totals agree on.
-      let from = addDays(top, -(REBUILD_STEP_DAYS - 1));
-      while (from > p.window.from && !safe.has(addDays(from, -1))) from = addDays(from, -1);
+      // The step's first day: REBUILD_STEP_DAYS below the top, or further down to a day after one the totals agree on,
+      // at most REBUILD_STEP_MAX_DAYS below it. With no such day there, the step stops at REBUILD_STEP_DAYS anyway.
+      const least = addDays(top, -(REBUILD_STEP_DAYS - 1));
+      const most = addDays(top, -(REBUILD_STEP_MAX_DAYS - 1));
+      let from = least;
+      while (from > p.window.from && from > most && !safe.has(addDays(from, -1))) from = addDays(from, -1);
+      if (from > p.window.from && !safe.has(addDays(from, -1))) from = least;
       if (from < p.window.from) from = p.window.from;
       const x = await storeDerived(d, k, p, { from, to: top }, first);
       // A plan's unreadable rows and kept ranges are counted once, with its first step.

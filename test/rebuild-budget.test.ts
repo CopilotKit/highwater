@@ -190,6 +190,25 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         }
     }
 
+    it("a rebuild whose derive changes the dollars (no day where the totals agree) still goes in bounded steps within the budget", async () => {
+        // The earlier version stored half of each charge: the stored and the new totals never agree on any day.
+        await seed(0.5);
+        await withClock(async (clock) => {
+            const logs: Json[] = [];
+            const run = runner(clock, logs);
+            const first = await run("2026-12-12T12:00:00Z");
+            assert.deepEqual(first.s.sources.map((x) => `${x.connector} ${x.state}`), ["vc ok"]);
+            assert.ok(first.ms <= 4 * 60_000, `the first collect took ${(first.ms / 60_000).toFixed(1)} minutes (read and rebuild)`);
+            let runs = 1;
+            for (let h = 13; h <= 23 && !(await done()); h++, runs++) {
+                const r = await run(`2026-12-12T${h}:00:00Z`);
+                assert.ok(r.ms <= 4 * 60_000, `run ${runs + 1} took ${(r.ms / 60_000).toFixed(1)} minutes`);
+            }
+            assert.ok(await done(), "the rebuild finished");
+            assert.equal(await total(), expected("2026-12-12"));
+        });
+    });
+
     it("a crash while the rebuild records how far it got keeps the last step's progress", async () => {
         await seed();
         await withClock(async (clock) => {

@@ -196,4 +196,53 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         // The next run reads only December, the window's month.
         assert.deepEqual(await run("2026-12-10T21:00:00Z"), ["2026-12-01"]);
     });
+
+    it("a rebuild that books months from card charges runs after the card source is read in the same run: never $0 for one run", async () => {
+        // A database of its own: the tests above store LangSmith card charges.
+        await db.query("drop schema if exists public cascade; create schema public");
+        await migrate(db, MIGRATIONS);
+        // LangSmith is first in the config and Brex second. Months before the plan (Apr 1) take the card charges posted
+        // the next month; the deploy's first collect is the first time Brex is read, so they are stored by Brex's turn.
+        const config = parseConfig(`
+version: 1
+org: { name: X, time_zone: America/Los_Angeles }
+collect: { backfill_from: 2026-01-01 }
+connectors:
+  ls_dep: { type: langsmith, auth: { api_key_env: TEST_LANGSMITH } }
+  cards:
+    type: brex
+    auth: { token_env: TEST_BREX }
+    merchants:
+      - { match: "^langchain", service: langsmith }
+services:
+  langsmith: { name: LangSmith, vendor: langsmith, category: ai-tooling }
+alerts: { default_route: a }
+outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
+`);
+        const options = config.connectors[0].options as LangsmithOptions;
+        const read = await langsmith.fetch!({ id: "ls_dep", options, secrets: { api_key_env: "k" }, window: { from: "2026-01-01", to: "2026-11-30", backfill: true }, now: new Date("2026-12-01T20:00:00Z"), fetchImpl: fake(false), log: () => {} });
+        await writeRaw(db, "ls_dep", { records: read.records.filter((r) => r.kind === LANGSMITH_KINDS.usage), complete: [LANGSMITH_KINDS.usage], covered: { from: "2026-01-01", to: "2026-11-30" }, mode: "initial" });
+        const old = days("2026-01-01", "2026-11-30").map((d) => fact({ service: "langsmith", date: d, path: [{ kind: "account", id: "w-prod", name: "w-prod" }, { kind: "project", id: "p-a", name: "agent-a" }, { kind: "sku", id: "agent_uptime_seconds", name: "Deployment uptime" }], net: 10, quantity: 1440, unit: "minute" }));
+        await syncRegistry(db, config);
+        await upsertFacts(db, "ls_dep", "metered", old, 2, "2026-12-01");
+        const tx = (id: string, day: string, cents: number) => ({ id, card_id: "card-ai", description: "LANGCHAIN INC", amount: { amount: cents, currency: "USD" }, posted_at_date: day, type: "PURCHASE", merchant: { raw_descriptor: "LANGCHAIN INC", mcc: "7372" } });
+        const txs = [tx("c-feb", "2026-03-04", 12000), tx("c-mar", "2026-04-02", 11000), tx("c-mar-seat", "2026-04-04", 3900)];
+        const billed = { ...BILLED, "2026-03-01": [meter("Deployment", "2026-03-01", "2026-04-01", 7)] };
+        const ls = fake(true, [], "2026-04-01", [], billed, 100);
+        const vendors: FetchLike = async (url, init) => {
+            const u = new URL(url);
+            if (u.host === "api.brex.com" && u.pathname === "/v2/cards") return ok({ items: [{ id: "card-ai", card_name: "AI tools", status: "ACTIVE", spend_controls: null }], next_cursor: null });
+            if (u.host === "api.brex.com") return ok({ items: txs, next_cursor: null });
+            return ls(url, init);
+        };
+        const dep = (facts: { connector: string; day: string; net: number }[], m: string) => Math.round(facts.filter((f) => f.connector === "ls_dep" && f.day.startsWith(m)).reduce((t, f) => t + f.net, 0) * 100) / 100;
+        const env = { TEST_LANGSMITH: "k", TEST_BREX: "b", TEST_SLACK: "https://hooks.example.invalid/x", DATABASE_URL: "unused" };
+        const s = await collectOnce({ config, db, env, now: new Date("2026-12-17T11:10:00Z"), fetchImpl: vendors, log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["ls_dep", "cards"] });
+        assert.deepEqual(s.sources.map((x) => `${x.connector} ${x.state}`).sort(), ["cards ok", "ls_dep ok"]);
+        const facts = await loadFacts(db, "2026-01-01");
+        assert.equal(dep(facts, "2026-02"), 120, "February was booked without its card charge");
+        assert.equal(dep(facts, "2026-03"), 149, "March was booked without its card charges");
+        const gaps = (await db.query<{ gaps: string | null }>("select gaps from collector_run where connector = 'ls_dep' order by id desc limit 1")).rows[0].gaps ?? "";
+        assert.doesNotMatch(gaps, /2026-02-01\.\.2026-02-28/);
+    });
 });

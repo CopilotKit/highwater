@@ -366,11 +366,18 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
       budget.spent.set(k.id, readClock.now() - readStart);
     }
   };
+  // A connector whose derive books from the card charges to its service (serviceChargesOf: LangSmith's months before
+  // its plan) rebuilds after every connector's turn, so the card sources read in this run have stored their charges:
+  // otherwise a month whose charge this run reads would be booked with no dollars until its next rebuild.
+  const later: [ConnectorConfig, SourceResult][] = [];
   for (const k of serviceOrder(o.config.connectors, runs)) {
     await one(k);
     const read = out.find((s) => s.connector === k.id);
-    if (read) await rebuildNewDerive(o, k, read, budget);
+    if (!read) continue;
+    if (k.connector.serviceChargesOf) later.push([k, read]);
+    else await rebuildNewDerive(o, k, read, budget);
   }
+  for (const [k, read] of later) await rebuildNewDerive(o, k, read, budget);
   return out;
 }
 

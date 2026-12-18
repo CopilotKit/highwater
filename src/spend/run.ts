@@ -152,6 +152,14 @@ interface GapRetry {
 const gapRetryPrefix = (id: string) => `gap-retry#${id}#`;
 /** The wait before a retry: `firstHours` (6 by default) after the first failure, doubling, at most 7 days. */
 export const gapRetryWaitMs = (tries: number, firstHours = 6) => Math.min(firstHours * HOUR_MS * 2 ** (tries - 1), 7 * DAY_MS);
+/**
+ * The wait before a gap's next retry after its `tries`-th failure: `retryAfterHours` after the first, and from the
+ * second failing run on, `persistentRetryHours` (doubling) when the gap has it.
+ */
+export function gapRetryWait(tries: number, g: Pick<ReadGap, "retryAfterHours" | "persistentRetryHours">): number {
+  if (tries >= 2 && g.persistentRetryHours != null) return gapRetryWaitMs(tries - 1, g.persistentRetryHours);
+  return gapRetryWaitMs(tries, g.retryAfterHours);
+}
 
 async function loadGapRetries(db: CollectOptions["db"], id: string): Promise<GapRetry[]> {
   return (await markerNames(db, gapRetryPrefix(id))).flatMap((name) => {
@@ -171,7 +179,7 @@ function retryMarks(o: CollectOptions, id: string, pending: GapRetry[], gaps: Re
   for (const g of gaps.filter((x) => x.retry)) {
     const was = pending.find((r) => sameGap(r, g));
     const tries = (was?.tries ?? 0) + 1;
-    const next = new Date(o.now.getTime() + gapRetryWaitMs(tries, g.retryAfterHours)).toISOString();
+    const next = new Date(o.now.getTime() + gapRetryWait(tries, g)).toISOString();
     if (was) marks.drop.push(was.name);
     marks.put.push(`${gapRetryPrefix(id)}${g.from}#${g.to}#${tries}#${next}#${g.what}`);
     o.log({ event: "gap_retry_scheduled", connector: id, from: g.from, to: g.to, what: g.what, tries, next });

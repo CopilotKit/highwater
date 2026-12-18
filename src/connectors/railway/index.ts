@@ -263,7 +263,10 @@ interface RailwayReadState {
  * about 15 (two per halving, then one per measurement); when Railway fails everything, the read stops splitting here.
  */
 export const RAILWAY_BISECT_QUERIES = 60;
-/** Hours before the first retry of a part split down to its smallest (a day, or a day's measurement): then doubling. */
+/**
+ * Hours before the retry of a smallest part (a day, or a day's measurement) Railway could not process on 2 or more runs:
+ * then doubling, at most 7 days. Its first failure is retried after the usual 6 hours.
+ */
 export const RAILWAY_PIECE_RETRY_HOURS = 24;
 
 function readState(ctx: CollectContext<RailwayOptions>): RailwayReadState {
@@ -363,23 +366,40 @@ interface Piece {
   m: string[];
 }
 
+/**
+ * Why a part was not read: Railway could not process it (`processing`: the same query fails again), the query failed
+ * for a passing reason (`transient`: a timeout, a 5xx, a reset), or it was never asked (`unqueried`: the read's split
+ * budget or time was used).
+ */
+type Failure = "processing" | "transient" | "unqueried";
+
 /** What splitting a failed span read: each part that answered, with its rows, and the smallest parts that still failed. */
 interface Bisected {
   good: { piece: Piece; rows: UsageRow[] }[];
-  bad: { piece: Piece; error: string }[];
+  bad: { piece: Piece; error: string; kind: Failure }[];
   queries: number;
 }
+
+/**
+ * Railway answered but could not process the query: an HTTP 200 GraphQL error ("Problem processing request"). Any
+ * other failure (no response, a timeout, a 5xx after the HTTP client's retry) is transient: read again next run.
+ */
+const processingError = (err: unknown): boolean => err instanceof ApiError && err.status === 200;
+
+/** The error of a part that was not asked: the read's split budget or time was used. */
+const NOT_QUERIED = "not read yet: the read's split budget or time is used; the next run reads it";
 
 const midnight = (day: string) => `${day}T00:00:00.000Z`;
 const dayCount = (from: string, to: string) => Math.round((Date.parse(midnight(to)) - Date.parse(midnight(from))) / 86_400_000) + 1;
 
 /**
- * One project's span whose usage query failed (not for auth, not the rate limit: Railway answers some project-spans
- * with "Problem processing request"): split it in two at a UTC midnight and read each half, and split again each half
- * that fails, down to single days, then a single day per measurement. Returns the parts read and the smallest parts that
- * still fail. When every part of a split fails, the part split is one failed part and is not split further, so a span
- * that fails all over costs two more queries and stays one failed part. `canQuery` false (the read's split budget or
- * time is used): the parts not read yet count as failed. A rate-limit or auth error is thrown, as for any usage query.
+ * One project's span whose usage query Railway could not process ("Problem processing request": processingError):
+ * split it in two at a UTC midnight and read each half, and split again each half that fails so, down to single days,
+ * then a single day per measurement. Returns the parts read and the smallest parts that still fail. When nothing of a
+ * split reads, the part split is one failed part and is not split further, so a span that fails all over costs two
+ * more queries and stays one failed part. A part that fails for a passing reason is not split (`transient`), and a part
+ * not asked because `canQuery` is false (the read's split budget or time is used) is `unqueried`: both are read again
+ * at the next run. A rate-limit or auth error is thrown, as for any usage query.
  */
 async function bisectProject(top: Piece, error: unknown, query: (x: Piece) => Promise<UsageRow[]>, canQuery: () => boolean): Promise<Bisected> {
   const out: Bisected = { good: [], bad: [], queries: 0 };
@@ -394,14 +414,14 @@ async function bisectProject(top: Piece, error: unknown, query: (x: Piece) => Pr
   const go = async (x: Piece, err: unknown): Promise<void> => {
     const parts = split(x);
     if (!parts) {
-      out.bad.push({ piece: x, error: safeError(err) });
+      out.bad.push({ piece: x, error: safeError(err), kind: "processing" });
       return;
     }
     const good = out.good.length;
-    const failed: { part: Piece; err: unknown }[] = [];
+    const failed: { part: Piece; err: unknown; kind: Failure }[] = [];
     for (const part of parts) {
       if (!canQuery()) {
-        failed.push({ part, err });
+        failed.push({ part, err: null, kind: "unqueried" });
         continue;
       }
       out.queries++;
@@ -409,15 +429,21 @@ async function bisectProject(top: Piece, error: unknown, query: (x: Piece) => Pr
         out.good.push({ piece: part, rows: await query(part) });
       } catch (e) {
         if (e instanceof RailwayRateLimited || refused(e)) throw e;
-        failed.push({ part, err: e });
+        failed.push({ part, err: e, kind: processingError(e) ? "processing" : "transient" });
       }
     }
-    // Every part failed too: the failure is not in one part, so `x` stays one failed part (no deeper splits).
+    // Nothing of the split read: the failure is not in one part, so `x` stays one failed part (no deeper splits). It
+    // is read again at the next run if any part failed for a passing reason or was not asked.
     if (out.good.length === good) {
-      out.bad.push({ piece: x, error: safeError(failed[0]?.err ?? err) });
+      const kind = failed.some((f) => f.kind === "transient") ? "transient" : failed.some((f) => f.kind === "unqueried") ? "unqueried" : "processing";
+      const first = failed.find((f) => f.err != null);
+      out.bad.push({ piece: x, error: first ? safeError(first.err) : NOT_QUERIED, kind });
       return;
     }
-    for (const f of failed) await go(f.part, f.err);
+    for (const f of failed) {
+      if (f.kind === "processing") await go(f.part, f.err);
+      else out.bad.push({ piece: f.part, error: f.err != null ? safeError(f.err) : NOT_QUERIED, kind: f.kind });
+    }
   };
   await go(top, error);
   return out;
@@ -485,6 +511,16 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
   let firstError: unknown = null;
   /** The rate limit stopped the read: what is left of the span is a gap. */
   const stoppedGap = (span: Span, what: string): ReadGap => ({ from: span.from, to: span.to, what, error: st.stopped ?? "" });
+  /**
+   * A project part that was not read, as a retry gap. Read again at the next run when it failed for a passing reason or
+   * was not asked; Railway could not process it: after the usual 6 hours, and a smallest piece (one day, or one
+   * measurement of it) that fails so again on a later run waits RAILWAY_PIECE_RETRY_HOURS, then longer.
+   */
+  const gapOf = (x: Piece, kind: Failure, error: string, name: string): ReadGap => {
+    const part = x.m.length < measurements.length ? ` (${x.m.map((m) => MEASUREMENTS[m]?.name ?? m).join(", ")})` : "";
+    const timing = kind !== "processing" ? { retryAfterHours: 0 } : x.from === x.to ? { persistentRetryHours: RAILWAY_PIECE_RETRY_HOURS } : {};
+    return { from: x.from, to: x.to, what: `project ${name}${part}`, error, retry: true, ...timing };
+  };
   /** The usage records stored before this read (their keys), loaded once, when a span is read only in part. */
   let stored: Promise<Set<string>> | null = null;
   const storedUsage = () => (stored ??= ctx.storedKeys ? ctx.storedKeys(RAILWAY_KINDS.usage).then((k) => new Set(k)) : Promise.resolve(new Set<string>()));
@@ -540,6 +576,15 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         } catch (err) {
           if (err instanceof RailwayRateLimited || refused(err)) throw err;
           queried++;
+          // A passing failure (a timeout, a 5xx, a reset) is not split: the span is read again at the next run.
+          if (!processingError(err)) {
+            failed++;
+            firstError ??= err;
+            const error = safeError(err);
+            ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed for a passing reason: what was stored for it stays, and the next run reads this span again" });
+            gaps.push(gapOf(whole, "transient", error, name));
+            return;
+          }
           b = await bisectProject(whole, err, (x) => {
             st.bisectLeft--;
             return query(x);
@@ -558,7 +603,7 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         failed++;
         const error = b.bad[0]?.error ?? "";
         ctx.log({ event: "railway_usage_gap", project: p, from: span.from, to: span.to, error, reason: "this project's usage query failed: what was stored for it stays, and the next run reads this span again" });
-        gaps.push({ from: span.from, to: span.to, what: `project ${name}`, error, retry: true });
+        gaps.push(gapOf(whole, b.bad[0]?.kind ?? "processing", error, name));
         return;
       }
       // Every part read: the span's rows, as one query of it would have returned them.
@@ -577,9 +622,8 @@ export async function fetchRailway(ctx: CollectContext<RailwayOptions>): Promise
         })));
       }
       for (const x of b.bad) {
-        const part = x.piece.m.length < measurements.length ? ` (${x.piece.m.map((m) => MEASUREMENTS[m]?.name ?? m).join(", ")})` : "";
-        ctx.log({ event: "railway_usage_gap", project: p, from: x.piece.from, to: x.piece.to, measurements: x.piece.m, error: x.error, reason: "this part of the project's usage still fails after the span was split: the rest is stored, and this part is read again later" });
-        gaps.push({ from: x.piece.from, to: x.piece.to, what: `project ${name}${part}`, error: x.error, retry: true, retryAfterHours: RAILWAY_PIECE_RETRY_HOURS });
+        ctx.log({ event: "railway_usage_gap", project: p, from: x.piece.from, to: x.piece.to, measurements: x.piece.m, kind: x.kind, error: x.error, reason: "this part of the project's usage still fails after the span was split: the rest is stored, and this part is read again later" });
+        gaps.push(gapOf(x.piece, x.kind, x.error, name));
       }
     });
     for (const p of live) for (const r of perProject.get(p) ?? []) rows.push(r);

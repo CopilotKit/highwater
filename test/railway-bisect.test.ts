@@ -7,6 +7,8 @@ import * as R from "../src/connectors/railway/index.ts";
 import type { CollectContext, FactInput, ReadGap } from "../src/connectors/types.ts";
 import { connect, lastRuns, loadFacts, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
+import { readClock } from "../src/connectors/read-loop.ts";
+import * as Run from "../src/spend/run.ts";
 import { collectOnce, gapRetryWaitMs } from "../src/spend/run.ts";
 import type { FetchLike } from "../src/types.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
@@ -38,7 +40,7 @@ const holds = (s: string, e: string, day: string) => Date.parse(s) < Date.parse(
  * the GraphQL processing error. `invoices`: the workspace's invoices.
  */
 function fakeRailway(o: { measurement?: string; transient?: boolean; healthy?: boolean; bad?: string; fails?: (s: string, e: string, m: string[]) => boolean; status?: number; invoices?: unknown[] } = {}) {
-    const s = { usage: 0, failed: 0 };
+    const s = { usage: 0, failed: 0, hbr: [] as string[] };
     const fetchImpl: FetchLike = async (_url, init) => {
         const b = init?.body ? (JSON.parse(init.body) as Json) : null;
         const q = String(b?.query ?? "");
@@ -52,6 +54,7 @@ function fakeRailway(o: { measurement?: string; transient?: boolean; healthy?: b
         if (JSON.stringify(v.g) === '["PROJECT_ID"]') return ok({ data: { usage: ["p-hbr", "p-web"].map((p) => ({ measurement: "CPU_USAGE", value: 1440, tags: { projectId: p } })) } });
         const span = String(v.s);
         const end = String(v.e);
+        if (v.p === "p-hbr") s.hbr.push(`${span}..${end}`);
         const fail = o.fails ? o.fails(span, end, m) : holds(span, end, o.bad ?? BAD_DAY) && (!o.measurement || m.includes(o.measurement)) && (!o.transient || s.failed === 0);
         if (!o.healthy && v.p === "p-hbr" && fail) {
             s.failed++;
@@ -81,7 +84,7 @@ describe("railway: a span that fails on one day is split until only that day is 
         const f = fakeRailway();
         const logs: Json[] = [];
         const out = await R.railway.fetch!(ctx(f.fetchImpl, logs));
-        assert.deepEqual(outGaps(out.gaps), [{ from: BAD_DAY, to: BAD_DAY, what: "project harbor", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true, retryAfterHours: 24 }]);
+        assert.deepEqual(outGaps(out.gaps), [{ from: BAD_DAY, to: BAD_DAY, what: "project harbor", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true, persistentRetryHours: 24 }]);
         const rows = usageOf(out.records, "p-hbr");
         const covered = daysOf(rows);
         assert.equal(covered.has(BAD_DAY), false, "the bad day has no row");
@@ -149,11 +152,45 @@ describe("railway: a span that fails on one day is split until only that day is 
         assert.ok(out.facts.some((x) => x.path[0]?.name === "website" && x.date === "2026-11-13"));
     });
 
-    it("an unreadable day is retried a day later, then less often", () => {
-        assert.equal(gapRetryWaitMs(1, 24), DAY_MS);
-        assert.equal(gapRetryWaitMs(2, 24), 2 * DAY_MS);
-        assert.equal(gapRetryWaitMs(9, 24), 7 * DAY_MS);
+    it("an unreadable day is retried after 6 hours, and only after it failed again a day later, then less often", () => {
+        const gapRetryWait = (Run as { gapRetryWait?: (tries: number, g: { retryAfterHours?: number; persistentRetryHours?: number }) => number }).gapRetryWait;
+        assert.equal(typeof gapRetryWait, "function", "spend/run.ts exports gapRetryWait");
+        if (!gapRetryWait) return;
+        const piece = { persistentRetryHours: 24 };
+        assert.equal(gapRetryWait(1, piece), 6 * 3_600_000);
+        assert.equal(gapRetryWait(2, piece), DAY_MS);
+        assert.equal(gapRetryWait(3, piece), 2 * DAY_MS);
+        assert.equal(gapRetryWait(9, piece), 7 * DAY_MS);
+        assert.equal(gapRetryWait(1, {}), 6 * 3_600_000);
+        assert.equal(gapRetryWait(5, { retryAfterHours: 0 }), 0);
         assert.equal(gapRetryWaitMs(1), 6 * 3_600_000);
+    });
+
+    it("a transient failure (HTTP 503) is not split and is read again at the next run", async () => {
+        const f = fakeRailway({ status: 503 });
+        const logs: Json[] = [];
+        const out = await R.railway.fetch!(ctx(f.fetchImpl, logs));
+        assert.deepEqual(outGaps(out.gaps), [{ from: "2026-10-01", to: "2026-10-31", what: "project harbor", error: "railway /graphql/v2 usage failed (HTTP 503)", retry: true, retryAfterHours: 0 }]);
+        assert.ok(!logs.some((l) => l.event === "railway_usage_bisect"), "not split");
+        // p-hbr is asked only for its whole month (the HTTP client retries a 5xx itself).
+        assert.ok(f.s.hbr.length > 0 && f.s.hbr.every((x) => x === "2026-10-01T00:00:00.000Z..2026-11-01T00:00:00.000Z"), JSON.stringify(f.s.hbr));
+        assert.deepEqual(usageOf(out.records, "p-hbr"), []);
+    });
+
+    it("parts the split could not query (its time is used) are read again at the next run, not a day later", async () => {
+        const f = fakeRailway();
+        // The read's clock is its usage queries so far: time is up after the 4th (workspace, month, first half, second half).
+        const saved = readClock.now;
+        readClock.now = () => f.s.usage;
+        try {
+            const c = { ...ctx(f.fetchImpl), deadline: 4 };
+            const out = await R.railway.fetch!(c);
+            assert.deepEqual(outGaps(out.gaps).map((g) => ({ from: g.from, to: g.to, retryAfterHours: g.retryAfterHours, persistentRetryHours: g.persistentRetryHours })), [{ from: "2026-10-17", to: "2026-10-31", retryAfterHours: 0, persistentRetryHours: undefined }]);
+            // The first half was read and stored.
+            assert.equal(usageOf(out.records, "p-hbr").filter((u) => u.measurement === "CPU_USAGE").reduce((t, u) => t + (u.value ?? 0), 0), 16 * 1440);
+        } finally {
+            readClock.now = saved;
+        }
     });
 });
 
@@ -193,19 +230,28 @@ outputs: { slack: { channels: { a: { webhook_env: TEST_SLACK } } } }
         const first = await run(fakeRailway().fetchImpl, "2026-12-12T21:00:00Z");
         assert.deepEqual(first.sources.map((x) => `${x.connector} ${x.state} ${x.gaps ?? 0}`), ["rw_bis ok 1"]);
         assert.match((await lastRuns(db)).get("rw_bis")?.gaps ?? "", /^project harbor 2026-10-20\.\.2026-10-20: .*Problem processing request$/);
-        assert.ok(logs.some((l) => l.event === "gap_retry_scheduled" && l.from === BAD_DAY && l.to === BAD_DAY && l.next === "2026-12-13T21:00:00.000Z"));
+        // The first failure is retried after 6 hours, like any retry gap.
+        assert.ok(logs.some((l) => l.event === "gap_retry_scheduled" && l.from === BAD_DAY && l.to === BAD_DAY && l.tries === 1 && l.next === "2026-12-13T03:00:00.000Z"));
         assert.ok(Math.abs((await october()) - 61 * perDay) < 0.5, `October ${await october()} vs ${61 * perDay}`);
         assert.deepEqual(await outRecords(), ["2026-10-01|2026-10-31|p-hbr"]);
 
-        // Seven hours on, the retry is not due: still a one-day gap, and October is not read again.
-        const asked = logs.length;
-        const second = await run(fakeRailway().fetchImpl, "2026-12-13T04:00:00Z");
+        // Four hours on, the retry is not due: still a one-day gap, and October is not read again.
+        let asked = logs.length;
+        const second = await run(fakeRailway().fetchImpl, "2026-12-13T01:00:00Z");
         assert.deepEqual(second.sources.map((x) => `${x.connector} ${x.state} ${x.gaps ?? 0}`), ["rw_bis ok 1"]);
         assert.match((await lastRuns(db)).get("rw_bis")?.gaps ?? "", /project harbor 2026-10-20\.\.2026-10-20: failed 1 time\(s\)/);
         assert.ok(!logs.slice(asked).some((l) => l.event === "railway_cost_read" && l.from === "2026-10-01"));
 
-        // A day later it is due: the whole of October is read again (one record per project-month, as before), cleanly.
-        const third = await run(fakeRailway({ healthy: true }).fetchImpl, "2026-12-13T22:00:00Z");
+        // Seven hours on it is due, and fails again: a second run, so now it waits a day.
+        const again = await run(fakeRailway().fetchImpl, "2026-12-13T04:00:00Z");
+        assert.deepEqual(again.sources.map((x) => `${x.connector} ${x.state} ${x.gaps ?? 0}`), ["rw_bis ok 1"]);
+        assert.ok(logs.some((l) => l.event === "gap_retry_scheduled" && l.from === BAD_DAY && l.tries === 2 && l.next === "2026-12-14T04:00:00.000Z"));
+        asked = logs.length;
+        await run(fakeRailway().fetchImpl, "2026-12-13T22:00:00Z");
+        assert.ok(!logs.slice(asked).some((l) => l.event === "railway_cost_read" && l.from === "2026-10-01"), "not due before a day");
+
+        // A day after the second failure it is due: the whole of October is read again (one record per project-month), cleanly.
+        const third = await run(fakeRailway({ healthy: true }).fetchImpl, "2026-12-14T05:00:00Z");
         assert.deepEqual(third.sources.map((x) => `${x.connector} ${x.state} ${x.gaps ?? 0}`), ["rw_bis ok 0"]);
         assert.ok(logs.some((l) => l.event === "railway_cost_read" && l.from === "2026-10-01" && l.to === "2026-10-31"));
         assert.deepEqual(await outRecords(), ["2026-10-01|2026-10-31|p-hbr"]);

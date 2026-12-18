@@ -184,7 +184,7 @@ it("checks an invoice's metered lines against the priced usage only when every d
     const logs: Json[] = [];
     const f = fakeVendors([], threeProjects((p) => (p === "p-bad" ? problem : projectDay("s-api"))));
     const out = await railway.fetch!(ctx(R_OPTIONS, f, logs, "2026-11-13", "2026-11-13", "2026-11-14T20:00:00Z"));
-    assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true }]);
+    assert.deepEqual(out.gaps, [{ from: "2026-11-13", to: "2026-11-13", what: "project broken", error: "railway /graphql/v2 usage failed (HTTP 200): Problem processing request", retry: true, persistentRetryHours: 24 }]);
     const usage = out.records.filter((r) => r.kind === "railway.usage").map((r) => r.key).sort();
     // Nothing for the failed project: a record a good read stored for it stays as it is (no stand-in that would replace it).
     // Two parts of Nov 13 per project (a period boundary at 23:09 UTC); one gap for p-bad's two failed parts.

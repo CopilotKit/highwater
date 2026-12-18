@@ -153,11 +153,16 @@ export interface ReadGap {
    */
   retry?: boolean;
   /**
-   * Hours before the first retry (default 6), doubling after each failure, at most 7 days: a part the connector already
-   * narrowed down to its smallest unreadable piece (a day, a measurement) waits longer, so it does not use the read
-   * budget every run.
+   * Hours before the first retry (default 6), doubling after each failure, at most 7 days. 0: read again at the next
+   * run (a part not read for the time budget, or a transient error such as a timeout or a 5xx).
    */
   retryAfterHours?: number;
+  /**
+   * Hours before the retry once the same gap has failed on 2 or more runs, doubling after each failure, at most 7 days:
+   * a smallest unreadable piece (a day, a measurement) that keeps failing then waits longer, so it does not use the read
+   * budget every run. The first failure waits `retryAfterHours`.
+   */
+  persistentRetryHours?: number;
 }
 
 /** What `derive` gets besides the records: the connector's options (its rules) and the days to rebuild. */

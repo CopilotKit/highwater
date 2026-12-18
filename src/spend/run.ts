@@ -43,7 +43,7 @@ import { noticePosting } from "./notices.ts";
 import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, staleConditions, trendScope, type Condition } from "./evaluate.ts";
 import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type DigestInput, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
-import { deriveAndStore, rederive } from "./derive.ts";
+import { deriveAndStore, rebuildWithin } from "./derive.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
 import { chunkRanges, initialFrom, lookbackOf, planFetch } from "./windows.ts";
 
@@ -73,8 +73,10 @@ export interface CollectOptions {
    * (`digest_lines_failed`) and the digest goes without them.
    */
   digestLines?: () => Promise<string[]>;
-  /** Each connector's read time budget (ms, CollectContext.deadline). Default READ_BUDGET_MS. */
+  /** Each connector's time budget (ms) for its read and its derive-version rebuild together. Default READ_BUDGET_MS. */
   readBudgetMs?: number;
+  /** The whole collect's time budget (ms) for reads and rebuilds, however many connectors. Default COLLECT_BUDGET_MS. */
+  collectBudgetMs?: number;
 }
 
 /**
@@ -83,6 +85,19 @@ export interface CollectOptions {
  * minutes, and the deploy check wants the whole collect done in 15: 4 minutes keeps a first collect well inside it.
  */
 export const READ_BUDGET_MS = 4 * 60_000;
+
+/**
+ * The whole collect's time budget for reads and derive-version rebuilds, whatever the number of connectors: no read or
+ * rebuild starts after it. A started read or rebuild step runs to its end, so 10 minutes leaves room under the deploy
+ * check's 15 for that and for the checks, alerts and digest after them.
+ */
+export const COLLECT_BUDGET_MS = 10 * 60_000;
+
+/** Ms on readClock each connector's read used this run (its rebuild has the rest of its budget), and the collect's deadline. */
+interface Budget {
+  deadline: number;
+  spent: Map<string, number>;
+}
 
 export interface SourceResult {
   connector: string;
@@ -180,7 +195,7 @@ function due(k: ConnectorConfig, last: { lastOkAt: Date | null; gaps?: string | 
   return now.getTime() - last.lastOkAt.getTime() >= k.everyHours * HOUR_MS - 5 * 60_000;
 }
 
-async function collectSources(o: CollectOptions, today: string): Promise<SourceResult[]> {
+async function collectSources(o: CollectOptions, today: string, budget: Budget): Promise<SourceResult[]> {
   const runs = await lastRuns(o.db);
   const out: SourceResult[] = [];
   for (const k of o.config.connectors) {
@@ -196,6 +211,12 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     if (!o.force && coverage.length && !due(k, runs.get(k.id), o.now)) {
       o.log({ event: "source_skipped", connector: k.id, reason: "not due" });
       out.push({ connector: k.id, state: "skipped", reason: "not due" });
+      continue;
+    }
+    // The collect's budget is used: this connector is read at the next collect (it stays due).
+    if (readClock.now() >= budget.deadline) {
+      o.log({ event: "source_skipped", connector: k.id, reason: "collect time budget", detail: "the collect's time budget is used: read at the next collect" });
+      out.push({ connector: k.id, state: "skipped", reason: "collect time budget" });
       continue;
     }
     const secrets = connectorSecrets(k, o.env);
@@ -232,7 +253,8 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
     o.log({ event: "fetch_planned", connector: k.id, mode: plan.mode, hwm: plan.hwm, lookback: lookbackOf(k.connector.describe), ranges: plan.ranges, raw_store: pair.native ? "records" : "output" });
     if (plan.clipped) o.log({ event: "fetch_history_clipped", connector: k.id, from: plan.clipped.from, history_from: plan.clipped.historyFrom, history_days: k.connector.describe.history.days, reason: "the vendor serves no days before history_from" });
     const started = Date.now();
-    const deadline = readClock.now() + (o.readBudgetMs ?? READ_BUDGET_MS);
+    const readStart = readClock.now();
+    const deadline = Math.min(readStart + (o.readBudgetMs ?? READ_BUDGET_MS), budget.deadline);
     let from = plan.ranges[0]?.from ?? today;
     // Shared by the ranges of this read only (CollectContext.readCache): cleared when the read ends, ok or not.
     const readCache = new Map<string, unknown>();
@@ -305,6 +327,7 @@ async function collectSources(o: CollectOptions, today: string): Promise<SourceR
       out.push({ connector: k.id, state: "failed", reason: err });
     } finally {
       readCache.clear();
+      budget.spent.set(k.id, readClock.now() - readStart);
     }
   }
   return out;
@@ -389,6 +412,11 @@ const deriveVersionMarker = (id: string, v: number) => `derive-version#${id}#${v
 const deriveVersionFailedPrefix = (id: string, v: number) => `derive-version-failed#${id}#${v}#`;
 /** Marker of a rebuild that kept `#<n>` months for records a later read stores: it waits, and is not a failed try. */
 const deriveVersionWaitingPrefix = (id: string, v: number) => `derive-version-waiting#${id}#${v}#`;
+/**
+ * Marker of a rebuild pass that stopped at its time budget: `#<first day rebuilt>#<kept so far>#<unreadable so far>`.
+ * The next run rebuilds the days below that day.
+ */
+const deriveVersionProgressPrefix = (id: string, v: number) => `derive-version-progress#${id}#${v}#`;
 /** Tries at a connector's rebuild, one per run, before it is given up. */
 export const DERIVE_REBUILD_TRIES = 3;
 
@@ -399,22 +427,52 @@ export const DERIVE_REBUILD_TRIES = 3;
  * the next run tries again, and after DERIVE_REBUILD_TRIES failed runs it is given up (derive_version_rebuild_abandoned,
  * the version marked done): it does not retry forever. The next reads still re-derive their own days.
  *
- * A rebuild runs only in a run that read its connector: the records a new derive needs (e.g. LangSmith's billed meters)
- * are stored by reads, so a run between reads would only use a try. A rebuild that kept stored facts for months whose
+ * The rebuild has what is left of the connector's time budget after its read (READ_BUDGET_MS, within the collect's):
+ * it rebuilds newest first, a step at a time (derive.ts rebuildWithin), and stops at the budget. The first day it
+ * rebuilt is remembered (derive_version_rebuild_progress), and the next run, read or not, goes on below it. Each step
+ * ends on a day the stored and the new totals agree on, so the totals are right whenever a run stops.
+ *
+ * A pass starts only in a run that read its connector: the records a new derive needs (e.g. LangSmith's billed meters)
+ * are stored by reads, so a run between reads would only use a try. A pass that kept stored facts for months whose
  * records are not stored yet waits for the next read while each read stores more of them (fewer kept than the last
  * time: not a failed try); one that keeps as many as before, or has unreadable rows, is a failed try.
  */
-async function rebuildNewDerives(o: CollectOptions, sources: SourceResult[]): Promise<void> {
+async function rebuildNewDerives(o: CollectOptions, sources: SourceResult[], budget: Budget): Promise<void> {
   for (const k of o.config.connectors) {
     const v = k.connector.describe.deriveVersion;
     if (!v || !k.enabled || !rawPair(k.connector) || (await getMarker(o.db, deriveVersionMarker(k.id, v)))) continue;
-    if (sources.find((s) => s.connector === k.id)?.state !== "ok") continue;
+    const progressPrefix = deriveVersionProgressPrefix(k.id, v);
+    const [lower, keptBefore, unreadableBefore] = ((await markerNames(o.db, progressPrefix))[0]?.slice(progressPrefix.length).split("#") ?? []) as (string | undefined)[];
+    if (!lower && sources.find((s) => s.connector === k.id)?.state !== "ok") continue;
+    if (readClock.now() >= budget.deadline) {
+      o.log({ event: "derive_version_rebuild_deferred", connector: k.id, version: v, below: lower ?? null, reason: "the collect's time budget is used: the rebuild goes on at the next collect" });
+      continue;
+    }
+    const deadline = Math.min(readClock.now() + Math.max(0, (o.readBudgetMs ?? READ_BUDGET_MS) - (budget.spent.get(k.id) ?? 0)), budget.deadline);
     const t0 = Date.now();
     try {
-      const [r] = await rederive({ config: o.config, db: o.db, now: o.now, log: o.log, source: k.id });
-      // Days the rebuild had no dollars for are shown on this run's read of the connector, as its own gaps are.
-      if (r?.gaps.length) await appendRunGaps(o.db, k.id, gapText(r.gaps)!);
-      if (r?.kept && !r.unreadable) {
+      let kept = Number(keptBefore) || 0;
+      let unreadable = Number(unreadableBefore) || 0;
+      const p = await rebuildWithin(o, k, {
+        deadline,
+        below: lower,
+        onStep: async (day, step) => {
+          kept += step.kept;
+          unreadable += step.unreadable;
+          await deleteMarkers(o.db, progressPrefix);
+          await putMarker(o.db, `${progressPrefix}${day}#${kept}#${unreadable}`);
+        },
+      });
+      // Days the rebuild had no dollars for are shown on the connector's latest run, as its own gaps are.
+      if (p.gaps.length) await appendRunGaps(o.db, k.id, gapText(p.gaps)!);
+      if (!p.done) {
+        o.log({ event: "derive_version_rebuild_progress", connector: k.id, version: v, from: p.lower, steps: p.steps, facts: p.facts, revised: p.revised, removed: p.removed, reason: "the connector's time budget is used: the days from `from` on are rebuilt, and the next run rebuilds the days before it", ms: Date.now() - t0 });
+        continue;
+      }
+      // The pass is done: the next pass (after a read, if this one waits) starts from the top again.
+      await deleteMarkers(o.db, progressPrefix);
+      const r = { kept, unreadable };
+      if (r.kept && !r.unreadable) {
         const prefix = deriveVersionWaitingPrefix(k.id, v);
         const before = (await markerNames(o.db, prefix)).map((n) => Number(n.slice(prefix.length))).filter(Number.isFinite);
         if (r.kept < Math.min(Infinity, ...before)) {
@@ -423,15 +481,16 @@ async function rebuildNewDerives(o: CollectOptions, sources: SourceResult[]): Pr
           continue;
         }
       }
-      if (r?.unreadable || r?.kept) throw new Error(`rebuild incomplete: ${r.unreadable} rows unreadable, ${r.kept} day ranges not bookable yet; their stored facts stay`);
+      if (r.unreadable || r.kept) throw new Error(`rebuild incomplete: ${r.unreadable} rows unreadable, ${r.kept} day ranges not bookable yet; their stored facts stay`);
       await putMarker(o.db, deriveVersionMarker(k.id, v));
-      o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: r?.state ?? "skipped", ranges: r?.ranges.length ?? 0, facts: r?.facts ?? 0, revised: r?.revised ?? 0, removed: r?.removed ?? 0, ms: Date.now() - t0 });
+      o.log({ event: "derive_version_rebuilt", connector: k.id, version: v, state: p.lower ? "ok" : "skipped", ranges: p.ranges, steps: p.steps, facts: p.facts, revised: p.revised, removed: p.removed, ms: Date.now() - t0 });
     } catch (e) {
       const tries = (await markerNames(o.db, deriveVersionFailedPrefix(k.id, v))).length + 1;
       await putMarker(o.db, `${deriveVersionFailedPrefix(k.id, v)}${tries}`);
       o.log({ event: "derive_version_rebuild_failed", connector: k.id, version: v, try: tries, of: DERIVE_REBUILD_TRIES, ...errorFields(e), ms: Date.now() - t0 });
       if (tries >= DERIVE_REBUILD_TRIES) {
         await putMarker(o.db, deriveVersionMarker(k.id, v));
+        await deleteMarkers(o.db, progressPrefix);
         o.log({ event: "derive_version_rebuild_abandoned", connector: k.id, version: v, tries });
       }
     }
@@ -496,8 +555,9 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   const localDayOf = (d: Date) => localParts(d, tz).date;
 
   await syncRegistry(db, config, log);
-  const sources = await collectSources(o, today);
-  await rebuildNewDerives(o, sources);
+  const budget: Budget = { deadline: readClock.now() + (o.collectBudgetMs ?? COLLECT_BUDGET_MS), spent: new Map() };
+  const sources = await collectSources(o, today, budget);
+  await rebuildNewDerives(o, sources, budget);
 
   // Evaluate on the spike lookback plus two months of stored facts. History start is the oldest fact ever (for "new spender").
   const lookFrom = addDays(today, -(config.checks.spike.lookback_days + 62));

@@ -197,6 +197,16 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6059.41, 33850.93, 0], "usage, charged, to accrue, prepaid / credits");
   });
 
+  it("ME9: a method other than GET or HEAD is refused with 405, never cached", async () => {
+    for (const path of ["/export/month-end?close=2026-11", "/month-end"]) {
+      const res = await fetch(`${a.url}${path}`, { method: "POST", redirect: "manual", headers: { cookie: cookies[FINANCE] } });
+      await res.arrayBuffer();
+      assert.equal(res.status, 405, path);
+      assert.equal(res.headers.get("allow"), "GET, HEAD", path);
+      assert.equal(res.headers.get("cache-control"), "no-store", path);
+    }
+  });
+
   it("ME4: the overview and service tables export too, with the page's period and Accrued/Cash mode", async () => {
     const o = await page(FINANCE, "/?month=2026-11&basis=cash");
     assert.match(o.body, /href="\/export\/overview\?month=2026-11&amp;basis=cash">Download \.xlsx<\/a>/);

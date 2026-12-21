@@ -249,7 +249,7 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
 
 // ---- reconcile: highwater's number to a figure from the books ----
 
-export type BridgeKey = "usage" | "not-yet-charged" | "no-charge" | "earlier-usage" | "billing-difference" | "estimate-variance" | "unmapped" | "cash" | "yours" | "unexplained";
+export type BridgeKey = "usage" | "not-yet-charged" | "no-charge" | "earlier-usage" | "billing-difference" | "estimate-variance" | "unmapped" | "rounding" | "cash" | "yours" | "unexplained";
 
 export interface BridgeLine {
   key: BridgeKey;
@@ -399,7 +399,7 @@ export function reconcile(c: Ctx, id: string, from: string, to: string, external
   lines.push({ key: "cash", label: p.cash ? "highwater cash: the charges themselves" : "highwater cash: charges posted in the period", amount: cash, detail: p.cash ? `${svc.name} is counted from its ${p.basis === "invoice" ? "invoices" : "card charges"}: usage and cash are the same` : `Card charges or invoices that paid ${svc.name}, posted ${fmtDay(from)} to ${fmtDay(to)}`, total: true });
   // The steps add up to cash exactly (cents): a gap here would be a bug in the rule above, shown rather than hidden.
   const steps = sum(lines.filter((l) => !l.total).map((l) => l.amount));
-  if (cents(steps) !== cents(cash)) lines.splice(lines.length - 1, 0, { key: "unmapped", label: "Rounding", amount: round2(cash - steps), detail: "cents left after the steps" });
+  if (cents(steps) !== cents(cash)) lines.splice(lines.length - 1, 0, { key: "rounding", label: "Rounding", amount: round2(cash - steps), detail: "cents left after the steps" });
   const unexplained = round2(external - cash);
   lines.push({ key: "yours", label: "Your figure", amount: round2(external), detail: "as entered", total: true });
   lines.push({ key: "unexplained", label: unexplained === 0 ? "Unexplained: none, it ties" : "Unexplained", amount: unexplained, detail: unexplained === 0 ? "" : "your figure minus highwater cash: not accounted for by any line above", total: true });

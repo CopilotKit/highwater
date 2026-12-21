@@ -78,7 +78,7 @@ export function pageServer<N extends string>(o: ServeOptions<N>) {
       const method = req.method ?? "GET";
       if (method !== "GET" && method !== "HEAD") {
         log({ event: "web_page", path, method, status: 405, ms: Date.now() - t0, rows: 0 });
-        res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD" }).end("method not allowed\n");
+        res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD", "Cache-Control": "no-store" }).end("method not allowed\n");
         return;
       }
       const now = clock();
@@ -123,7 +123,7 @@ export function downloadServer(o: { log: (m: Record<string, unknown>) => void; c
       const method = req.method ?? "GET";
       if (method !== "GET" && method !== "HEAD") {
         o.log({ event: "web_export", path, method, status: 405, ms: Date.now() - t0 });
-        res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD" }).end("method not allowed\n");
+        res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD", "Cache-Control": "no-store" }).end("method not allowed\n");
         return;
       }
       let d: Download | null;
@@ -168,7 +168,7 @@ export function assetServer(o: { log: (m: Record<string, unknown>) => void; path
     const method = req.method ?? "GET";
     if (method !== "GET" && method !== "HEAD") {
       o.log({ event: "web_asset", path: o.path, method, status: 405 });
-      res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD" }).end("method not allowed\n");
+      res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD", "Cache-Control": "no-store" }).end("method not allowed\n");
       return;
     }
     res.writeHead(200, { "Content-Type": o.type, "Content-Length": bytes, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff" }).end(method === "HEAD" ? undefined : o.body);

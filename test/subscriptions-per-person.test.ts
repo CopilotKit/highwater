@@ -12,6 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
+import { connectorFor, connectorTypes } from "../src/connectors/registry.ts";
 import { connect, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
 import { collectOnce } from "../src/spend/run.ts";
@@ -109,6 +110,16 @@ const section = (body: string, id: string): string | null => {
   const next = body.indexOf('<div class="card"', at);
   return body.slice(at, next < 0 ? undefined : next);
 };
+
+describe("every card ledger rebuilds its stored card charges once for the By person card", () => {
+  it("each card connector type (Brex, Ramp, Mercury, Plaid) has a derive version past the one before card_charge.item, so no manual rederive is needed", () => {
+    // The versions each type had before migration 011 (none: a type with no deriveVersion had never rebuilt).
+    const before: Record<string, number> = { brex: 2, ramp: 0, mercury: 0, plaid: 0 };
+    const cards = connectorTypes().filter((t) => connectorFor(t)?.describe.costType === "card");
+    assert.deepEqual([...cards].sort(), Object.keys(before).sort(), "the card ledgers this test knows");
+    for (const t of cards) assert.ok((connectorFor(t)?.describe.deriveVersion ?? 0) > before[t], `${t}: deriveVersion goes up, so its stored history is rebuilt once`);
+  });
+});
 
 describe("card charges stored before the line item was recorded get it from the derive-version rebuild", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
   let db: Db;

@@ -69,7 +69,24 @@ Use one login per role, so each service can do only what it needs:
   grant usage on schema public to highwater_review;
   grant select, insert, update on charge_review to highwater_review;
   grant select, update (disposition, reason, detail) on held_charge to highwater_review;
+  -- The finance reviewers' digest buttons (outputs.personal_review): "Looks fine" and "Follow up".
+  grant select, insert, update on flag_review to highwater_review;
   ```
+
+## Finance reviewers' digest of personal-looking charges
+
+`outputs.personal_review.reviewers` lists finance reviewers by email. Each morning (at `outputs.digest.time`, on the first collect after it) the bot sends each of them a private Slack DM with the personal-looking card charges no reviewer has decided on yet, each with a **Looks fine** and a **Follow up** button. It is sent only on a day with a charge it has not listed before. Names, cards and merchants go to these DMs only: never to a channel, Notion or the log.
+
+A reviewer's Slack user is `people.<id>.slack_id` when a person in the config lists that email, else Slack's `users.lookupByEmail`. With `web.auth`, each reviewer must also be in `web.auth.authorized_admins`.
+
+The Slack app needs:
+
+- Bot token scopes `chat:write`, `im:write` and `users:read.email`, besides any it has. Reinstall the app to the workspace after adding them; the bot token stays the same. `outputs.slack.bot_token_env` names it, on the collector and the web service.
+- Interactivity on, with the request URL `<web.public_url>/slack/actions`. Behind Cloudflare, that path must not be bot-challenged (as `/otlp/`).
+- The app's signing secret on the web service, in the env var `outputs.personal_review.signing_secret_env` names (default `SLACK_SIGNING_SECRET`). A request without a valid signature, or more than five minutes old, is answered 401.
+- The review login (`web.review_database_url_env`, above) with its `flag_review` grant: a decision is stored through it.
+
+A decision is stored in `flag_review` and the charge is not listed again. **Follow up** also replies, in the DM, with a message to copy and send to the cardholder. Neither changes how the charge is counted: **Mark as company** on the dashboard does that.
 
 
 The web service runs `node dist/schema-check.mjs` before it starts: it waits until the collector has applied every migration in the image.

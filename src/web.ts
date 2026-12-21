@@ -26,6 +26,11 @@ export interface WebOptions {
    */
   reviewDb?: Db | null;
   /**
+   * The finance reviewers' digest buttons (personal-review.ts slackActionsEndpoint, POST /slack/actions): before the
+   * login gate, authorized by Slack's request signature. Absent: that path is a plain 404.
+   */
+  slackActions?: ((req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>) | null;
+  /**
    * Local mode (auth/local.ts, HIGHWATER_LOCAL=1): `auth` is the local gate, the server binds local.host (loopback, or
    * 0.0.0.0 in a loopback-published container) and answers 403 to any request whose socket peer local mode does not serve.
    */
@@ -127,6 +132,8 @@ export function startWeb(o: WebOptions): Server {
     }
     // Push sources: authorized by their own ingest key (never a login). With none configured, a plain 404 below.
     for (const push of o.pushes ?? []) if (await push(req, res, url)) return;
+    // The reviewers' digest buttons: authorized by Slack's signature (never a login).
+    if (o.slackActions && (await o.slackActions(req, res, url))) return;
     if (!auth) return notFound(res);
     const moved = movedPath(url.pathname, pages);
     if (moved) {
@@ -159,5 +166,5 @@ export function startWeb(o: WebOptions): Server {
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end("server error\n");
       else res.destroy();
     });
-  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", cloudflare: cloudflare?.mode ?? "off", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null }));
+  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", cloudflare: cloudflare?.mode ?? "off", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null, slack_actions: o.slackActions != null }));
 }

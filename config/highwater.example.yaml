@@ -124,6 +124,9 @@ outputs:
       finance-alerts: { webhook_env: SLACK_WEBHOOK_FINANCE }
   digest: { time: "08:00" }
   heartbeat: { url_env: HEARTBEAT_URL }
+  # A private Slack DM each morning to finance reviewers (emails) with the personal-looking card charges to check, and
+  # "Looks fine" / "Follow up" buttons. Needs slack.bot_token_env and the app setup in docs/deploy.md.
+  # personal_review: { reviewers: [finance@example.com], signing_secret_env: SLACK_SIGNING_SECRET }
 
 # The web UI, for a shared or hosted install with Google sign-in (README "For a shared or hosted install"). Leave it
 # commented out for Docker Compose: local mode (HIGHWATER_LOCAL=1) needs no sign-in and refuses a public_url not on

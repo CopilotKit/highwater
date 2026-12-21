@@ -42,7 +42,8 @@ import { actionsFrom, isOpen, openScopeKeys, planAlerts, reconcileHuman, type Al
 import type { Scope } from "./checks.ts";
 import { noticePosting } from "./notices.ts";
 import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, staleConditions, trendScope, type Condition } from "./evaluate.ts";
-import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type DigestInput, type MessageContext } from "./messages.ts";
+import { alertLink, alertRoute, alertSummary, dashboardLink, formatAlert, formatDigest, formatGoLive, type DigestInput, type MessageContext } from "./messages.ts";
+import { sendFlagDigest } from "../personal-review.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rebuildWithin } from "./derive.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
@@ -793,6 +794,17 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
         if (chartFailed) failedPosts++;
         log({ event: "digest_posted", channels: res.delivered, chart: sentChart, ...(chartFailed ? { chart_failed: true } : {}) });
       }
+    }
+  }
+
+  // The finance reviewers' private digest of personal-looking charges: a DM to each reviewer, never a channel or Notion.
+  if (anyRead) {
+    try {
+      const flags = await sendFlagDigest({ config, db, env: o.env, now, live: o.outputs.live, fetchImpl: o.fetchImpl, log, dashboard: dashboardLink(config) });
+      if (flags.failed) failedPosts++;
+    } catch (e) {
+      failedPosts++;
+      log({ event: "flag_digest_failed", error: safeError(e), ...errorDetail(e) });
     }
   }
 

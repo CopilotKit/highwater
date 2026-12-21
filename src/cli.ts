@@ -22,6 +22,7 @@ import { pgKv } from "./state.ts";
 import { localParts } from "./time.ts";
 import { pushDisabled, pushEndpoint } from "./receive.ts";
 import { startWeb } from "./web.ts";
+import { slackActionsEndpoint } from "./personal-review.ts";
 import { CLOUDFLARE_ENV, cloudflareLock } from "./cloudflare.ts";
 
 export const jsonLog = (m: Record<string, unknown>) => console.log(JSON.stringify(m));
@@ -218,7 +219,11 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     else if (reviewUrl && !auth) jsonLog({ event: "reviews_disabled", reason: "no web.auth: reviews need a signed-in admin" });
     else if (reviewUrl && local) jsonLog({ event: "reviews_disabled", reason: "local mode: reviews record who decided, and the local user is nobody in particular" });
     const reviewDb = reviewUrl && auth && !local ? connect(reviewUrl, jsonLog) : null;
-    startWeb({ config, db: connect(url, jsonLog), port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local, cloudflare });
+    const db = connect(url, jsonLog);
+    // The finance reviewers' digest buttons (POST /slack/actions): with reviewers configured, outside local mode. The
+    // decision is stored through the review login; without it a click is answered and nothing is stored.
+    const slackActions = config.outputs.personal_review.reviewers.length && !local ? slackActionsEndpoint({ config, db, reviewDb, env, fetchImpl: defaultFetch, log: jsonLog }) : null;
+    startWeb({ config, db, port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local, cloudflare, slackActions });
     return new Promise<number>(() => undefined);
   }
   console.error(USAGE);

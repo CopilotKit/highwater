@@ -418,7 +418,7 @@ function localZoneName(now: Date, timeZone: string): string {
   return long.replace(/ (Standard|Daylight) Time$/, " time");
 }
 
-export type NavV2 = "overview" | "service" | "contributors" | "alerts";
+export type NavV2 = "overview" | "service" | "contributors" | "alerts" | "month-end";
 
 /** v2's nav. Service and Contributors open the biggest service when none is given. */
 const NAV: { id: NavV2; href: string; label: string }[] = [
@@ -426,6 +426,7 @@ const NAV: { id: NavV2; href: string; label: string }[] = [
   { id: "service", href: "/service", label: "Service drill-down" },
   { id: "contributors", href: "/contributors", label: "Contributors" },
   { id: "alerts", href: "/alerts", label: "Alerts & payment health" },
+  { id: "month-end", href: "/month-end", label: "Month-end" },
 ];
 
 /**
@@ -567,7 +568,12 @@ a.more { display:inline-block; margin-top:8px; font-size:12.5px; font-weight:600
 
 /** The admin-only parts' styles (the personal-looking charges' holder rows, the Excluded row, the [admin] tag): in the frame for an admin only. */
 const ADMIN_CSS = `.pgrp td { background:var(--group); padding-top:8px; } .excl summary { cursor:pointer; font-weight:600; } .excl table { margin:6px 0 4px; font-size:13px; } .exrow td { vertical-align:top; padding-top:10px; }
-.tag.adm { font-size:10.5px; font-weight:500; padding:0 5px; margin-left:2px; color:var(--ink2); background:transparent; border:1px solid var(--axis); vertical-align:1px; letter-spacing:.02em; }
+.dl { margin:4px 0 8px; font-size:13px; } .note { color:var(--ink2); display:inline-block; max-width:60ch; white-space:normal; }
+table.me tr.tot td, table.bridge tr.tot td { border-top:1px solid var(--axis); }
+form.rec { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:flex-end; margin:8px 0 12px; font-size:13px; } form.rec label { display:flex; flex-direction:column; gap:3px; color:var(--ink2); }
+form.rec input { font:inherit; color:inherit; background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:5px 8px; min-width:9em; } form.rec button { font:inherit; padding:6px 14px; border-radius:6px; border:1px solid var(--border); background:var(--seg-on); color:var(--seg-on-ink); cursor:pointer; }
+p.ok { color:var(--good); } p.warn { color:var(--serious); }
+.tag.adm {font-size:10.5px; font-weight:500; padding:0 5px; margin-left:2px; color:var(--ink2); background:transparent; border:1px solid var(--axis); vertical-align:1px; letter-spacing:.02em; }
 /* The [X] that marks a personal-looking charge as company (client.ts markCompany), and its inline error. Its column
    stays at the right edge while a narrow screen scrolls the table, so it is always in reach. */
 .pcxc { position:sticky; right:0; width:1%; background:var(--surface); } td.pcxc { padding:4px 4px 4px 8px; text-align:right; white-space:nowrap; } .pgrp td.pcxc { background:var(--group); }

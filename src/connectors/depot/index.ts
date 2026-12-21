@@ -291,6 +291,8 @@ export const depot: Connector<DepotOptions> = {
     name: "Depot",
     defaultCategory: "ci",
     costType: "metered",
+    // Minutes priced at price_per_minute and the plan's list prices: an estimate until Depot's bill posts.
+    dollars: "estimate",
     kinds: ["repo", "project", "sku", "other"],
     credentials: [{ option: "token_env", what: "Organization API token", scope: "org token (Depot has no read-only scope)", readOnly: false, required: true }],
     everyHours: 1,

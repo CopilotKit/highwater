@@ -78,6 +78,19 @@ const nextMonth1st = (month: string) => {
   return new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
 };
 
+/** Days after a month's end within which a monthly bill in arrears is charged, when the connector does not say. */
+export const DEFAULT_DUE_DAYS = 45;
+
+/**
+ * The days a monthly bill in arrears for `month` (YYYY-MM or a day of it) is charged in (AccountPayments monthly): from the
+ * 1st of the next month to `dueDays` after it. The one rule for which charges can pay which usage month: this check's
+ * receipts and the month-end accruals (dashboard/v2/month-end.ts) both use it.
+ */
+export function billWindow(month: string, dueDays: number = DEFAULT_DUE_DAYS): { from: string; to: string } {
+  const from = nextMonth1st(month.slice(0, 7));
+  return { from, to: addDays(from, dueDays) };
+}
+
 /**
  * The account's payments as receipts, and which charges they can judge. null: the account shows none yet (no credits
  * read, no whole month read), so nothing can be judged.
@@ -100,8 +113,7 @@ export function ledgerOf(p: AccountPayments, payments: AccountPaymentRow[], mont
   const current = today.slice(0, 7);
   const whole = months.filter((m, i) => m.month < current && (i > 0 || m.firstDay.endsWith("-01")));
   if (!whole.length) return null;
-  const due = p.dueDays ?? 45;
-  const receipts = whole.map((m) => ({ label: `${m.month} bill`, amount: round2(m.net), from: nextMonth1st(m.month), to: addDays(nextMonth1st(m.month), due) }));
+  const receipts = whole.map((m) => ({ label: `${m.month} bill`, amount: round2(m.net), ...billWindow(m.month, p.dueDays) }));
   return { receipts, judgeFrom: receipts[0].from, judgeTo };
 }
 

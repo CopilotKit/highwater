@@ -27,7 +27,7 @@ const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migratio
 const YAML = `
 version: 1
 org: { name: Example Co, time_zone: America/Los_Angeles }
-collect: { backfill_from: 2026-08-01 }
+collect: { backfill_from: 2026-08-01, exclude_accounts: [sandbox] }
 connectors:
   github-main: { type: github, orgs: [example-org], auth: { token_env: TEST_GH_TOKEN } }
   builds: { type: depot, auth: { token_env: TEST_DEPOT_TOKEN }, price_per_minute: { default: 0.006 }, build_per_minute: 0.04, storage_per_gb_month: 0.2 }
@@ -55,6 +55,8 @@ const usageOf = (month: number): UsageItem[] => {
     const date = `${m}-${String(d).padStart(2, "0")}T00:00:00Z`;
     out.push({ date, product: "actions", sku: "Actions Linux", quantity: perDay * 125, unitType: "Minutes", pricePerUnit: 0.008, grossAmount: perDay + 2, discountAmount: 2, netAmount: perDay, organizationName: "example-org", repositoryName: "web" });
     out.push({ date, product: "git_lfs", sku: "Git LFS storage", quantity: 14.3, unitType: "GigabyteHours", pricePerUnit: 0.07, grossAmount: 1, discountAmount: 0, netAmount: 1, organizationName: "example-org", repositoryName: "assets" });
+    // An excluded repo (collect.exclude_accounts): never in the totals, but on the same card bill.
+    if (m === "2026-09") out.push({ date, product: "actions", sku: "Actions Linux", quantity: 375, unitType: "Minutes", pricePerUnit: 0.008, grossAmount: 3, discountAmount: 0, netAmount: 3, organizationName: "example-org", repositoryName: "sandbox" });
   }
   return out;
 };
@@ -77,7 +79,7 @@ const GITHUB_CHARGES: [string, number][] = [
   ["2026-08-27", 120], // seats (first month)
   ["2026-09-04", 341], // August usage: 31 x $10 + 31 x $1
   ["2026-09-27", 124], // seats
-  ["2026-10-05", 330], // September usage: 30 x $10 + 30 x $1
+  ["2026-10-05", 420], // September usage: 30 x $10 + 30 x $1, and the excluded sandbox repo's 30 x $3
   ["2026-10-27", 132], // seats
   ["2026-11-04", 403], // October usage: 31 x $12 + 31 x $1
   ["2026-11-27", 140], // seats

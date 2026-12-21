@@ -1,7 +1,7 @@
 import type { SpendConfig } from "../config/index.ts";
 import type { Db, FactRow } from "../db.ts";
 import { addMonths, monthStart } from "../time.ts";
-import { EXCLUDED_SUFFIX } from "./exclusions.ts";
+import { EXCLUDED_SUFFIX, excludedSource } from "./exclusions.ts";
 
 /**
  * Card charges that a vendor's own usage connector does not cover (a plan, seats), counted as spend.
@@ -91,10 +91,13 @@ export function arrearsConnectors(config: Pick<SpendConfig, "connectors">): stri
 export async function loadUncovered(db: Db, connectors: readonly string[], fromDay: string): Promise<FactRow[]> {
   if (!connectors.length) return [];
   const [usage, charges] = await Promise.all([
+    // The usage the card pays includes the connector's excluded line items (`<id>/excluded`): the vendor bills them on
+    // the same charge, so they are owed too (they still count nowhere).
     db.query<{ connector: string; month: string; net: number }>(
-      `select connector, to_char(date_trunc('month', day), 'YYYY-MM-DD') as month, sum(net_amount)::float8 as net
-         from spend_fact where connector = any($1) group by connector, month`,
-      [connectors],
+      `select case when connector = any($1) then connector else left(connector, length(connector) - length($3)) end as connector,
+              to_char(date_trunc('month', day), 'YYYY-MM-DD') as month, sum(net_amount)::float8 as net
+         from spend_fact where connector = any($1) or connector = any($2) group by 1, 2`,
+      [connectors, connectors.map(excludedSource), EXCLUDED_SUFFIX],
     ),
     db.query<{ primary_connector: string; service_id: string; day: string; contributor_id: number; net: number }>(
       `select s.primary_connector, f.service_id, f.day::text as day, f.contributor_id, sum(f.net_amount)::float8 as net

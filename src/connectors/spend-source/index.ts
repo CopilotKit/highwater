@@ -131,8 +131,8 @@ export interface LedgerCounts {
   services: Record<string, number>;
   excluded: Record<string, number>;
   unclassified: Record<string, number>;
-  /** Personal-looking charges per cardholder ("unknown" when the holder is not known). */
-  personal: Record<string, number>;
+  /** How many charges look personal: a count only, never who holds the card (it is logged as `<source>_classified`). */
+  personal: number;
   /** Charges a reviewed_charges answer classified, by verdict. */
   reviewed: Record<string, number>;
 }
@@ -162,7 +162,7 @@ export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, ca
   const facts: FactInput[] = [];
   const held: HeldChargeInput[] = [];
   const cardCharges: CardChargeInput[] = [];
-  const counts: LedgerCounts = { services: {}, excluded: {}, unclassified: {}, personal: {}, reviewed: {} };
+  const counts: LedgerCounts = { services: {}, excluded: {}, unclassified: {}, personal: 0, reviewed: {} };
   const money = new AmountCounter();
   let nonUsd = 0;
   // Reviewed charges (config reviewed_charges, then stored reviews) go before every rule.
@@ -193,7 +193,7 @@ export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, ca
     if (reviewedIds.has(t.id)) bump(counts.reviewed, cls.disposition === "excluded" && cls.reason === PERSONAL_REASON ? "personal" : "business");
     if (cls.disposition === "excluded") {
       bump(counts.excluded, cls.reason);
-      if (cls.reason === PERSONAL_REASON) bump(counts.personal, card?.holder ?? "unknown");
+      if (cls.reason === PERSONAL_REASON) counts.personal++;
     } else bump(counts.unclassified, descriptor);
     held.push({ externalId: t.id, date, merchant: descriptor, mcc, card: cardName, amount: signed, currency: "USD", disposition: cls.disposition, reason: cls.disposition === "excluded" ? cls.reason : null, detail: cls.disposition === "excluded" ? (cls.detail ?? null) : null, cardLast4: card?.last4 ?? null, cardholder: card?.holder ?? null });
   }

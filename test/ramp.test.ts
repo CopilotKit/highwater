@@ -331,7 +331,8 @@ describe("Ramp transactions on the ledger", () => {
     assert.deepEqual([w.card, w.cardLast4, w.cardholder, w.reason], ["ramp-vcard-0009", null, null, PERSONAL_REASON]);
     const holders = logs.find((l) => l.event === "ramp_cardholders")!;
     assert.equal(holders.unknown, 1, JSON.stringify(holders));
-    assert.deepEqual(logs.find((l) => l.event === "ramp_classified")!.personal, { "Bea Example": 2, unknown: 1 });
+    // A count only: the log never names the cardholder.
+    assert.equal(logs.find((l) => l.event === "ramp_classified")!.personal, 3);
   });
 
   it("cardholders: card_owners by last four wins over Ramp's user; the card's holder comes from /users", async () => {

@@ -145,6 +145,7 @@ Every outbound HTTP destination, from the code. The process makes no other netwo
 - Sign-in (`web` only, with `web.auth`; `src/auth/oidc.ts`): `accounts.google.com/.well-known/openid-configuration` (discovery, `requestJson`), the token endpoint that discovery names (`oauth2.googleapis.com`, `requestJson`), and the JWKS URI that discovery names (`www.googleapis.com`), fetched by jose's `createRemoteJWKSet` with the global `fetch`, outside `vendorClient`.
 - Outputs, outside `vendorClient`: the Slack webhook URLs (`src/outputs/sinks.ts`, `fetchWithRetry`), `api.notion.com` (`src/notion-http.ts`, `fetchWithRetry`), and the heartbeat URL (`src/app.ts` `pingHeartbeat`, a plain `fetchImpl` call). The webhook and heartbeat URLs come from env vars, so they are not in the code.
 - Inbound push: `POST /otlp/v1/metrics` for `claude-code`, with its own key and database login (`src/receive.ts`, `docs/deploy.md`).
+- The finance reviewers' digest (`outputs.personal_review`, `src/personal-review.ts`): `slack.com/api` (`users.lookupByEmail`, `conversations.open`, `chat.postMessage`, through `src/outputs/slack-api.ts`) with the bot token, and each button click's `response_url` (only `https://hooks.slack.com/...`). Inbound: `POST /slack/actions`, verified with the Slack signing secret; decisions go through the review login. Names and cards go to the reviewers' DMs only.
 
 ### Secrets handling
 

@@ -88,6 +88,9 @@ const checksSchema = object({
   }),
 });
 
+/** One Slack user id: U or W, then 8 or more capitals and digits. No list, no channel. */
+export const SLACK_USER_ID = /^[UW][A-Z0-9]{8,}$/;
+
 const personSchema = object({
   name: string(),
   email: optional(string()),
@@ -187,6 +190,14 @@ const outputsSchema = object({
     chart: boolean(false),
   }),
   heartbeat: object({ url_env: optional(envName()) }),
+  // The finance reviewers' private digest of personal-looking card charges (personal-review.ts): each morning, a Slack
+  // DM to each reviewer (by email: people.<id>.slack_id when a person lists that email, else users.lookupByEmail) with
+  // "Looks fine" and "Follow up" buttons. Needs the bot token (chat:write, im:write, users:read.email). The buttons
+  // post to <web.public_url>/slack/actions, signed with the app's signing secret. Empty: no digest, no endpoint.
+  personal_review: object({
+    reviewers: list(string()),
+    signing_secret_env: envName("SLACK_SIGNING_SECRET"),
+  }),
   // The dashboard base URL for links in alerts (<url>/alerts). Empty = web.public_url; neither = no link.
   dashboard_url: optional(string()),
 });
@@ -488,6 +499,14 @@ for (const s of services) {
   });
 
   const web = webIssues(root.web, issues);
+  root.outputs.personal_review.reviewers = reviewerIssues(root.outputs, web, issues);
+  // A reviewer's slack_id gets card details in a DM: it must be one Slack user ("U1,U2" would open a group DM).
+  for (const [id, p] of Object.entries(root.people)) {
+    const own = [p.email, ...p.emails].filter((e): e is string => !!e).map(normalizeEmail);
+    if (p.slack_id && own.some((e) => root.outputs.personal_review.reviewers.includes(e)) && !SLACK_USER_ID.test(p.slack_id)) {
+      issues.push({ path: `people.${id}.slack_id`, message: "must be one Slack user id (U or W, then letters and digits), as this person is a personal_review reviewer" });
+    }
+  }
 
   if (issues.length) throw new ConfigError(issues);
   return {
@@ -535,6 +554,19 @@ function webIssues(w: Root["web"], issues: Issue[]): WebConfig {
   const emails = (l: string[]) => [...new Set(l.map(normalizeEmail))];
   if (w.review_database_url_env && !a) issues.push({ path: "web.review_database_url_env", message: "needs web.auth (a review is an admin's, signed in)" });
   return { public_url: publicUrl, auth: a ? { ...a, authorized_users: emails(a.authorized_users), authorized_admins: emails(a.authorized_admins) } : null, review_database_url_env: w.review_database_url_env ?? null };
+}
+
+/**
+ * The personal-charge reviewers, normalized (trimmed, lowercased, each once). Each must be an email; the digest needs
+ * the bot token; with a dashboard login, each must be one of its admins (they see what the admin-only parts show).
+ */
+function reviewerIssues(o: Root["outputs"], web: WebConfig, issues: Issue[]): string[] {
+  const reviewers = [...new Set(o.personal_review.reviewers.map(normalizeEmail))];
+  reviewers.forEach((e, i) => EMAIL.test(e) || issues.push({ path: `outputs.personal_review.reviewers[${i}]`, message: `must be an email address such as name@example.com; got "${e}"` }));
+  if (reviewers.length && !o.slack.bot_token_env) issues.push({ path: "outputs.slack.bot_token_env", message: "is required when outputs.personal_review.reviewers is set (the digest is a DM from the bot)" });
+  const admins = new Set(web.auth?.authorized_admins ?? []);
+  if (web.auth) reviewers.forEach((e, i) => admins.has(e) || issues.push({ path: `outputs.personal_review.reviewers[${i}]`, message: `"${e}" must also be in web.auth.authorized_admins` }));
+  return reviewers;
 }
 
 /** Issues for a connector's credential sets (see ConnectorDescription.credentialSets): one set named in full, none in part. */
@@ -586,6 +618,8 @@ export function requiredEnv(c: SpendConfig, env: Record<string, string | undefin
     if (c.outputs.heartbeat.url_env) out.push({ name: c.outputs.heartbeat.url_env, path: "outputs.heartbeat.url_env", required: true });
     // Optional: without it the digest is posted as text.
     if (c.outputs.digest.chart && c.outputs.slack.bot_token_env) out.push({ name: c.outputs.slack.bot_token_env, path: "outputs.slack.bot_token_env", required: false });
+    // Optional for the run: without it the reviewers' digest is not sent, and the run says so (flag_digest_failed).
+    else if (c.outputs.personal_review.reviewers.length && c.outputs.slack.bot_token_env) out.push({ name: c.outputs.slack.bot_token_env, path: "outputs.slack.bot_token_env", required: false });
   }
   return out;
 }

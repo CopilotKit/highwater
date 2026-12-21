@@ -874,7 +874,7 @@ function reconcileCard(m: ServiceV2, k: ViewClock, b: Bridge | null): Html {
 <p class="${b.ties ? "ok" : "warn"}">${b.ties ? html`<b>Ties to your figure</b> to the cent.` : html`<b>${usd(b.lines[b.lines.length - 1].amount)} unexplained.</b> No line above accounts for it: a charge highwater does not see, a different period or basis on the books, or something not counted here.`}</p>
 <details class="tv"><summary>By usage month (${b.months.length})</summary><table><tr><th>Month</th><th class="n">Usage</th><th class="n">Charged in the period</th><th>How it enters</th></tr>${b.months.map(
         (x) =>
-          html`<tr><td>${monthYear(x.month)}</td><td class="n">${usd(x.usage)}</td><td class="n">${x.kind === "cash" ? "—" : usd(x.paid)}</td><td><small>${x.kind === "billed" ? `billed ${x.paidDays.map(fmtDay).join(", ")}` : x.kind === "after" ? "billed after the period" : x.kind === "none" ? "no charge found" : "counted from its charges"}</small></td></tr>`,
+          html`<tr><td>${monthYear(x.month)}</td><td class="n">${usd(x.usage)}</td><td class="n">${x.kind === "cash" ? "—" : usd(x.paid)}</td><td><small>${x.kind === "billed" ? `billed ${x.paidDays.map(fmtDay).join(", ")}` : x.kind === "after" ? (x.paidAfter.length ? `paid after the period (${x.paidAfter.map(fmtDay).join(", ")})` : "billed after the period (not charged yet)") : x.kind === "none" ? "no charge found" : "counted from its charges"}</small></td></tr>`,
       )}</table></details>`
     : asked
       ? html`<p class="empty">Enter an amount (like 9870.79) and a from and to month (from not after to).</p>`

@@ -306,4 +306,14 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
     const total = book.sheets[0].find((r) => r[0]?.v === "Total") ?? [];
     assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2000, 12000, 1000, 11000], "usage, charged, to accrue, prepaid / credits");
   });
+
+  it("E3: in the reconcile, a month paid after the period (inside its payment window) is timing, not 'no charge found'", async () => {
+    const p = await page(FINANCE, "/service?id=late&month=2026-11&rec_from=2026-09&rec_to=2026-11&rec_amount=0");
+    const line = (k: string) => new RegExp(`data-line="${k}" data-amount="([^"]+)"`).exec(p.body)?.[1];
+    assert.equal(line("no-charge"), undefined, "October was paid (Dec 2), not uncharged");
+    assert.equal(line("not-yet-charged"), "-2000.00", "October (paid Dec 2) and November (not paid yet): both billed after Nov 30");
+    assert.match(p.body, /Oct 2026 paid Dec 2/);
+    assert.equal(line("cash"), "0.00");
+    assert.equal(line("unexplained"), "0.00");
+  });
 });

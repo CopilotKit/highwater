@@ -267,6 +267,8 @@ export interface BridgeMonth {
   usage: number;
   paid: number;
   paidDays: string[];
+  /** The days of the charges that pay it posted after the period (as of today). */
+  paidAfter: string[];
   /** How the month enters the bridge. */
   kind: "billed" | "after" | "none" | "cash";
 }
@@ -310,7 +312,7 @@ export function reconcile(c: Ctx, id: string, from: string, to: string, external
   const facts = c.read.facts;
   const p = paidOf(c.config, svc, facts);
   const months: BridgeMonth[] = [];
-  for (let m = monthStart(from); m <= to; m = addMonths(m, 1)) months.push({ month: m, usage: usageOf(facts, svc, m, monthEnd(m)), paid: 0, paidDays: [], kind: p.cash ? "cash" : "none" });
+  for (let m = monthStart(from); m <= to; m = addMonths(m, 1)) months.push({ month: m, usage: usageOf(facts, svc, m, monthEnd(m)), paid: 0, paidDays: [], paidAfter: [], kind: p.cash ? "cash" : "none" });
   const usage = sum(months.map((m) => m.usage));
   const excluded = svc.primaryConnector && !p.cash ? sum(facts.filter((f) => f.service === id && f.connector === excludedSource(svc.primaryConnector!) && f.day >= from && f.day <= to).map((f) => f.net)) : 0;
   const lines: BridgeLine[] = [{ key: "usage", label: "highwater usage (accrued)", amount: usage, detail: `${svc.name}, ${monthWord(from)} to ${monthWord(to)}, counted on the day it happened` }];
@@ -331,13 +333,19 @@ export function reconcile(c: Ctx, id: string, from: string, to: string, external
       } else if (pm && pm < from) earlier.push([day, amount]);
       else unmapped.push([day, amount]);
     }
-    for (const m of months) m.kind = m.paidDays.length ? "billed" : billWindow(m.month, p.dueDays).from > to ? "after" : "none";
+    // A month with no charge in the period is timing when its charge posted after the period (matched, as of today) or
+    // can still post after it (its payment window runs past the period's end); only otherwise is no charge found.
+    for (const m of months) {
+      m.paidAfter = (matched.byMonth.get(m.month) ?? []).filter((q) => q.day > to).map((q) => q.day);
+      m.kind = m.paidDays.length ? "billed" : m.paidAfter.length || billWindow(m.month, p.dueDays).to > to ? "after" : "none";
+    }
     const after = months.filter((m) => m.kind === "after" && m.usage !== 0);
     const none = months.filter((m) => m.kind === "none" && m.usage !== 0);
     const billed = months.filter((m) => m.kind === "billed");
     const list = (xs: string[]) => xs.join(", ");
     const charges = (xs: [string, number][]) => list(xs.map(([d, a]) => `${fmtDay(d)} ${a.toFixed(2)}`));
-    if (after.length) lines.push({ key: "not-yet-charged", label: "Timing: usage billed after the period", amount: -sum(after.map((m) => m.usage)), detail: `${list(after.map((m) => monthWord(m.month)))} usage: its charge posts after ${fmtDay(to)}` });
+    const afterWord = (m: BridgeMonth) => `${monthWord(m.month)} ${m.paidAfter.length ? `paid ${m.paidAfter.map(fmtDay).join(", ")}` : "not charged yet"}`;
+    if (after.length) lines.push({ key: "not-yet-charged", label: "Timing: usage billed after the period", amount: -sum(after.map((m) => m.usage)), detail: `${list(after.map(afterWord))}: charged, or still to be charged, after ${fmtDay(to)}` });
     if (earlier.length) lines.push({ key: "earlier-usage", label: "Timing: charges in the period for earlier usage", amount: sum(earlier.map((x) => x[1])), detail: `${charges(earlier)}: each pays the month before it posted` });
     if (billed.length) {
       const est = p.basis === "estimate";

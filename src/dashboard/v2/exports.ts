@@ -241,7 +241,7 @@ function bridgeTable(b: Bridge): ExportTable {
       ...(b.excluded ? [{ line: "Memo: usage an exclusion rule kept out (in neither number)", amount: b.excluded, detail: "" }] : []),
       { line: "", amount: null, detail: "" },
       { line: "By usage month", amount: null, detail: "usage; charges that pay it, posted in the period" },
-      ...b.months.map((x) => ({ line: `${monthName(x.month)} ${x.month.slice(0, 4)}`, amount: x.usage, detail: `${KIND[x.kind]}${x.paidDays.length ? `: ${x.paid.toFixed(2)} on ${x.paidDays.map(fmtDay).join(", ")}` : ""}` })),
+      ...b.months.map((x) => ({ line: `${monthName(x.month)} ${x.month.slice(0, 4)}`, amount: x.usage, detail: `${KIND[x.kind]}${x.paidDays.length ? `: ${x.paid.toFixed(2)} on ${x.paidDays.map(fmtDay).join(", ")}` : ""}${x.paidAfter.length ? `: paid ${x.paidAfter.map(fmtDay).join(", ")}` : ""}` })),
     ],
   };
 }

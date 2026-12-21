@@ -121,7 +121,9 @@ describe("cardholders", () => {
     const ok = await run(200);
     assert.equal(ok.out.held[0].cardholder, "Ada Lovelace");
     assert.ok(ok.logs.some((l) => l.event === "brex_users_read" && l.users === 2));
-    assert.deepEqual(ok.logs.find((l) => l.event === "brex_classified")?.personal, { "Ada Lovelace": 1 });
+    // A count only: the log never names the cardholder.
+    assert.equal(ok.logs.find((l) => l.event === "brex_classified")?.personal, 1);
+    assert.ok(!JSON.stringify(ok.logs).includes("Ada Lovelace"), "a log line names the cardholder");
     const denied = await run(403);
     assert.equal(denied.out.held[0].cardholder, null, "no users scope: the Design card's holder is unknown");
     assert.ok(denied.logs.some((l) => l.event === "brex_users_unreadable" && l.status === 403));

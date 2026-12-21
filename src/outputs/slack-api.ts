@@ -67,7 +67,8 @@ export class SlackApi {
    */
   async openDm(userId: string): Promise<string> {
     if (!SLACK_USER_ID.test(userId)) throw new SlackCallError("conversations.open", "refused: not one Slack user id");
-    const out = await this.call("conversations.open", { users: userId });
+    // return_im: without it Slack answers only the channel id, with no is_im to check.
+    const out = await this.call("conversations.open", { users: userId, return_im: true });
     const channel = out.channel as { id?: unknown; is_im?: unknown } | undefined;
     if (typeof channel?.id !== "string") throw new SlackCallError("conversations.open", "no channel id");
     if (channel.is_im !== true || !/^D[A-Z0-9]+$/.test(channel.id)) throw new SlackCallError("conversations.open", "refused: not a one-to-one DM");

@@ -289,7 +289,8 @@ describe("reviewed charges (one transaction's answer, by its card vendor id)", (
       ],
     );
     assert.deepEqual(counts.reviewed, { business: 1 });
-    assert.deepEqual(counts.personal, { "Alex Example": 1 });
+    // A count only: the log line (`brex_classified`) never names the cardholder.
+    assert.equal(counts.personal, 1);
   });
 
   it("a personal verdict flags a charge no rule would; a business verdict needs a category", () => {

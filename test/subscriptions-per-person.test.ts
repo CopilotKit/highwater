@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
 import { connectorFor, connectorTypes } from "../src/connectors/registry.ts";
+import { cardPeopleSection } from "../src/dashboard/v2/card-people.ts";
 import { connect, migrate, type Db } from "../src/db.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
 import { collectOnce } from "../src/spend/run.ts";
@@ -111,6 +112,22 @@ const section = (body: string, id: string): string | null => {
   return body.slice(at, next < 0 ? undefined : next);
 };
 
+describe("By person keeps a holder's cards apart by the card, not by how it is shown", () => {
+  const row = (cardId: string | null, card: string | null, total: number) => ({ cardholder: "Alice Example", cardId, card, cardLast4: null, item: "Seats", charges: 1, total });
+  it("two cards with the same name and no last four are two rows", () => {
+    const s = cardPeopleSection([row("c_1", "Team card", 100), row("c_2", "Team card", 50)]);
+    assert.deepEqual(s.people[0].cards.map((c) => c.total), [100, 50]);
+  });
+  it("two unnamed cards with no last four are two rows", () => {
+    const s = cardPeopleSection([row("c_1", null, 30), row("c_2", null, 20)]);
+    assert.deepEqual(s.people[0].cards.map((c) => c.total), [30, 20]);
+  });
+  it("one card's line items stay under one row", () => {
+    const s = cardPeopleSection([row("c_1", "Team card", 30), { ...row("c_1", "Team card", 20), item: "Extra usage" }]);
+    assert.deepEqual(s.people[0].cards.map((c) => [c.total, c.items.length]), [[50, 2]]);
+  });
+});
+
 describe("every card ledger rebuilds its stored card charges once for the By person card", () => {
   it("each card connector type (Brex, Ramp, Mercury, Plaid) has a derive version past the one before card_charge.item, so no manual rederive is needed", () => {
     // The versions each type had before migration 011 (none: a type with no deriveVersion had never rebuilt).
@@ -137,13 +154,15 @@ describe("card charges stored before the line item was recorded get it from the 
     await run("2026-12-21T18:00:00Z");
     // As the previous derive version stored them: no item on any row, and this version's rebuild not run yet. The second
     // read re-reads only its last days, so the older rows get their item from the rebuild alone.
-    await db.query("update card_charge set item = null");
+    await db.query("update card_charge set item = null, card_id = null");
     await db.query("delete from marker where name like 'derive-version#brex#%'");
     await run("2026-12-21T20:00:00Z");
     const r = await db.query<{ external_id: string; item: string | null }>("select external_id, item from card_charge where connector = 'brex' order by external_id");
     assert.ok(r.rows.length > 0);
     assert.deepEqual(r.rows.filter((x) => x.item == null).map((x) => x.external_id), [], "every stored row has its item again");
     assert.equal(r.rows.find((x) => x.external_id === "old1")?.item, "Max plan", "a November charge, which only the rebuild re-derives");
+    const ids = await db.query<{ external_id: string; card_id: string | null }>("select external_id, card_id from card_charge where external_id = 'old1'");
+    assert.equal(ids.rows[0]?.card_id, "c_alice", "and the ledger's card id, which keeps same-named cards apart");
   });
 });
 

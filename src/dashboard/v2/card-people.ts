@@ -11,13 +11,15 @@ import type { CardPersonRow } from "../../db.ts";
  */
 
 export interface CardItem {
-  /** The line item, or null when the charge predates the item column (migration 011) until the next read. */
+  /** The line item, or null when the charge predates the item column (migration 011) until its connector's rebuild. */
   item: string | null;
   charges: number;
   total: number;
 }
 
 export interface PersonCard {
+  /** What keeps the card apart from the holder's others: the ledger's card id (never shown), else its label. */
+  key: string;
   /** How the card is shown: its name and last four ("Team card ••4242"), or what of them is known. */
   label: string;
   charges: number;
@@ -57,9 +59,12 @@ export function cardPeopleSection(rows: CardPersonRow[]): CardPeopleSection {
     const holder = r.cardholder || "unknown";
     const p = people.get(holder) ?? { holder, known: !!r.cardholder, charges: 0, total: 0, cards: [] };
     const label = cardLabel(r.card, r.cardLast4);
-    let c = p.cards.find((x) => x.label === label);
+    // Keyed by the ledger's card id: two cards with the same name and no last four are two rows. A row stored before the
+    // id was recorded (until its connector's rebuild) falls back to the label.
+    const key = r.cardId ? `id:${r.cardId}` : `label:${label}`;
+    let c = p.cards.find((x) => x.key === key);
     if (!c) {
-      c = { label, charges: 0, total: 0, items: [] };
+      c = { key, label, charges: 0, total: 0, items: [] };
       p.cards.push(c);
     }
     c.items.push({ item: r.item, charges: r.charges, total: r.total });

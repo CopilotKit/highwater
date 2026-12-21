@@ -296,6 +296,8 @@ export interface CardChargeInput {
   cardholder: string | null;
   /** The line item the charge landed on (the plan or product, else the cleaned descriptor), as in its fact's path. */
   item?: string | null;
+  /** The ledger's own id of the card (not shown): two cards with the same name stay apart. */
+  cardId?: string | null;
 }
 
 /**

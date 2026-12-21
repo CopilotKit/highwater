@@ -168,7 +168,7 @@ Audit this first: it is the one way into the dashboard without `web.auth`. Code:
 
 ### Admin-only data
 
-- Admin-only parts: the Excluded row, the personal-looking charges (overview and `/personal`), the per-person Claude Code column, and the card columns on `/alerts`. Each carries an `[admin]` tag (`src/dashboard/v2/html.ts` `adminTag`, `CHANGELOG.md` 0.9.0).
+- Admin-only parts: the Excluded row, the personal-looking charges (overview and `/personal`), the per-person Claude Code column, the By person card on a card-paid service's page (cardholder, card and line item, from `card_charge`; read for admins only, `src/dashboard/v2/card-people.ts`), and the card columns on `/alerts`. Each carries an `[admin]` tag (`src/dashboard/v2/html.ts` `adminTag`, `CHANGELOG.md` 0.9.0).
 - A non-admin never gets the admin-only data. The parts are left out, except the card columns on `/alerts`, which show "shown to admins" in place of the card (`src/dashboard/v2/views.ts`).
 - An admin-only route (`/personal`) answers a non-admin 404, the same as an unknown path. `adminOnly` and `mayOpen` are in `src/dashboard/serve.ts`, `/personal` is marked in `src/dashboard/v2/index.ts`, and `src/web.ts` enforces it. The review endpoint answers a non-admin 404 too (`src/dashboard/review.ts`). Tests: `test/admin-group.test.ts`.
 

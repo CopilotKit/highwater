@@ -2,6 +2,11 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **Card-paid subscriptions, by person.** The page of every service whose spend source is a card ledger now shows admins a "By person" card: each cardholder (from the ledger: `card_owners`, else the person the card is issued to; no list to keep), the cards they pay the service with, and the line items on each card. Two workspaces of one vendor paid on two cards are two rows, and a plan and its extra usage stay apart where the `items` rules name them. A service with the vendor's own per-person data (the claude-code connector's `billed` service) keeps that data and gets no cardholder card. Admins only: a member's request never reads a name, and no name goes to Slack, Notion, the digest or a log line (`web_card_people` logs counts and totals).
+  - `card_charge` keeps each charge's line item (migration 011). Brex `deriveVersion` 3 rebuilds the stored history once, so older charges get theirs; Ramp, Mercury and Plaid fill it on their next read.
+
 ## 0.11.11 (2026-12-18)
 
 - **Railway: a project-span that fails is split, so only the part that keeps failing is a gap.** Railway answers some project usage queries with "Problem processing request" (an HTTP 200 GraphQL error). Before, the project's whole month or billing period was one gap: its per-project, per-service and per-environment detail was missing for the period (the dollars stayed right), and each retry read the whole period for every project again, using the read's 4-minute budget.

@@ -1,7 +1,7 @@
 import { PERSONAL_REASON } from "../connectors/spend-source/classify.ts";
 import { CASH_BASES } from "../connectors/types.ts";
 import { EXCLUDED_SUFFIX } from "../spend/exclusions.ts";
-import { countReviewedCharges, lastRuns, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
+import { countReviewedCharges, lastRuns, loadCardPeople, type CardPersonRow, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
 import { loadRecentAlerts } from "../spend/alert-store.ts";
 import type { AlertRow } from "../spend/alerts.ts";
 
@@ -104,4 +104,12 @@ export function readReviewedCount(db: Db, businessIds: string[], configured: str
  */
 export function readReported(db: Db, connector: string, fromDay: string, toDay: string, byPerson: boolean): Promise<ReportedRow[]> {
   return loadReported(db, connector, fromDay, toDay, byPerson);
+}
+
+/**
+ * A card-paid service's charges posted in [fromDay, toDay] by cardholder, card and line item: the drill-down's By person
+ * card. Admins only: the caller reads it for an admin and for no one else, so a member's request never reads a name.
+ */
+export function readCardPeople(db: Db, service: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
+  return loadCardPeople(db, service, fromDay, toDay);
 }

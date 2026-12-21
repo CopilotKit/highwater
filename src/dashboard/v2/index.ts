@@ -6,14 +6,15 @@ import { sourceFreshness } from "../../freshness.ts";
 import { addDays, DAY_MS, isoDay } from "../../time.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
-import { readAlerts, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
+import { readAlerts, readCardPeople, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
 import { adminOnly, assetServer, pageServer, type Page, type Rendered } from "../serve.ts";
+import { cardPeopleSection } from "./card-people.ts";
 import { billedFor, claudeCodeSection } from "./claude-code.ts";
 import { CLIENT_JS, CLIENT_SRC } from "./client.ts";
 import { dayRange } from "./html.ts";
 import { pageV2, type NavV2 } from "./html.ts";
 import { adminOverview, alertsV2, biggestService, context, contributorsV2, minDay, monthLast, monthParam, overviewV2, parseMonth, parseView, personalByHolder, REFUND_WINDOW_DAYS, serviceV2, v2WindowStart, type AdminReads, type AlertTab, type Ctx, type SpendChart } from "./model.ts";
-import { alertsV2View, claudeCodeView, contributorsV2View, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
+import { alertsV2View, cardPeopleView, claudeCodeView, contributorsV2View, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
 
 export interface V2Options {
   config: SpendConfig;
@@ -115,6 +116,24 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     return { body: claudeCodeView(s, dayRange(period.from, period.to), admin), rows: usage.length };
   };
   /**
+   * Services with the vendor's own per-person data (today the claude-code connector's billed service): their page shows
+   * that data, and the cardholders of the card paying the plan would only repeat the plan's card, so they get no By
+   * person card. Every other service whose spend source is a card connector gets one, for admins.
+   */
+  const vendorPerPerson = new Set(claudeTeam ? [claudeTeam.service] : []);
+  const cardPaid = (primary: string | null) => config.connectors.find((k) => k.id === primary)?.connector.describe.costType === "card";
+  /**
+   * The By person card of a card-paid service: read for an admin only (a member's request never reads a name). Logged as
+   * `web_card_people` with counts and totals only, never a name or a card.
+   */
+  const readCardPeopleCard = async (c: Ctx, service: { id: string; name: string }): Promise<{ body: Html; rows: number }> => {
+    const { period } = c;
+    const rows = await readCardPeople(db, service.id, period.from, period.to);
+    const s = cardPeopleSection(rows);
+    log({ event: "web_card_people", service: service.id, from: period.from, to: period.to, people: s.people.length, unknown_holders: s.people.filter((p) => !p.known).length, cards: s.people.reduce((n, p) => n + p.cards.length, 0), charges: s.charges, total: Math.round(s.total * 100) / 100, items_not_recorded: rows.filter((r) => r.item == null).length });
+    return { body: cardPeopleView(s, service.name, dayRange(period.from, period.to)), rows: rows.length };
+  };
+  /**
    * What a page's spend chart drew: basis, grain, the y-axis floor both bases share, each series and its color, and under
    * cash who is paid later (with what is not charged yet) and who has no payment data. Logged as `web_chart`.
    */
@@ -160,7 +179,8 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       if (m.chart) logChart("/service", m.chart);
       const body = serviceV2View(m, { now, timeZone, url });
       const cc = claudeTeam && m.service.id === claudeTeam.service ? await readClaudeCode(c, viewer.admin) : null;
-      return { status: 200, title: m.service.name, nav: "service", body: cc ? html`${body}${cc.body}` : body, rows: rows + (cc?.rows ?? 0) };
+      const people = viewer.admin && !vendorPerPerson.has(m.service.id) && cardPaid(m.service.primaryConnector) ? await readCardPeopleCard(c, m.service) : null;
+      return { status: 200, title: m.service.name, nav: "service", body: html`${body}${people?.body ?? ""}${cc?.body ?? ""}`, rows: rows + (cc?.rows ?? 0) + (people?.rows ?? 0) };
     }),
 
     "/contributors": serve("/contributors", async (url, now) => {

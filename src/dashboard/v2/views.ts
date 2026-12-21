@@ -6,6 +6,7 @@ import { Level, type LevelValue } from "../../types.ts";
 import { html, type Html, type Part } from "../html.ts";
 import { weekStart } from "../model.ts";
 import { adminTag, change, COLORS, columnChart, compactUsd, dayRange, delta, fmtWhen, inlineBar, legend, LEVEL_WORDS, markOf, meter, money, monthTick, notYet, pct, seg, SERIES_COLORS, spark, st, stackedChart, type Column } from "./html.ts";
+import type { CardPeopleSection } from "./card-people.ts";
 import type { ClaudeCodeSection, ModelUsage } from "./claude-code.ts";
 import { byValue, changeOf, costSorts, list, type ListSpec, type SortOption } from "../table.ts";
 import { BASES, CAP, cap, defaultGrain, GRAINS, jointGap, kindMany, kindOne, monthFirst, monthName, monthParam, spanMonths, windowName, type AlertsV2, type Basis, type Bucket, type Grain, type MonthCell, type SpendChart, type View, SPANS, type BudgetLine, type Calendar, type ChildLine, type ContributorsV2, type LineItem, type Mover, type OverviewV2, type AdminOverview, type Period, type PersonalGroup, type RootLine, type ServiceLineV2, type ServicePeriod, type ServiceV2, type SourceSplit } from "./model.ts";
@@ -739,6 +740,30 @@ ${tile("Sources reporting on time", `${t.sourcesOk} of ${t.sourcesAll}`, `${t.st
 <div class="card" id="unseen"><h2>Paying an account we can't see</h2><p class="sub">Card charges to a vendor whose account highwater reads, that match no payment in that account: the card is funding another account of that vendor. One alert per vendor and card. Get access to that account, or move it onto a card we manage.</p>${unseen}</div>
 <div class="card"><h2>Payments failing, declined or past due</h2><p class="sub">Read from vendor billing emails and card transactions. A failed or past-due payment is critical the moment it is seen. A card decline shows the amount the merchant tried to charge: critical when it is large or the same merchant and card keep declining (checks.payment), a warning otherwise.</p>${payments}</div>
 <div class="card"><h2>Vendor cards against their monthly limits</h2><p class="sub">Spend this cycle against each card's limit. Comparing the vendor's estimate of the next bill to the limit before it is charged is ${notYet("")}</p>${cards}</div>`;
+}
+
+// ---- a card-paid service's page: by person → card → line item (admins only) ----
+
+/**
+ * The By person card of a card-paid service (index.ts reads it for an admin only): each cardholder, the cards they pay
+ * the service with, and the line items on each card. Every row is tagged admin-only.
+ */
+export function cardPeopleView(s: CardPeopleSection, service: string, range: string): Html {
+  const share = (n: number) => (s.total > 0 ? n / s.total : 0);
+  const rows = s.people.map(
+    (p) =>
+      html`<tr class="pgrp" data-holder="${p.holder}" data-holder-total="${p.total.toFixed(2)}"><td class="k"><b>${p.known ? p.holder : "Unknown holder"}</b></td><td class="n"><b>${money(p.total)}</b></td><td>${inlineBar(share(p.total))}</td><td class="n">${p.charges}</td></tr>${p.cards.map(
+        (c) =>
+          html`<tr class="child" data-card="${c.label}" data-total="${c.total.toFixed(2)}"><td>${c.label}</td><td class="n">${money(c.total)}</td><td>${inlineBar(share(c.total), COLORS.light)}</td><td class="n">${c.charges}</td></tr>${c.items.map(
+            (i) =>
+              html`<tr class="child" data-item="${i.item ?? ""}" data-total="${i.total.toFixed(2)}"><td class="muted" style="padding-left:46px">${i.item ?? "(line item not recorded yet)"}</td><td class="n muted">${money(i.total)}</td><td></td><td class="n muted">${i.charges}</td></tr>`,
+          )}`,
+      )}`,
+  );
+  return html`<div class="card" id="people"><h2>${service} by person → card → line item, ${range}</h2>
+<p class="sub">Who pays for ${service}, from the card ledger: each card's holder (the card's configured owner, else the person it is issued to), the cards they pay it with, and the line items on each card, so a plan and its extra usage stay apart. Purchases only: refunds are not netted here.</p>
+${s.people.length ? html`<div class="scroll"><table><tr><th>Person / card / line item${adminTag}</th><th class="n">Charged</th><th></th><th class="n">Charges</th></tr>${rows}</table></div>` : html`<p class="empty">No card charge for ${service} was posted ${range}.</p>`}
+</div>`;
 }
 
 // ---- the Claude Team service page: Claude Code by person → model ----

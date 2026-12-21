@@ -77,7 +77,7 @@ Use one login per role, so each service can do only what it needs:
 
 `outputs.personal_review.reviewers` lists finance reviewers by email. Each morning (at `outputs.digest.time`, on the first collect after it) the bot sends each of them a private Slack DM with the personal-looking card charges no reviewer has decided on yet, each with a **Looks fine** and a **Follow up** button. It is sent only on a day with a charge it has not listed before. Names, cards and merchants go to these DMs only: never to a channel, Notion or the log.
 
-A reviewer's Slack user is `people.<id>.slack_id` when a person in the config lists that email, else Slack's `users.lookupByEmail`. With `web.auth`, each reviewer must also be in `web.auth.authorized_admins`.
+A reviewer's Slack user is `people.<id>.slack_id` when a person in the config lists that email, else Slack's `users.lookupByEmail`. That `slack_id` must be one Slack user id (U or W, then letters and digits), and the DM must be one-to-one: anything else Slack opens is refused and logged. With `web.auth`, each reviewer must also be in `web.auth.authorized_admins`.
 
 The Slack app needs:
 
@@ -86,7 +86,7 @@ The Slack app needs:
 - The app's signing secret on the web service, in the env var `outputs.personal_review.signing_secret_env` names (default `SLACK_SIGNING_SECRET`). A request without a valid signature, or more than five minutes old, is answered 401.
 - The review login (`web.review_database_url_env`, above) with its `flag_review` grant: a decision is stored through it.
 
-A decision is stored in `flag_review` and the charge is not listed again. **Follow up** also replies, in the DM, with a message to copy and send to the cardholder. Neither changes how the charge is counted: **Mark as company** on the dashboard does that.
+Slack gets its answer to a click at once; the decision is made after, and a reply that fails after the decision is stored is logged. A decision is stored in `flag_review` and the charge is not listed again. **Follow up** also replies, in the DM, with a message to copy and send to the cardholder. Neither changes how the charge is counted: **Mark as company** on the dashboard does that.
 
 
 The web service runs `node dist/schema-check.mjs` before it starts: it waits until the collector has applied every migration in the image.

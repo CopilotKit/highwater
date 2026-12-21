@@ -50,8 +50,11 @@ export interface Export {
   tables: ExportTable[];
 }
 
-/** A column key or label that names a person or a card: never in a non-admin's export. */
-export const PRIVATE_FIELD = /holder|person|people|owner|e-?mail|card|last ?4|digits/i;
+/**
+ * The column keys (field identities) that hold a person or a card: never in a non-admin's export. Matched on the key,
+ * never the label: a label can be a service's or month's name ("Card fees", "Email"), which is not personal data.
+ */
+export const PRIVATE_KEY = /^(holder|cardholder|card|card_?id|card_?name|card_?last_?4|last_?4|digits|person|people|owner|email|e_mail|user|member)$/i;
 /** A cell that shows card digits ("••4242"), whatever column it is in. */
 const CARD_DIGITS = /••\s?\d{4}/;
 /** What a non-admin's export shows for a card's name. */
@@ -80,7 +83,7 @@ export function forViewer(e: Export, admin: boolean): Export {
 export function assertPublic(e: Export): void {
   for (const t of e.tables) {
     if (t.admin) throw new Error(`export_private_field: table "${t.name}" is admin only`);
-    for (const c of t.columns) if (c.admin || PRIVATE_FIELD.test(c.key) || PRIVATE_FIELD.test(c.label)) throw new Error(`export_private_field: column "${c.key}" of "${t.name}"`);
+    for (const c of t.columns) if (c.admin || PRIVATE_KEY.test(c.key)) throw new Error(`export_private_field: column "${c.key}" of "${t.name}"`);
     for (const r of [...t.rows, ...(t.total ? [t.total] : [])]) {
       if (r._card) throw new Error(`export_private_field: a card's name in "${t.name}"`);
       for (const v of Object.values(r)) if (typeof v === "string" && CARD_DIGITS.test(v)) throw new Error(`export_private_field: card digits in "${t.name}"`);

@@ -304,7 +304,7 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
     assert.match(p.body, /To accrue at Nov 30, 2026: \$1,000\.00/);
     const book = readXlsx((await get(FINANCE, "/export/month-end?close=2026-11")).bytes);
     const total = book.sheets[0].find((r) => r[0]?.v === "Total") ?? [];
-    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2000, 12000, 1000, 11000], "usage, charged, to accrue, prepaid / credits");
+    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2050, 12050, 1000, 11000], "usage, charged, to accrue, prepaid / credits (Card fees adds 50.00 of card charges)");
   });
 
   it("E3: in the reconcile, a month paid after the period (inside its payment window) is timing, not 'no charge found'", async () => {
@@ -336,5 +336,14 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
     assert.ok(!early.body.includes('data-line="yours"'));
     const long = await page(FINANCE, "/service?id=late&month=2026-11&rec_from=2023-01&rec_to=2026-11&rec_amount=0");
     assert.match(/data-rec-error="([^"]*)"/.exec(long.body)?.[1] ?? "", /36 months/);
+  });
+
+  it("E5: a service named like a private field (Card fees) does not break a non-admin's overview export", async () => {
+    for (const q of ["month=2026-11", "month=2026-11&basis=cash&span=3"]) {
+      const x = await get(FINANCE, `/export/overview?${q}`);
+      assert.equal(x.status, 200, q);
+      const book = readXlsx(x.bytes);
+      assert.ok(texts(book.sheets.flat()).includes("Card fees"), `${q}: the service is in the export by its name`);
+    }
   });
 });

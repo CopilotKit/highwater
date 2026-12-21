@@ -17,6 +17,7 @@ connectors:
 services:
   late: { name: Late Co, category: ci, primary_connector: depot }
   annual: { name: Annual Co, category: ci, primary_connector: depot }
+  card-fees: { name: Card fees, category: dev-tools, cost_type: card, primary_connector: brex }
 `;
 
 export const edgeConfig = (): SpendConfig => parseConfig(EDGE_YAML);
@@ -49,16 +50,33 @@ const charge = (service: string, date: string, item: string, net: number): FactI
   unit: null,
 });
 
+/** A card charge booked to the card alone (no line item): the card is the service's contributor, its name admin only in an export. */
+const cardOnly = (service: string, date: string, net: number): FactInput => ({
+  service,
+  date,
+  kind: "usage",
+  basis: "charge",
+  path: [{ kind: "card", id: "card-ops", name: "Ops card" }],
+  list: net,
+  discount: 0,
+  net,
+  currency: "USD",
+  quantity: null,
+  unit: null,
+});
+
 /**
  * Late Co: Oct 1,000.00 and Nov 1,000.00 of usage. October's bill is paid late, on Dec 2 (inside both October's and
  * November's payment windows); November's is not paid yet. So November is unbilled, October is paid.
  * Annual Co: Nov 1,000.00 of usage, and a 12,000.00 annual prepayment charged Dec 5: November is 11,000.00 prepaid, a
  * credit that must not net against anything else's accrual.
+ * Card fees (card-paid): a service whose NAME reads like a card field, paid on a card booked with no line item, so the
+ * card ("Ops card") is its contributor.
  */
 export async function seedEdge(db: Db, config: SpendConfig): Promise<void> {
   await syncRegistry(db, config);
   await upsertFacts(db, "depot", "metered", [usage("late", "2026-10-15", 1000), usage("late", "2026-11-15", 1000), usage("annual", "2026-11-15", 1000)], 2, ME_TODAY);
-  await upsertFacts(db, "brex", "card", [charge("late", "2026-12-02", "LATE CO", 1000), charge("annual", "2026-12-05", "ANNUAL CO", 12000)], 2, ME_TODAY);
+  await upsertFacts(db, "brex", "card", [charge("late", "2026-12-02", "LATE CO", 1000), charge("annual", "2026-12-05", "ANNUAL CO", 12000), cardOnly("card-fees", "2026-11-03", 50), cardOnly("card-fees", "2026-10-03", 50)], 2, ME_TODAY);
   const run = async (connector: string) => finishRun(db, await startRun(db, connector, new Date(ME_NOW.getTime() - 3_600_000)), true, 10, 0, ME_TODAY, null);
   for (const c of ["depot", "brex"]) await run(c);
 }

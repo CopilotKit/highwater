@@ -15,6 +15,7 @@ import type { BrexTransaction } from "../src/connectors/brex/index.ts";
 import { toLedgerFacts, type CardInfo, type LedgerCharge } from "../src/connectors/spend-source/index.ts";
 import { connect, migrate, type Db } from "../src/db.ts";
 import { localToday } from "../src/local-day.ts";
+import { SlackApi } from "../src/outputs/slack-api.ts";
 import { makeOutputs } from "../src/outputs/sinks.ts";
 import { flagDigestMessages, followUpDraft, SLACK_ACTIONS_PATH, slackActionsEndpoint, verifySlackSignature, type FlagItem } from "../src/personal-review.ts";
 import { collectOnce } from "../src/spend/run.ts";
@@ -102,7 +103,7 @@ function fakeSlack() {
     const u = new URL(url);
     if (u.hostname === "hooks.slack.com") return ok({});
     if (u.pathname === "/api/users.lookupByEmail") return new URLSearchParams(body).get("email") === REVIEWER ? ok({ ok: true, user: { id: REVIEWER_ID } }) : ok({ ok: false, error: "users_not_found" });
-    if (u.pathname === "/api/conversations.open") return ok({ ok: true, channel: { id: DM } });
+    if (u.pathname === "/api/conversations.open") return ok({ ok: true, channel: { id: DM, is_im: true } });
     if (u.pathname === "/api/chat.postMessage") return ok({ ok: true, ts: "1.1" });
     return { ok: false, status: 404, json: async () => ({}) };
   };
@@ -275,6 +276,30 @@ web: { public_url: "https://spend.example.com" }
   });
 });
 
+describe("the reviewer's DM is one-to-one", () => {
+  /** A fake conversations.open that answers `channel`, recording the users it was asked for. */
+  const api = (channel: unknown) => {
+    const asked: string[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      asked.push(String(JSON.parse(String(init?.body ?? "{}")).users));
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel }), text: async () => "" };
+    };
+    return { asked, slack: new SlackApi("placeholder-bot-token", fetchImpl, () => {}, async () => {}) };
+  };
+
+  it("K1: a user id that is not one Slack user never reaches conversations.open", async () => {
+    const { asked, slack } = api({ id: DM, is_im: true });
+    await assert.rejects(slack.openDm("U00000001,U00000002"), /not one Slack user id/);
+    assert.deepEqual(asked, []);
+  });
+
+  it("K2: a channel Slack opens that is not a one-to-one IM is refused", async () => {
+    await assert.rejects(api({ id: "GGROUPDMXX", is_im: false, is_mpim: true }).slack.openDm(REVIEWER_ID), /not a one-to-one DM/);
+    await assert.rejects(api({ id: "CCHANNELXX" }).slack.openDm(REVIEWER_ID), /not a one-to-one DM/);
+    assert.equal(await api({ id: DM, is_im: true }).slack.openDm(REVIEWER_ID), DM);
+  });
+});
+
 describe("the reviewers in the config", () => {
   const base = `
 version: 1
@@ -292,5 +317,15 @@ web:
 `;
     assert.throws(() => parseConfig(withAuth), /authorized_admins/);
     assert.doesNotThrow(() => parseConfig(withAuth.replace("authorized_admins: [bea@example.com]", `authorized_admins: [bea@example.com, ${REVIEWER}]`)));
+  });
+
+  it("C2: a reviewer's people.slack_id must be one Slack user id", () => {
+    const withPerson = (id: string) => `${base.replace("slack: { channels: {} }", "slack: { bot_token_env: B, channels: {} }")}  personal_review: { reviewers: [${REVIEWER}] }
+people:
+  fin: { name: Finance, email: ${REVIEWER}, slack_id: "${id}" }
+`;
+    assert.throws(() => parseConfig(withPerson("U00000001,U00000002")), /slack_id/);
+    assert.throws(() => parseConfig(withPerson("CCHANNELXX")), /slack_id/);
+    assert.doesNotThrow(() => parseConfig(withPerson(REVIEWER_ID)));
   });
 });

@@ -1,3 +1,4 @@
+import { SLACK_USER_ID } from "../config/index.ts";
 import { SafeError } from "../errors.ts";
 import { ApiError, fetchWithRetry, sleep as realSleep } from "../http.ts";
 import type { FetchLike } from "../types.ts";
@@ -60,11 +61,16 @@ export class SlackApi {
     }
   }
 
-  /** The DM channel between the bot and one user (conversations.open). */
+  /**
+   * The one-to-one DM channel between the bot and one user (conversations.open). Refuses anything but a single user id
+   * (a comma list would open a group DM) and any channel Slack returns that is not a one-to-one IM (is_im, D...).
+   */
   async openDm(userId: string): Promise<string> {
+    if (!SLACK_USER_ID.test(userId)) throw new SlackCallError("conversations.open", "refused: not one Slack user id");
     const out = await this.call("conversations.open", { users: userId });
-    const channel = out.channel as { id?: unknown } | undefined;
+    const channel = out.channel as { id?: unknown; is_im?: unknown } | undefined;
     if (typeof channel?.id !== "string") throw new SlackCallError("conversations.open", "no channel id");
+    if (channel.is_im !== true || !/^D[A-Z0-9]+$/.test(channel.id)) throw new SlackCallError("conversations.open", "refused: not a one-to-one DM");
     return channel.id;
   }
 

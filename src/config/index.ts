@@ -88,6 +88,9 @@ const checksSchema = object({
   }),
 });
 
+/** One Slack user id: U or W, then 8 or more capitals and digits. No list, no channel. */
+export const SLACK_USER_ID = /^[UW][A-Z0-9]{8,}$/;
+
 const personSchema = object({
   name: string(),
   email: optional(string()),
@@ -497,6 +500,13 @@ for (const s of services) {
 
   const web = webIssues(root.web, issues);
   root.outputs.personal_review.reviewers = reviewerIssues(root.outputs, web, issues);
+  // A reviewer's slack_id gets card details in a DM: it must be one Slack user ("U1,U2" would open a group DM).
+  for (const [id, p] of Object.entries(root.people)) {
+    const own = [p.email, ...p.emails].filter((e): e is string => !!e).map(normalizeEmail);
+    if (p.slack_id && own.some((e) => root.outputs.personal_review.reviewers.includes(e)) && !SLACK_USER_ID.test(p.slack_id)) {
+      issues.push({ path: `people.${id}.slack_id`, message: "must be one Slack user id (U or W, then letters and digits), as this person is a personal_review reviewer" });
+    }
+  }
 
   if (issues.length) throw new ConfigError(issues);
   return {

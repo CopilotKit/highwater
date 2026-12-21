@@ -17,7 +17,7 @@ import { connect, migrate, type Db } from "../src/db.ts";
 import { localToday } from "../src/local-day.ts";
 import { SlackApi } from "../src/outputs/slack-api.ts";
 import { makeOutputs } from "../src/outputs/sinks.ts";
-import { flagDigestMessages, followUpDraft, SLACK_ACTIONS_PATH, slackActionsEndpoint, verifySlackSignature, type FlagItem } from "../src/personal-review.ts";
+import { flagDigestMessages, followUpDraft, SLACK_ACTIONS_PATH, slackActionsEndpoint, verifySlackSignature, type FlagItem, type SlackActionsHandler } from "../src/personal-review.ts";
 import { collectOnce } from "../src/spend/run.ts";
 import { addDays } from "../src/time.ts";
 import type { FetchLike } from "../src/types.ts";
@@ -199,7 +199,14 @@ web: { public_url: "https://spend.example.com" }
     let url = "";
     let slack: ReturnType<typeof fakeSlack>;
     const logs: Record<string, unknown>[] = [];
-    const click = (action: string, o: { user?: string; secret?: string; ts?: number; unsigned?: boolean; id?: string } = {}) => {
+    let actions: SlackActionsHandler;
+    /** A click, and (unless `o.noWait`) everything the endpoint does after answering it. */
+    const click = async (action: string, o: { user?: string; secret?: string; ts?: number; unsigned?: boolean; id?: string; noWait?: boolean } = {}) => {
+      const res = await rawClick(action, o);
+      if (!o.noWait) await actions.idle();
+      return res;
+    };
+    const rawClick = (action: string, o: { user?: string; secret?: string; ts?: number; unsigned?: boolean; id?: string } = {}) => {
       const payload = { type: "block_actions", user: { id: o.user ?? REVIEWER_ID }, response_url: "https://hooks.slack.com/actions/placeholder/1/x", actions: [{ action_id: action, value: o.id ?? "t-cvs" }] };
       const body = new URLSearchParams({ payload: JSON.stringify(payload) }).toString();
       const ts = String(Math.floor((o.ts ?? Date.now()) / 1000));
@@ -212,8 +219,8 @@ web: { public_url: "https://spend.example.com" }
     before(async () => {
       slack = fakeSlack();
       const log = (m: Record<string, unknown>) => logs.push(m);
-      const slackActions = slackActionsEndpoint({ config, db, reviewDb: db, env, fetchImpl: slack.fetchImpl, log });
-      server = startWeb({ config, db, port: 0, log, auth: null, slackActions });
+      actions = slackActionsEndpoint({ config, db, reviewDb: db, env, fetchImpl: slack.fetchImpl, log });
+      server = startWeb({ config, db, port: 0, log, auth: null, slackActions: actions });
       await new Promise((r) => server.once("listening", r));
       url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     });
@@ -254,6 +261,57 @@ web: { public_url: "https://spend.example.com" }
       const text = replies().at(-1)?.text ?? "";
       assert.ok(text.includes(`Hi Ada, quick one from finance: we're tidying up card categorisation and need a short description for this charge on your card ••${LAST4}: CORNER BARBER, $72.00 on`), text);
       assert.ok(!JSON.stringify(logs).includes(HOLDER), "the web log has the cardholder");
+    });
+
+    /** Its own endpoint and server over `fetchImpl`, so a test can hold or break Slack's side. */
+    const ownServer = async (fetchImpl: FetchLike, own: Record<string, unknown>[]) => {
+      const slackActions = slackActionsEndpoint({ config, db, reviewDb: db, env, fetchImpl, log: (m) => own.push(m) });
+      const s = startWeb({ config, db, port: 0, log: () => {}, auth: null, slackActions });
+      await new Promise((r) => s.once("listening", r));
+      return { s, slackActions, base: `http://127.0.0.1:${(s.address() as AddressInfo).port}` };
+    };
+    const within = <T>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<"late">((r) => setTimeout(() => r("late"), ms).unref())]);
+
+    it("B5: a click is answered at once (Slack wants 3 s), before the decision is stored and the reply sent", async () => {
+      let release = () => {};
+      const gate = new Promise<void>((r) => (release = r));
+      const held: FetchLike = async (u, init) => {
+        if (new URL(u).hostname === "hooks.slack.com") await gate;
+        return slack.fetchImpl(u, init);
+      };
+      const own: Record<string, unknown>[] = [];
+      const { s, slackActions, base } = await ownServer(held, own);
+      try {
+        const saved = url;
+        url = base;
+        const res = await within(rawClick("flag_follow_up", { id: "t-cvs" }), 1000);
+        url = saved;
+        assert.notEqual(res, "late", "Slack got no answer while the reply to Slack was pending");
+        assert.equal((res as Response).status, 200);
+      } finally {
+        release();
+        await slackActions.idle();
+        s.close();
+      }
+      assert.equal(await decision("t-cvs"), "follow_up");
+      assert.ok(own.some((m) => m.event === "slack_action"), JSON.stringify(own));
+    });
+
+    it("B6: when the reply fails after the decision is stored, Slack still gets 200 and the failure is logged", async () => {
+      const broken: FetchLike = async (u, init) => (new URL(u).hostname === "hooks.slack.com" ? { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) } : slack.fetchImpl(u, init));
+      const own: Record<string, unknown>[] = [];
+      const { s, slackActions, base } = await ownServer(broken, own);
+      const saved = url;
+      url = base;
+      try {
+        assert.equal((await rawClick("flag_cleared", { id: "t-cvs" })).status, 200);
+        await slackActions.idle();
+      } finally {
+        url = saved;
+        s.close();
+      }
+      assert.equal(await decision("t-cvs"), "cleared");
+      assert.ok(own.some((m) => m.event === "slack_action_reply_failed" && m.id === "t-cvs"), JSON.stringify(own));
     });
   });
 

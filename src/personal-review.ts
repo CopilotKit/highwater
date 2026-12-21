@@ -267,16 +267,21 @@ export interface SlackActionsOptions {
   now?: () => number;
 }
 
+/** The endpoint, and idle(): resolves once every click answered so far has been acted on. */
+export type SlackActionsHandler = ((req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean>) & { idle: () => Promise<void> };
+
 /**
  * POST /slack/actions: the digest's buttons (Slack interactivity). Outside the web login: a request is Slack's when
- * it is signed with the signing secret (verifySlackSignature), else 401 and nothing is read. The person who clicked
- * must be one of the reviewers (their Slack ids, resolveReviewers); anyone else gets a reply saying so and nothing
- * is stored. The decision is stored in flag_review through the review login; the reply goes to the click's
- * response_url (Slack only): a short confirmation, or for "Follow up" the drafted message.
+ * it is signed with the signing secret (verifySlackSignature), else 401 and nothing is read. A signed click gets its
+ * 200 at once (Slack gives up after 3 s); the rest happens after. The person who clicked must be one of the reviewers
+ * (their Slack ids, resolveReviewers); anyone else gets a reply saying so and nothing is stored. The decision is
+ * stored in flag_review through the review login; the reply goes to the click's response_url (Slack only): a short
+ * confirmation, or for "Follow up" the drafted message. A reply that fails after the decision is stored is logged
+ * (`slack_action_reply_failed`), and the decision stands.
  * Logged as `slack_action` (the transaction id and the decision) or `slack_action_refused` (status and why), never
  * the body, a name or the card. Answers (req, res, url) => handled, like the push endpoints (receive.ts).
  */
-export function slackActionsEndpoint(o: SlackActionsOptions): (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean> {
+export function slackActionsEndpoint(o: SlackActionsOptions): SlackActionsHandler {
   const { config, log } = o;
   const secretEnv = config.outputs.personal_review.signing_secret_env;
   const secret = o.env[secretEnv]?.trim() ?? "";
@@ -298,7 +303,10 @@ export function slackActionsEndpoint(o: SlackActionsOptions): (req: IncomingMess
     res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }).end(text);
   };
 
-  return async (req, res, url) => {
+  /** Clicks answered but not yet acted on. */
+  const pending = new Set<Promise<void>>();
+
+  const handler = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> => {
     if (url.pathname !== SLACK_ACTIONS_PATH) return false;
     const refuse = (status: number, reason: string) => {
       log({ event: "slack_action_refused", status, reason });
@@ -319,13 +327,29 @@ export function slackActionsEndpoint(o: SlackActionsOptions): (req: IncomingMess
     if (verdict !== "ok") return refuse(401, verdict);
     const click = parseClick(body);
     if (!click) return refuse(400, "not a digest button click");
+    // Slack wants an answer within 3 s: answer now, then decide (the outcome goes back through response_url).
+    send(res, 200);
+    const work = decide(click).finally(() => pending.delete(work));
+    pending.add(work);
+    return true;
+  };
+
+  /** Act on a signed click after Slack has had its 200. Never throws: every outcome is logged, and replied when it can be. */
+  async function decide(click: Click): Promise<void> {
     const t0 = Date.now();
+    const tell = async (text: string) => {
+      try {
+        await reply(click.responseUrl, text);
+      } catch (e) {
+        log({ event: "slack_action_reply_failed", level: "error", id: click.id, error: safeError(e) });
+      }
+    };
+    let decision: "cleared" | "follow_up" | null = null;
+    let text: string;
     try {
       if (!(await isReviewer(click.user))) {
         log({ event: "slack_action_refused", status: 200, reason: "not_reviewer", id: click.id });
-        await reply(click.responseUrl, "Only the finance reviewers can decide on these charges. Nothing was changed.");
-        send(res, 200);
-        return true;
+        return await tell("Only the finance reviewers can decide on these charges. Nothing was changed.");
       }
       const row = (await o.db.query<{ day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null }>(
         "select to_char(day, 'YYYY-MM-DD') as day, merchant, amount, card, card_last4, cardholder from held_charge where external_id = $1 and reason = $2 limit 1",
@@ -333,36 +357,36 @@ export function slackActionsEndpoint(o: SlackActionsOptions): (req: IncomingMess
       )).rows[0];
       if (!row) {
         log({ event: "slack_action_refused", status: 200, reason: "no_charge", id: click.id });
-        await reply(click.responseUrl, "That charge is no longer flagged, so there is nothing to decide.");
-        send(res, 200);
-        return true;
+        return await tell("That charge is no longer flagged, so there is nothing to decide.");
       }
       if (!o.reviewDb) {
         log({ event: "slack_action_refused", status: 200, reason: "no review login (web.review_database_url_env)", id: click.id });
-        await reply(click.responseUrl, "Decisions can't be stored right now (the review login is not set up). Nothing was changed.");
-        send(res, 200);
-        return true;
+        return await tell("Decisions can't be stored right now (the review login is not set up). Nothing was changed.");
       }
-      const decision = click.action === ACTION_CLEARED ? "cleared" : "follow_up";
+      decision = click.action === ACTION_CLEARED ? "cleared" : "follow_up";
       await o.reviewDb.query(
         "insert into flag_review (id, decision, reviewed_by) values ($1, $2, $3) on conflict (id) do update set decision = excluded.decision, reviewed_by = excluded.reviewed_by, reviewed_at = now()",
         [click.id, decision, click.user],
       );
       const c = { ...row, amount: Number(row.amount), cardLast4: row.card_last4 };
       const what = `${esc(c.merchant)}, ${money(c.amount)} on ${fmtDay(c.day)}`;
-      await reply(
-        click.responseUrl,
+      text =
         decision === "cleared"
           ? `Marked as looks fine: ${what}. It won't come back in the digest.`
-          : `Marked for follow-up: ${what}. Copy this and send it to ${esc(c.cardholder ?? "the cardholder")} as a DM:\n\`\`\`${esc(followUpDraft(c))}\`\`\``,
-      );
-      log({ event: "slack_action", id: click.id, decision, ms: Date.now() - t0 });
-      send(res, 200);
+          : `Marked for follow-up: ${what}. Copy this and send it to ${esc(c.cardholder ?? "the cardholder")} as a DM:\n\`\`\`${esc(followUpDraft(c))}\`\`\``;
     } catch (e) {
       const { code } = errorDetail(e);
-      log({ event: "slack_action_failed", id: click.id, error: safeError(e), ...(code != null ? { code } : {}), ms: Date.now() - t0 });
-      if (!res.headersSent) send(res, 503, "try again\n");
+      log({ event: "slack_action_failed", level: "error", id: click.id, error: safeError(e), ...(code != null ? { code } : {}), ms: Date.now() - t0 });
+      return await tell("Something went wrong and the decision was not saved. Please try the button again.");
     }
-    return true;
+    // The decision is stored: a failed reply is logged, never undone.
+    await tell(text);
+    log({ event: "slack_action", id: click.id, decision, ms: Date.now() - t0 });
+  }
+
+  /** Resolves once every click taken so far has been acted on (tests; a clean shutdown). */
+  const idle = async () => {
+    while (pending.size) await Promise.all([...pending]);
   };
+  return Object.assign(handler, { idle });
 }

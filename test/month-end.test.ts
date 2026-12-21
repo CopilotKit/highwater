@@ -292,7 +292,12 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.deepEqual(ob.names, ["Services", "Chart"]);
     assert.ok(texts(ob.sheets[1]).some((v) => /^Cash \(as charged\)/.test(v)), "the chart sheet is on the cash basis asked");
     const ghRow = ob.sheets[0].find((r) => r[0]?.v === "GitHub Actions");
-    assert.equal(ghRow?.find((c) => c.t === "n")?.v, "35029.05", "the services table is what the page shows: November, accrued");
+    // Under ?basis=cash the services table is cash too (#67): GitHub's November cash is its Nov 27 card charge.
+    assert.equal(ghRow?.find((c) => c.t === "n")?.v, "1780.04", "the services table is what the page shows: November, cash (as charged)");
+    // Accrued, the overview counts the 57.19 of the Nov 27 charge beyond the usage it pays (seats, #67); month-end leaves
+    // it out of November's usage (ME1: 35,029.05), as that charge already paid it.
+    const acc = readXlsx((await get(FINANCE, "/export/overview?month=2026-11")).bytes);
+    assert.equal(acc.sheets[0].find((r) => r[0]?.v === "GitHub Actions")?.find((c) => c.t === "n")?.v, "35086.24", "accrued: metered usage plus the seats");
     const s = await page(FINANCE, "/service?id=depot&month=2026-11");
     assert.match(s.body, /href="\/export\/service\?id=depot&amp;month=2026-11">Download \.xlsx<\/a>/);
     const sb = readXlsx((await get(FINANCE, "/export/service?id=depot&month=2026-11")).bytes);

@@ -772,6 +772,11 @@ export interface FactRow {
   contributor: number;
   /** How the vendor measured it: "usage" (accrued on the day it happened), "invoice" or "charge" (cash, on its posted day). */
   basis?: string;
+  /**
+   * Set on the part of a card charge counted as spend because it is beyond the usage it pays (spend/uncovered.ts: plan
+   * seats). Already paid by that charge: month-end accruals leave it out of usage (dashboard/v2/month-end.ts usageOf).
+   */
+  uncovered?: true;
 }
 
 export interface ContributorRow {

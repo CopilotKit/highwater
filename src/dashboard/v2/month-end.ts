@@ -108,8 +108,8 @@ function paidOf(config: SpendConfig, svc: ServiceRow, facts: FactRow[]): Paid {
 /** The last day a charge can pay `month`: the end of its bill window. */
 const postsUntil = (month: string, dueDays: number) => billWindow(month, dueDays).to;
 
-/** Counted usage of a service over [from, to]. */
-const usageOf = (facts: FactRow[], svc: ServiceRow, from: string, to: string) => sum(facts.filter((f) => f.service === svc.id && f.day >= from && f.day <= to && countsTowardTotal(f, svc)).map((f) => f.net));
+/** Counted usage of a service over [from, to]. A charge's uncovered part (seats, spend/uncovered.ts) is paid by that charge already: never accrued. */
+const usageOf = (facts: FactRow[], svc: ServiceRow, from: string, to: string) => sum(facts.filter((f) => f.service === svc.id && f.day >= from && f.day <= to && !f.uncovered && countsTowardTotal(f, svc)).map((f) => f.net));
 
 /** Which usage months each payment pays (matchPayments). */
 export interface Matched {

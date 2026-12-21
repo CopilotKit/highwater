@@ -74,7 +74,7 @@ export function uncoveredCharges(i: UncoveredInput): FactRow[] {
     }
     if (extra === 0) continue;
     counted.set(c.service, (counted.get(c.service) ?? 0) + extra);
-    out.push({ service: c.service, connector: i.connector, day: c.day, kind: "usage", basis: "usage", list: extra / 100, net: extra / 100, contributor: c.contributor });
+    out.push({ service: c.service, connector: i.connector, day: c.day, kind: "usage", basis: "usage", list: extra / 100, net: extra / 100, contributor: c.contributor, uncovered: true });
   }
   return out;
 }

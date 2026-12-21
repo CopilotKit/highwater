@@ -250,12 +250,13 @@ describe("card-paid subscriptions by person, collector to dashboard on Postgres"
     }
   });
 
-  it("privacy: no cardholder name goes to Slack (alerts, digest) or into any log line, collector or web", async () => {
+  it("privacy: no cardholder name, card nickname or card's last four goes to Slack (alerts, digest) or into any log line, collector or web", async () => {
     // Every page once more as an admin, so the web logs of the by-person card are in a.logs.
     for (const svc of ["perplexity", "openai-subscriptions", "xai-subscriptions"]) await page(ADMIN, svc);
     const outbound = out.messages.map((m) => m.text).join("\n");
     const logs = JSON.stringify([...collectLogs, ...a.logs]);
-    for (const w of NAMES) {
+    assert.ok(outbound.length > 0, "the collect sent its Slack messages (alerts, digest): the check below reads something");
+    for (const w of [...NAMES, ...CARD_WORDS]) {
       assert.ok(!outbound.includes(w), `no Slack message names ${w}`);
       assert.ok(!logs.includes(w), `no log line names ${w}`);
     }

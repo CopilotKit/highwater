@@ -37,61 +37,123 @@ const FROM = "2026-09-01";
 const TO = "2026-11-30";
 const NOW = new Date("2026-12-10T20:00:00Z");
 
-/** One generated world: services, each with usage from its own connector, card charges (some excluded) and invoices. */
-function world(r: () => number): { services: ServiceRow[]; facts: FactRow[] } {
+/** A payment as it happened: what left the bank or card for a service, on which day. The ground truth Cash must show. */
+interface Paid {
+  service: string;
+  day: string;
+  cents: number;
+}
+
+interface World {
+  services: ServiceRow[];
+  /** What the sources store: usage, invoices, card charges (some excluded), and the seat facts spend/uncovered.ts adds. */
+  facts: FactRow[];
+  /** What was actually paid, written down as each payment is generated (never read back from `facts`). */
+  paid: Paid[];
+}
+
+const MONTHS = ["2026-06-01", "2026-07-01", "2026-08-01", "2026-09-01", "2026-10-01", "2026-11-01"];
+const dayIn = (month: string, d: number) => addDays(month, d - 1);
+const money2 = (r: () => number, max: number) => Math.round(r() * max * 100) / 100;
+
+/**
+ * One generated world. Each service is one way a vendor is paid; each payment is recorded in `paid` as it is made, and
+ * the facts are what the sources would store for it:
+ *   0  metered usage, charged in arrears on the card (GitHub-like): last month's usage early in the month, seats near
+ *      the 27th, a refund now and then; the seat facts are what spend/uncovered.ts adds for it.
+ *   1  card only (a subscription): charges and refunds.
+ *   2  invoice billed, paid by bank transfer: invoice facts only.
+ *   3  invoice billed, charged in arrears on the card (Railway-like): each month's invoice spread over its days, its
+ *      total charged early the next month; some months paid by bank transfer instead.
+ *   4  invoice billed with a card add-on: a small card charge, and a large invoice months later paid by bank transfer.
+ * Every service also has excluded card charges now and then (never cash).
+ */
+function world(r: () => number): World {
   const n = 2 + Math.floor(r() * 5);
   const services: ServiceRow[] = [];
   const facts: FactRow[] = [];
-  let contributor = 1;
+  const paid: Paid[] = [];
+  const fact = (service: string, connector: string, day: string, basis: "usage" | "invoice" | "charge", net: number, contributor: number) =>
+    facts.push({ service, connector, day, kind: net < 0 ? "refund" : "usage", basis, list: 0, net, contributor });
+  const charge = (service: string, day: string, net: number, contributor: number) => {
+    fact(service, "cards", day, "charge", net, contributor);
+    paid.push({ service, day, cents: cents(net) });
+  };
   for (let i = 0; i < n; i++) {
     const id = `svc-${i}`;
-    const shape = Math.floor(r() * 4); // 0 metered + card, 1 card only, 2 invoice only, 3 metered + invoice + card
-    const primary = shape === 1 ? "cards" : shape === 2 ? "bills" : `usage-${i}`;
-    services.push({ id, name: `Service ${i}`, category: "ci", primaryConnector: primary, owner: null, costType: shape === 1 ? "card" : shape === 2 ? "invoice" : "metered" });
-    const days = 150;
-    for (let d = 0; d < days; d++) {
-      const day = addDays("2026-08-01", d);
-      if ((shape === 0 || shape === 3) && r() < 0.7) facts.push({ service: id, connector: primary, day, kind: "usage", basis: "usage", list: 0, net: Math.round(r() * 5000) / 100, contributor: contributor });
-      if (shape !== 2 && r() < 0.06) {
-        const refund = r() < 0.15;
-        const amount = Math.round(r() * 40000) / 100;
-        facts.push({ service: id, connector: "cards", day, kind: refund ? "refund" : "usage", basis: "charge", list: 0, net: refund ? -amount : amount, contributor: contributor + 1 });
-      }
-      if (r() < 0.03) facts.push({ service: id, connector: "cards/excluded", day, kind: "usage", basis: "charge", list: 0, net: Math.round(r() * 9000) / 100, contributor: contributor + 2 });
-      if ((shape === 2 || shape === 3) && r() < 0.04) facts.push({ service: id, connector: "bills", day, kind: "usage", basis: "invoice", list: 0, net: Math.round(r() * 60000) / 100, contributor: contributor + 3 });
+    const shape = Math.floor(r() * 5);
+    const primary = shape === 1 ? "cards" : shape === 0 ? `usage-${i}` : `bills-${i}`;
+    services.push({ id, name: `Service ${i}`, category: "ci", primaryConnector: primary, owner: null, costType: shape === 1 ? "card" : shape === 0 ? "metered" : "invoice" });
+    const k = 10 * (i + 1);
+    if (shape === 0) {
+      const usage = new Map<string, number>();
+      MONTHS.forEach((m, mi) => {
+        let total = 0;
+        for (let d = 1; d <= 28; d++) {
+          const net = money2(r, 40);
+          total += cents(net);
+          fact(id, primary, dayIn(m, d), "usage", net, k);
+        }
+        usage.set(m, total / 100);
+        if (mi > 0) charge(id, dayIn(m, 3 + Math.floor(r() * 3)), usage.get(MONTHS[mi - 1]) ?? 0, k + 1);
+        charge(id, dayIn(m, 27), 50 + Math.floor(r() * 200), k + 1);
+        if (r() < 0.2) charge(id, dayIn(m, 28), -money2(r, 40), k + 1);
+      });
+      const cardDays = facts.filter((f) => f.service === id && f.basis === "charge").map((f) => ({ service: id, day: f.day, contributor: f.contributor, net: f.net }));
+      for (const s of uncoveredCharges({ connector: primary, usage, charges: cardDays })) facts.push(s);
+    } else if (shape === 1) {
+      for (let d = 0; d < 180; d++) if (r() < 0.06) charge(id, addDays("2026-06-01", d), (r() < 0.15 ? -1 : 1) * money2(r, 400), k + 1);
+    } else if (shape === 2 || shape === 3) {
+      MONTHS.forEach((m, mi) => {
+        const byCard = shape === 3 && r() < 0.75;
+        let total = 0;
+        for (let d = 1; d <= 28; d++) {
+          const net = money2(r, 60);
+          total += cents(net);
+          fact(id, primary, dayIn(m, d), "invoice", net, k);
+          if (!byCard) paid.push({ service: id, day: dayIn(m, d), cents: cents(net) });
+        }
+        if (byCard) charge(id, dayIn(MONTHS[mi + 1] ?? "2026-12-01", 2 + Math.floor(r() * 4)), total / 100, k + 1);
+      });
+    } else {
+      charge(id, dayIn("2026-08-01", 12), money2(r, 90), k + 1);
+      const inv = 2000 + money2(r, 9000);
+      fact(id, primary, dayIn("2026-11-01", 15), "invoice", inv, k);
+      paid.push({ service: id, day: dayIn("2026-11-01", 15), cents: cents(inv) });
     }
-    contributor += 4;
+    for (let d = 0; d < 180; d++) if (r() < 0.02) fact(id, "cards/excluded", addDays("2026-06-01", d), "charge", money2(r, 90), k + 2);
   }
-  return { services, facts };
+  return { services, facts, paid };
 }
 
-/** What Cash must show for a service over [from, to]: its card charges (not excluded), else its invoices. */
-function expectedCash(facts: FactRow[], service: string, from: string, to: string): number {
-  const mine = facts.filter((f) => f.service === service && !f.connector.endsWith("/excluded"));
-  const charges = mine.filter((f) => f.basis === "charge");
-  const paid = charges.length ? charges : mine.filter((f) => f.basis === "invoice");
-  return paid.filter((f) => f.day >= from && f.day <= to).reduce((t, f) => t + cents(f.net), 0);
+/** What Cash must show for a service over [from, to]: what was actually paid then (the generator's record). */
+function expectedCash(w: World, service: string, from: string, to: string): number {
+  return w.paid.filter((p) => p.service === service && p.day >= from && p.day <= to).reduce((t, p) => t + p.cents, 0);
 }
 
-const read = (w: { services: ServiceRow[]; facts: FactRow[] }): V2Read => ({
-  read: { services: w.services, contributors: [], facts: w.facts },
+const read = (w: World): V2Read => ({
+  read: { services: w.services, contributors: [], facts: w.facts, payments: w.facts.filter((f) => f.basis === "charge" || f.basis === "invoice").map((f) => ({ service: f.service, connector: f.connector, day: f.day, basis: f.basis as "charge" | "invoice", net: f.net })) },
   alerts: [],
   events: [],
   cards: [],
   fresh: [],
-  coverage: new Map([...new Set(w.facts.map((f) => f.connector))].map((k) => [k, "2026-08-01"])),
+  coverage: new Map([...new Set(w.facts.map((f) => f.connector))].map((k) => [k, "2026-06-01"])),
   profiles: new Map(),
 });
 
-describe("property: Cash (as charged) is the card and invoice charges, for every service", () => {
-  it("P1: the services table, its range total and each service page add up to the charges, over 60 generated worlds", () => {
+describe("property: Cash (as charged) is what was actually paid, for every service", () => {
+  it("P1: the services table, its range total, each service page and the chart are the payments made, over 60 generated worlds", () => {
     for (let seed = 1; seed <= 60; seed++) {
       const w = world(rng(seed));
       const c = context(CONFIG, read(w), NOW, "2026-11-01", { span: 3, grain: "month", basis: "cash" });
       const m = overviewV2(c);
+      // November alone, from a page that reads only the facts since October: the same payments, whatever the span.
+      const late: World = { ...w, facts: w.facts.filter((f) => f.day >= "2026-10-01") };
+      const nov = overviewV2(context(CONFIG, { ...read(late), read: { ...read(late).read, payments: read(w).read.payments } }, NOW, "2026-11-01", { span: 1, grain: "month", basis: "cash" }));
       let all = 0;
       for (const s of w.services) {
-        const want = expectedCash(w.facts, s.id, FROM, TO);
+        assert.equal(cents(nov.services.find((l) => l.id === s.id)?.total ?? 0), expectedCash(w, s.id, "2026-11-01", TO), `seed ${seed}: ${s.id} November cash with span 1`);
+        const want = expectedCash(w, s.id, FROM, TO);
         all += want;
         const line = m.services.find((l) => l.id === s.id);
         assert.equal(cents(line?.total ?? 0), want, `seed ${seed}: ${s.id} cash ${line?.total ?? "no row"} vs charges ${want / 100}`);

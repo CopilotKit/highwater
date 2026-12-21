@@ -37,9 +37,11 @@ export interface AccrualRow {
   /** Charges and invoices that pay the month's usage, posted by the as-of day (after month-end too). */
   charged: number;
   charges: Payment[];
-  /** usage - charged. */
+  /** usage - charged when positive (still to accrue), else 0. */
   accrue: number;
-  /** The last day a charge for the month can post (its bill window, up to the next month's end); null for a cash row. */
+  /** charged - usage when positive (prepaid, overpaid or charged twice), else 0: never netted into `accrue`. */
+  credit: number;
+  /** The last day a charge for the month can post (the end of its bill window); null for a cash row. */
   postsUntil: string | null;
   /** Why the month's mapping is not exact, when it is not. */
   note: string | null;
@@ -55,7 +57,8 @@ export interface MonthEnd {
   asOf: string;
   /** Biggest amount to accrue first. */
   rows: AccrualRow[];
-  totals: { usage: number; charged: number; accrue: number };
+  /** `accrue`: the positive amounts only (the headline); `credit`: the prepaid or overpaid amounts, apart. */
+  totals: { usage: number; charged: number; accrue: number; credit: number };
   /** The closed months a person can pick, newest first. */
   closed: string[];
 }
@@ -206,7 +209,7 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
     const p = paidOf(c.config, svc, facts);
     const usage = usageOf(facts, svc, month, end);
     if (p.cash) {
-      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, postsUntil: null, note: null, ambiguous: false });
+      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false });
       continue;
     }
     const matched = matchPayments(p, facts, c.today);
@@ -215,7 +218,10 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
     if (usage === 0 && charged === 0) continue;
     const never = p.payments.size === 0;
     const ambiguous = ambiguousNote(matched, month);
-    const notes = [never ? "highwater sees no card charge or invoice for this service, so the whole month is shown as unbilled. Check how it is paid." : mappingNote(p), ambiguous].filter((n): n is string => n != null);
+    const left = round2(usage - charged);
+    const credit = left < 0 ? -left : 0;
+    const prepaid = credit > 0 ? `Prepaid or overpaid: charged $${credit.toFixed(2)} more than the month's usage (a prepayment, an overpayment or a double charge). Shown as a credit, not netted against the accruals.` : null;
+    const notes = [never ? "highwater sees no card charge or invoice for this service, so the whole month is shown as unbilled. Check how it is paid." : mappingNote(p), ambiguous, prepaid].filter((n): n is string => n != null);
     rows.push({
       id: svc.id,
       name: svc.name,
@@ -223,19 +229,20 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
       usage,
       charged,
       charges,
-      accrue: round2(usage - charged),
+      accrue: left > 0 ? left : 0,
+      credit,
       postsUntil: postsUntil(month, p.dueDays),
       note: notes.length ? notes.join(" ") : null,
       ambiguous: ambiguous != null,
     });
   }
-  rows.sort((a, b) => b.accrue - a.accrue || b.usage - a.usage || a.name.localeCompare(b.name));
+  rows.sort((a, b) => b.accrue - a.accrue || b.credit - a.credit || b.usage - a.usage || a.name.localeCompare(b.name));
   return {
     month,
     end,
     asOf: c.today,
     rows,
-    totals: { usage: sum(rows.map((r) => r.usage)), charged: sum(rows.map((r) => r.charged)), accrue: sum(rows.map((r) => r.accrue)) },
+    totals: { usage: sum(rows.map((r) => r.usage)), charged: sum(rows.map((r) => r.charged)), accrue: sum(rows.map((r) => r.accrue)), credit: sum(rows.map((r) => r.credit)) },
     closed: closedMonths(c),
   };
 }

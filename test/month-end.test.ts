@@ -150,7 +150,8 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const p = await page(FINANCE, "/month-end?close=2026-10");
     assert.equal(p.status, 200);
     const gh = rowOf(p.body, "github-actions");
-    assert.deepEqual([gh.usage, gh.charged, gh.accrue], ["1722.85", "1780.04", "-57.19"], "October, paid Nov 27");
+    // Charged 57.19 more than October's usage: a credit, not a negative accrual.
+    assert.deepEqual([gh.usage, gh.charged, gh.accrue, gh.credit], ["1722.85", "1780.04", "0.00", "57.19"], "October, paid Nov 27");
     const dp = rowOf(p.body, "depot");
     assert.deepEqual([dp.usage, dp.charged, dp.accrue], ["6452.81", "6055.85", "396.96"]);
   });
@@ -174,7 +175,7 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const nums = gh.filter((c) => c.t === "n").map((c) => Number(c.v));
     assert.deepEqual(nums, [35029.05, 1200, 33829.05], "usage, charged so far, to accrue: numeric cells");
     const total = rows.find((r) => r[0]?.v === "Total");
-    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6059.41, 33850.93]);
+    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6059.41, 33850.93, 0], "usage, charged, to accrue, prepaid / credits");
   });
 
   it("ME4: the overview and service tables export too, with the page's period and Accrued/Cash mode", async () => {
@@ -291,5 +292,18 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
     assert.deepEqual([o.usage, o.charged, o.accrue], ["1000.00", "1000.00", "0.00"], "October's bill, paid Dec 2");
     assert.equal(o.ambiguous, "1");
     assert.match(noteOf(oct.body, "late"), /Ambiguous match/);
+  });
+
+  it("E2: a prepayment is a credit in its own column and total, never netted into To accrue", async () => {
+    const p = await page(FINANCE, "/month-end?close=2026-11");
+    const an = rowOf(p.body, "annual");
+    assert.deepEqual([an.usage, an.charged, an.accrue, an.credit], ["1000.00", "12000.00", "0.00", "11000.00"]);
+    assert.match(noteOf(p.body, "annual"), /Prepaid or overpaid/);
+    // To accrue is Late Co's 1,000.00 only: the 11,000.00 credit does not wipe it out.
+    assert.match(p.body, /data-total-accrue="1000\.00" data-total-credit="11000\.00"/);
+    assert.match(p.body, /To accrue at Nov 30, 2026: \$1,000\.00/);
+    const book = readXlsx((await get(FINANCE, "/export/month-end?close=2026-11")).bytes);
+    const total = book.sheets[0].find((r) => r[0]?.v === "Total") ?? [];
+    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2000, 12000, 1000, 11000], "usage, charged, to accrue, prepaid / credits");
   });
 });

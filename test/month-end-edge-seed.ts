@@ -13,9 +13,10 @@ version: 1
 org: { name: Example Co, time_zone: America/Los_Angeles }
 connectors:
   depot: { type: depot, price_per_minute: { default: 0.006 } }
-  brex: { type: brex, merchants: [{ match: "late", service: late }] }
+  brex: { type: brex, merchants: [{ match: "late", service: late }, { match: "annual", service: annual }] }
 services:
   late: { name: Late Co, category: ci, primary_connector: depot }
+  annual: { name: Annual Co, category: ci, primary_connector: depot }
 `;
 
 export const edgeConfig = (): SpendConfig => parseConfig(EDGE_YAML);
@@ -51,11 +52,13 @@ const charge = (service: string, date: string, item: string, net: number): FactI
 /**
  * Late Co: Oct 1,000.00 and Nov 1,000.00 of usage. October's bill is paid late, on Dec 2 (inside both October's and
  * November's payment windows); November's is not paid yet. So November is unbilled, October is paid.
+ * Annual Co: Nov 1,000.00 of usage, and a 12,000.00 annual prepayment charged Dec 5: November is 11,000.00 prepaid, a
+ * credit that must not net against anything else's accrual.
  */
 export async function seedEdge(db: Db, config: SpendConfig): Promise<void> {
   await syncRegistry(db, config);
-  await upsertFacts(db, "depot", "metered", [usage("late", "2026-10-15", 1000), usage("late", "2026-11-15", 1000)], 2, ME_TODAY);
-  await upsertFacts(db, "brex", "card", [charge("late", "2026-12-02", "LATE CO", 1000)], 2, ME_TODAY);
+  await upsertFacts(db, "depot", "metered", [usage("late", "2026-10-15", 1000), usage("late", "2026-11-15", 1000), usage("annual", "2026-11-15", 1000)], 2, ME_TODAY);
+  await upsertFacts(db, "brex", "card", [charge("late", "2026-12-02", "LATE CO", 1000), charge("annual", "2026-12-05", "ANNUAL CO", 12000)], 2, ME_TODAY);
   const run = async (connector: string) => finishRun(db, await startRun(db, connector, new Date(ME_NOW.getTime() - 3_600_000)), true, 10, 0, ME_TODAY, null);
   for (const c of ["depot", "brex"]) await run(c);
 }

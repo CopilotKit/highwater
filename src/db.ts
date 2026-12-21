@@ -512,12 +512,16 @@ export interface CardPersonRow {
   total: number;
 }
 
-/** A service's card charges (purchases) posted in [fromDay, toDay], summed by holder, card and line item. */
-export async function loadCardPeople(db: Db, service: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
+/**
+ * A service's card charges (purchases) from `connector` (the service's spend source, the one its page counts) posted in
+ * [fromDay, toDay], summed by holder, card and line item. Another card connector's rows on the same service (one now
+ * disabled keeps them: nothing removes them) are left out.
+ */
+export async function loadCardPeople(db: Db, service: string, connector: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
   const r = await db.query<{ cardholder: string | null; card: string | null; card_last4: string | null; item: string | null; charges: number; total: number }>(
     `select cardholder, card, card_last4, item, count(*)::int as charges, sum(amount)::float8 as total from card_charge
-      where service_id = $1 and day between $2 and $3 group by 1, 2, 3, 4 order by 1, 2, 3, 4`,
-    [service, fromDay, toDay],
+      where service_id = $1 and connector = $2 and day between $3 and $4 group by 1, 2, 3, 4 order by 1, 2, 3, 4`,
+    [service, connector, fromDay, toDay],
   );
   return r.rows.map((x) => ({ cardholder: x.cardholder, card: x.card, cardLast4: x.card_last4, item: x.item, charges: x.charges, total: Number(x.total) }));
 }

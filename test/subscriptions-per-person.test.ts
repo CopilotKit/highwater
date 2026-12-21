@@ -205,4 +205,20 @@ describe("card-paid subscriptions by person, collector to dashboard on Postgres"
     }
     assert.ok(a.logs.some((l) => l.event === "web_card_people"), "the by-person card is logged, with counts only");
   });
+
+  it("By person counts only the service's own spend source: another card connector's rows on the same service (a disabled one never removes them) stay out", async () => {
+    await db.query(
+      `insert into card_charge (connector, external_id, service_id, day, amount, card, card_last4, cardholder, item)
+       values ('old-cards', 'r1', 'perplexity', '2026-12-06', 999, 'Dana card', '7309', 'Dana Example', 'Max plan')`,
+    );
+    try {
+      const s = section((await page(ADMIN, "perplexity")).body, "people");
+      assert.ok(s, "a By person card on the Perplexity page");
+      assert.match(s, /data-holder="Alice Example" data-holder-total="250.00"/);
+      assert.ok(!s.includes("Dana Example"), "the other connector's holder is not listed");
+      assert.ok(!s.includes("7309"), "nor its card");
+    } finally {
+      await db.query("delete from card_charge where connector = 'old-cards'");
+    }
+  });
 });

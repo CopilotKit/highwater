@@ -126,9 +126,9 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
    * The By person card of a card-paid service: read for an admin only (a member's request never reads a name). Logged as
    * `web_card_people` with counts and totals only, never a name or a card.
    */
-  const readCardPeopleCard = async (c: Ctx, service: { id: string; name: string }): Promise<{ body: Html; rows: number }> => {
+  const readCardPeopleCard = async (c: Ctx, service: { id: string; name: string }, source: string): Promise<{ body: Html; rows: number }> => {
     const { period } = c;
-    const rows = await readCardPeople(db, service.id, period.from, period.to);
+    const rows = await readCardPeople(db, service.id, source, period.from, period.to);
     const s = cardPeopleSection(rows);
     log({ event: "web_card_people", service: service.id, from: period.from, to: period.to, people: s.people.length, unknown_holders: s.people.filter((p) => !p.known).length, cards: s.people.reduce((n, p) => n + p.cards.length, 0), charges: s.charges, total: Math.round(s.total * 100) / 100, items_not_recorded: rows.filter((r) => r.item == null).length });
     return { body: cardPeopleView(s, service.name, dayRange(period.from, period.to)), rows: rows.length };
@@ -179,7 +179,8 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       if (m.chart) logChart("/service", m.chart);
       const body = serviceV2View(m, { now, timeZone, url });
       const cc = claudeTeam && m.service.id === claudeTeam.service ? await readClaudeCode(c, viewer.admin) : null;
-      const people = viewer.admin && !vendorPerPerson.has(m.service.id) && cardPaid(m.service.primaryConnector) ? await readCardPeopleCard(c, m.service) : null;
+      const source = m.service.primaryConnector;
+      const people = viewer.admin && source && !vendorPerPerson.has(m.service.id) && cardPaid(source) ? await readCardPeopleCard(c, m.service, source) : null;
       return { status: 200, title: m.service.name, nav: "service", body: html`${body}${people?.body ?? ""}${cc?.body ?? ""}`, rows: rows + (cc?.rows ?? 0) + (people?.rows ?? 0) };
     }),
 

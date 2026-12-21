@@ -110,6 +110,6 @@ export function readReported(db: Db, connector: string, fromDay: string, toDay: 
  * A card-paid service's charges posted in [fromDay, toDay] by cardholder, card and line item: the drill-down's By person
  * card. Admins only: the caller reads it for an admin and for no one else, so a member's request never reads a name.
  */
-export function readCardPeople(db: Db, service: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
-  return loadCardPeople(db, service, fromDay, toDay);
+export function readCardPeople(db: Db, service: string, connector: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
+  return loadCardPeople(db, service, connector, fromDay, toDay);
 }

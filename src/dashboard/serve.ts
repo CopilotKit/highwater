@@ -50,7 +50,7 @@ const HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
   // Script only from this origin (one file, no inline), fetch only to it; styles are inline; nothing may frame it.
-  "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "same-origin",
 };
@@ -97,6 +97,61 @@ export function pageServer<N extends string>(o: ServeOptions<N>) {
       // via "swap": the page's script fetched it to swap the content in place (client.ts), not a navigation.
       const via = req.headers[SWAP_HEADER] ? "swap" : undefined;
       log({ event: "web_page", path, ...(query ? { query } : {}), ...(via ? { via } : {}), admin: user.admin, status: r.status, ms: Date.now() - t0, rows: r.rows });
+    };
+}
+
+/** A download a page offers: the file's name (no extension), its bytes and type, and how many rows it read. null: no such thing (404). */
+export interface Download {
+  file: string;
+  type: string;
+  ext: "xlsx" | "csv";
+  body: Uint8Array | string;
+  rows: number;
+  /** Logged with the download (counts and ids only, never a cell). */
+  detail?: Record<string, unknown>;
+}
+
+/**
+ * A download behind the login (Download .xlsx / CSV): GET and HEAD only, no-store, an attachment. The viewer is the
+ * session's user (its admin flag from the session, never from the request). Logged as `web_export` (path, admin,
+ * format, status, bytes, rows); a failed read is logged as `web_export_failed` and answered 503.
+ */
+export function downloadServer(o: { log: (m: Record<string, unknown>) => void; clock: () => Date }) {
+  return (path: string, render: (url: URL, now: Date, viewer: WebUser) => Promise<Download | null>): Page =>
+    async (req, res, user) => {
+      const t0 = Date.now();
+      const method = req.method ?? "GET";
+      if (method !== "GET" && method !== "HEAD") {
+        o.log({ event: "web_export", path, method, status: 405, ms: Date.now() - t0 });
+        res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD" }).end("method not allowed\n");
+        return;
+      }
+      let d: Download | null;
+      try {
+        d = await render(new URL(req.url ?? path, "http://local"), o.clock(), user);
+      } catch (e) {
+        const { code, stack } = errorDetail(e);
+        o.log({ event: "web_export_failed", path, admin: user.admin, ms: Date.now() - t0, error: safeError(e), ...(code != null ? { code } : {}), ...(stack != null ? { stack } : {}) });
+        res.writeHead(503, { "Content-Type": "text/plain", "Cache-Control": "no-store" }).end("the export could not be made: try again in a minute\n");
+        return;
+      }
+      if (!d) {
+        o.log({ event: "web_export", path, admin: user.admin, status: 404, ms: Date.now() - t0 });
+        res.writeHead(404, { "Content-Type": "text/plain", "Cache-Control": "no-store" }).end("not found\n");
+        return;
+      }
+      const bytes = typeof d.body === "string" ? Buffer.byteLength(d.body) : d.body.byteLength;
+      res
+        .writeHead(200, {
+          "Content-Type": d.type,
+          "Content-Length": bytes,
+          "Content-Disposition": `attachment; filename="${d.file.replace(/[^A-Za-z0-9._-]+/g, "-")}.${d.ext}"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        })
+        .end(method === "HEAD" ? undefined : d.body);
+      const query = URL.parse(req.url ?? path, "http://local")?.search;
+      o.log({ event: "web_export", path, ...(query ? { query } : {}), admin: user.admin, format: d.ext, status: 200, ms: Date.now() - t0, bytes, rows: d.rows, ...(d.detail ?? {}) });
     };
 }
 

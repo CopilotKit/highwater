@@ -3,17 +3,23 @@ import type { SpendConfig } from "../../config/index.ts";
 import { CLAUDE_CODE_TYPE, type ClaudeCodeOptions } from "../../connectors/claude-code/index.ts";
 import type { Db } from "../../db.ts";
 import { sourceFreshness } from "../../freshness.ts";
-import { addDays, DAY_MS, isoDay } from "../../time.ts";
+import { addDays, addMonths, DAY_MS, isoDay } from "../../time.ts";
+import { forViewer, sheetsOf, type Export } from "../export.ts";
+import { csv, xlsx } from "../xlsx.ts";
+import { monthEndExport, overviewExport, serviceExport } from "./exports.ts";
+import { closeMonthOf, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd } from "./month-end.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
 import { readAlerts, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
-import { adminOnly, assetServer, pageServer, type Page, type Rendered } from "../serve.ts";
+import { adminOnly, assetServer, downloadServer, pageServer, type Page, type Rendered } from "../serve.ts";
 import { billedFor, claudeCodeSection } from "./claude-code.ts";
 import { CLIENT_JS, CLIENT_SRC } from "./client.ts";
 import { dayRange } from "./html.ts";
 import { pageV2, type NavV2 } from "./html.ts";
 import { adminOverview, alertsV2, biggestService, context, contributorsV2, minDay, monthLast, monthParam, overviewV2, parseMonth, parseView, personalByHolder, REFUND_WINDOW_DAYS, serviceV2, v2WindowStart, type AdminReads, type AlertTab, type Ctx, type SpendChart } from "./model.ts";
-import { alertsV2View, claudeCodeView, contributorsV2View, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
+import { alertsV2View, claudeCodeView, contributorsV2View, monthEndView, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
+
+const XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 export interface V2Options {
   config: SpendConfig;
@@ -51,14 +57,16 @@ export function v2Pages(o: V2Options): Record<string, Page> {
  * current month, and the choice is logged as `web_month`. ?span=1|3|6|12 (months ending at it), ?grain=day|week|month
  * and ?basis=accrued|cash cut the page (model.ts parseView); asked for, they are logged as `web_view` with the days covered.
  */
-const load = async (url: URL, now: Date): Promise<{ c: Ctx; rows: number }> => {
+const load = async (url: URL, now: Date, from?: string | null): Promise<{ c: Ctx; rows: number }> => {
   // Read from the UTC day of now (it is never before the local date), shown on the local calendar by context().
   const today = isoDay(now);
   const askedRaw = url.searchParams.get("month");
   const asked = parseMonth(askedRaw);
   const view = parseView(url.searchParams);
+  // `from`: a page that needs older days than the window (month-end's month, a reconcile's months) reads from there.
+  const start = v2WindowStart(today, asked && asked < today ? asked : undefined, view.span);
   const [read, alerts, events, cards, runs, coverage, profiles] = await Promise.all([
-    readSpend(db, v2WindowStart(today, asked && asked < today ? asked : undefined, view.span)),
+    readSpend(db, from && from < start ? from : start),
     readAlerts(db, addDays(today, -RECENT_DAYS)),
     readPaymentEvents(db, new Date(now.getTime() - RECENT_DAYS * DAY_MS)),
     readCards(db),
@@ -120,6 +128,36 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
    */
   const logChart = (path: string, ch: SpendChart) =>
     log({ event: "web_chart", path, basis: ch.basis, grain: ch.grain, buckets: ch.buckets.length, from: ch.buckets[0]?.from ?? null, to: ch.buckets[ch.buckets.length - 1]?.to ?? null, yMax: Math.round(ch.yMax), series: ch.keys.map((k) => `${k.name} ${k.color}`), ...(ch.basis === "cash" ? { paidLater: ch.paidLater.map((p) => ({ name: p.name, amount: Math.round(p.amount) })), noPayment: ch.noPayment } : {}) });
+  /** A reconcile's bridge: the lines' keys and amounts (dollars, never a name), and whether it tied. Logged as `web_reconcile`. */
+  const logBridge = (b: Bridge) =>
+    log({ event: "web_reconcile", service: b.service.id, from: b.from, to: b.to, basis: b.basis, ties: b.ties, lines: Object.fromEntries(b.lines.map((l) => [l.key, l.amount])) });
+
+  /** The month-end page's month (?close=YYYY-MM, default the last closed month) and its accruals, read from that month on. */
+  const loadMonthEnd = async (url: URL, now: Date): Promise<{ me: MonthEnd; rows: number }> => {
+    const asked = url.searchParams.get("close");
+    // A first read to know today's local date and the months with data; then from the month asked, if older than the window.
+    const today = isoDay(now);
+    const guess = asked && /^\d{4}-(0[1-9]|1[0-2])$/.test(asked) ? `${asked}-01` : `${today.slice(0, 7)}-01`;
+    const { c, rows } = await load(url, now, addMonths(guess, -1));
+    const month = closeMonthOf(c, asked);
+    const me = monthEndAccruals(c, month);
+    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue });
+    return { me, rows };
+  };
+
+  /** A page's export, cut for the viewer (export.ts forViewer: an admin's flag from the session) and written as .xlsx, or CSV (?format=csv: the first table). */
+  const download = downloadServer({ log, clock });
+  const exporter = (path: string, make: (url: URL, now: Date, admin: boolean) => Promise<{ e: Export; rows: number } | null>): Page =>
+    download(path, async (url, now, viewer) => {
+      const made = await make(url, now, viewer.admin);
+      if (!made) return null;
+      const e = forViewer(made.e, viewer.admin);
+      const { sheets, bold } = sheetsOf(e);
+      const detail = { sheets: sheets.length, cells: sheets.reduce((n, s) => n + s.rows.reduce((t, r) => t + r.length, 0), 0) };
+      if (url.searchParams.get("format") === "csv") return { file: e.file, ext: "csv", type: "text/csv; charset=utf-8", body: csv(sheets[0] ?? { name: "", rows: [] }), rows: made.rows, detail };
+      return { file: e.file, ext: "xlsx", type: XLSX_TYPE, body: xlsx(sheets, bold), rows: made.rows, detail };
+    });
+
   const notFound = (nav: NavV2, what: string, rows: number): Rendered<NavV2> => ({
     status: 404,
     title: "Not found",
@@ -153,14 +191,43 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     ),
 
     "/service": serve("/service", async (url, now, viewer) => {
-      const { c, rows } = await load(url, now);
+      const rec = parseReconcile(url.searchParams);
+      const { c, rows } = await load(url, now, rec?.from);
       const id = url.searchParams.get("id") || biggestService(c);
       const m = id ? serviceV2(c, id) : null;
       if (!m) return notFound("service", "service", rows);
       if (m.chart) logChart("/service", m.chart);
-      const body = serviceV2View(m, { now, timeZone, url });
+      const bridge = rec ? reconcile(c, m.service.id, rec.from, rec.to, rec.amount) : null;
+      if (bridge) logBridge(bridge);
+      const body = serviceV2View(m, { now, timeZone, url }, bridge);
       const cc = claudeTeam && m.service.id === claudeTeam.service ? await readClaudeCode(c, viewer.admin) : null;
       return { status: 200, title: m.service.name, nav: "service", body: cc ? html`${body}${cc.body}` : body, rows: rows + (cc?.rows ?? 0) };
+    }),
+
+    // Every signed-in user (finance included): the unbilled accruals of a closed month (?close=YYYY-MM, default the last one).
+    "/month-end": serve("/month-end", async (url, now) => {
+      const { me, rows } = await loadMonthEnd(url, now);
+      return { status: 200, title: "Unbilled accruals", nav: "month-end", body: monthEndView(me, { now, timeZone, url }), rows };
+    }),
+
+    // Download .xlsx (or ?format=csv): what the page with the same query shows. Admin-only parts only for an admin (export.ts forViewer).
+    "/export/overview": exporter("/export/overview", async (url, now, admin) => {
+      const { c, rows } = await load(url, now);
+      const parts = admin ? await readAdminParts(c, now) : null;
+      return { e: overviewExport(overviewV2(c, parts?.reads ?? null), url, now, timeZone), rows: rows + (parts?.rows ?? 0) };
+    }),
+    "/export/service": exporter("/export/service", async (url, now) => {
+      const rec = parseReconcile(url.searchParams);
+      const { c, rows } = await load(url, now, rec?.from);
+      const id = url.searchParams.get("id") || biggestService(c);
+      const m = id ? serviceV2(c, id) : null;
+      if (!m) return null;
+      const bridge = rec ? reconcile(c, m.service.id, rec.from, rec.to, rec.amount) : null;
+      return { e: serviceExport(m, bridge, url, now, timeZone), rows };
+    }),
+    "/export/month-end": exporter("/export/month-end", async (url, now) => {
+      const { me, rows } = await loadMonthEnd(url, now);
+      return { e: monthEndExport(me, now, timeZone), rows };
     }),
 
     "/contributors": serve("/contributors", async (url, now) => {

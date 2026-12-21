@@ -311,6 +311,8 @@ export const neon: Connector<NeonOptions> = {
     name: "Neon",
     defaultCategory: "database",
     costType: "metered",
+    // Consumption priced here at the plan's list prices: an estimate until Neon's invoice posts.
+    dollars: "estimate",
     kinds: ["project", "sku"],
     credentials: [
       {

@@ -1,0 +1,235 @@
+/**
+ * Month-end for finance: the Unbilled accruals page, the Excel export of what a page shows, and the reconcile helper
+ * on a service page. Read over real HTTP behind the real login gate, as an authorized NON-admin (a finance user) and as
+ * an admin, from a real local Postgres seeded with SYNTHETIC data shaped like GitHub, Depot and Brex (month-end-seed.ts),
+ * with the clock pinned to Dec 21 2026.
+ */
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { strFromU8, unzipSync } from "fflate";
+import { connect, migrate, type Db } from "../src/db.ts";
+import { ME_NOW, ME_YAML, meConfig, PRIVATE_STRINGS, seedMonthEnd } from "./month-end-seed.ts";
+import { refuseUnlessTestDatabase } from "./helpers.ts";
+import { CARD_PLACEHOLDER, forViewer, type Export } from "../src/dashboard/export.ts";
+import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
+
+const URL_ = process.env.TEST_DATABASE_URL;
+const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+const ADMIN = "alex@example.com";
+/** Finance: authorized, not an admin. */
+const FINANCE = "mo@example.com";
+
+/** One cell of a sheet as the file stores it: its type attribute ("n" when absent), its value, and its style. */
+interface Cell {
+  ref: string;
+  t: string;
+  v: string;
+}
+
+/** Every sheet of an .xlsx, as rows of cells (inline strings and numbers: what the export writes). */
+function readXlsx(buf: Uint8Array): { names: string[]; sheets: Cell[][][]; files: Record<string, string> } {
+  const zip = unzipSync(buf);
+  const files = Object.fromEntries(Object.entries(zip).map(([k, v]) => [k, strFromU8(v)]));
+  const names = [...(files["xl/workbook.xml"] ?? "").matchAll(/<sheet name="([^"]*)"/g)].map((m) => m[1]);
+  const sheets = names.map((_, i) => {
+    const xml = files[`xl/worksheets/sheet${i + 1}.xml`] ?? "";
+    return [...xml.matchAll(/<row [^>]*>(.*?)<\/row>/g)].map((r) =>
+      [...r[1].matchAll(/<c r="([A-Z]+\d+)"(?: s="\d+")?(?: t="(\w+)")?>(?:<v>([^<]*)<\/v>|<is><t[^>]*>([^<]*)<\/t><\/is>)<\/c>/g)].map((c) => ({ ref: c[1], t: c[2] ?? "n", v: c[3] ?? c[4] ?? "" })),
+    );
+  });
+  return { names, sheets, files };
+}
+
+const texts = (cells: Cell[][]) => cells.flat().map((c) => c.v);
+
+describe("export privacy guard (forViewer)", () => {
+  /** An export as a page model could build it for an admin: an admin table, an admin column, a card-named row, digits. */
+  const built = (): Export => ({
+    file: "x",
+    period: "Nov 1–30, 2026",
+    generated: "Dec 21, 2026, 11:00 AM PST",
+    tables: [
+      {
+        name: "By contributor",
+        title: "t",
+        mode: "Accrued",
+        columns: [{ key: "name", label: "Contributor" }, { key: "holder", label: "Cardholder", admin: true }, { key: "mtd", label: "Nov", money: true }],
+        rows: [
+          { name: "Ops card", _card: "card", holder: "Ada Lovelace", mtd: 10 },
+          { name: "repo-a", holder: "Grace Hopper", mtd: 5 },
+        ],
+      },
+      { name: "Personal-looking charges", title: "p", mode: "Cash", admin: true, columns: [{ key: "day", label: "Day" }], rows: [{ day: "2026-11-09" }] },
+    ],
+  });
+
+  it("ME7: a non-admin's export drops admin tables and columns and a card's name, and refuses what would still name a person or card", () => {
+    const e = forViewer(built(), false);
+    assert.deepEqual(e.tables.map((t) => t.name), ["By contributor"]);
+    assert.deepEqual(e.tables[0].columns.map((c) => c.key), ["name", "mtd"]);
+    const blob = JSON.stringify(e);
+    for (const s of PRIVATE_STRINGS) assert.ok(!blob.includes(s), `no "${s}"`);
+    assert.equal(e.tables[0].rows[0].name, CARD_PLACEHOLDER);
+    // A column added later without its admin mark fails closed: by its name, or by card digits in its cells.
+    const unmarked = built();
+    unmarked.tables[0].columns.push({ key: "card_last4", label: "Card" });
+    assert.throws(() => forViewer(unmarked, false), /export_private_field/);
+    const digits = built();
+    digits.tables[0].columns.push({ key: "note", label: "Note" });
+    digits.tables[0].rows[1].note = "paid with ••4242";
+    assert.throws(() => forViewer(digits, false), /export_private_field/);
+    // An admin gets it all.
+    assert.equal(JSON.stringify(forViewer(built(), true)).includes("Ada Lovelace"), true);
+  });
+});
+
+describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let issuer: FakeIssuer;
+  let a: Awaited<ReturnType<typeof app>>;
+  let db: Db;
+  const cookies: Record<string, string> = {};
+
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+    await db.query("drop schema if exists public cascade; create schema public");
+    await migrate(db, MIGRATIONS);
+    await seedMonthEnd(db, meConfig());
+    issuer = await fakeIssuer();
+    a = await app(issuer, { dbUrl: URL_!, yaml: ME_YAML, authorizedUsers: [ADMIN, FINANCE], authorizedAdmins: [ADMIN], now: () => ME_NOW });
+    for (const who of [ADMIN, FINANCE]) cookies[who] = await signIn(a, issuer, who);
+  });
+  after(async () => {
+    await a?.close();
+    issuer?.server.close();
+    await db?.end();
+  });
+
+  const get = async (who: string, path: string) => {
+    const res = await fetch(`${a.url}${path}`, { redirect: "manual", headers: { cookie: cookies[who] } });
+    return { status: res.status, type: res.headers.get("content-type"), disposition: res.headers.get("content-disposition"), bytes: new Uint8Array(await res.arrayBuffer()) };
+  };
+  const page = async (who: string, path: string) => {
+    const r = await get(who, path);
+    return { ...r, body: new TextDecoder().decode(r.bytes) };
+  };
+  /** The data attributes of one accrual row: data-service="<id>" ... */
+  const rowOf = (body: string, id: string) => {
+    const m = new RegExp(`<tr data-service="${id}"([^>]*)>`).exec(body);
+    assert.ok(m, `a row for ${id}`);
+    return Object.fromEntries([...m[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
+  };
+
+  it("ME1: a non-admin sees Unbilled accruals for the last closed month: usage, charged so far (charges after month-end too), the amount to accrue", async () => {
+    const p = await page(FINANCE, "/month-end");
+    assert.equal(p.status, 200);
+    assert.match(p.body, /Unbilled accruals/);
+    assert.match(p.body, /November 2026/, "defaults to the last closed month");
+    assert.match(p.body, /as of Dec 21, 2026/);
+    // GitHub-like: November usage, charged Dec 3 (after month-end) for part of it.
+    const gh = rowOf(p.body, "github-actions");
+    assert.deepEqual([gh.usage, gh.charged, gh.accrue, gh.basis], ["35029.05", "1200.00", "33829.05", "provider"]);
+    assert.match(p.body, /Dec 3 \$1,200\.00/, "the charge that pays November, by its posted day");
+    // Depot: priced from usage, an estimate to true up to the bill (Dec 3).
+    const dp = rowOf(p.body, "depot");
+    assert.deepEqual([dp.usage, dp.charged, dp.accrue, dp.basis], ["4581.29", "4559.41", "21.88", "estimate"]);
+    // A card-paid service: its charges are its spend, nothing to accrue.
+    const sa = rowOf(p.body, "saas");
+    assert.deepEqual([sa.usage, sa.charged, sa.accrue, sa.basis], ["300.00", "300.00", "0.00", "card"]);
+    // The biggest accrual first; totals.
+    assert.ok(p.body.indexOf('data-service="github-actions"') < p.body.indexOf('data-service="depot"') && p.body.indexOf('data-service="depot"') < p.body.indexOf('data-service="saas"'), "sorted by the amount to accrue");
+    assert.match(p.body, /data-total-usage="39910.34"[^>]*data-total-charged="6059.41"[^>]*data-total-accrue="33850.93"/);
+    // GitHub's card is charged mid-month: its period mapping is flagged.
+    assert.match(p.body, /<tr data-service="github-actions"[\s\S]*?class="note"[^>]*>[^<]*mid-month/);
+  });
+
+  it("ME2: the month-end page and a past month by ?close=", async () => {
+    const p = await page(FINANCE, "/month-end?close=2026-10");
+    assert.equal(p.status, 200);
+    const gh = rowOf(p.body, "github-actions");
+    assert.deepEqual([gh.usage, gh.charged, gh.accrue], ["1722.85", "1780.04", "-57.19"], "October, paid Nov 27");
+    const dp = rowOf(p.body, "depot");
+    assert.deepEqual([dp.usage, dp.charged, dp.accrue], ["6452.81", "6055.85", "396.96"]);
+  });
+
+  it("ME3: Download .xlsx on the accruals page exports what it shows: numeric cells, a header with period, mode and generated-at in Pacific", async () => {
+    const p = await page(FINANCE, "/month-end");
+    assert.match(p.body, /href="\/export\/month-end\?[^"]*">Download \.xlsx<\/a>/);
+    const x = await get(FINANCE, "/export/month-end");
+    assert.equal(x.status, 200);
+    assert.equal(x.type, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    assert.match(x.disposition ?? "", /attachment; filename="highwater-month-end-2026-11\.xlsx"/);
+    const book = readXlsx(x.bytes);
+    assert.deepEqual(book.names, ["Unbilled accruals"]);
+    const rows = book.sheets[0];
+    const all = texts(rows);
+    assert.ok(all.includes("Period") && all.includes("Nov 1–30, 2026 (month-end Nov 30, 2026)"));
+    assert.ok(all.includes("Mode") && all.some((v) => /^Accrued/.test(v)));
+    assert.ok(all.some((v) => /^Dec 21, 2026, 11:00 AM PST$/.test(v)), "generated-at in Pacific");
+    const gh = rows.find((r) => r[0]?.v === "GitHub Actions");
+    assert.ok(gh, "a GitHub Actions row");
+    const nums = gh.filter((c) => c.t === "n").map((c) => Number(c.v));
+    assert.deepEqual(nums, [35029.05, 1200, 33829.05], "usage, charged so far, to accrue: numeric cells");
+    const total = rows.find((r) => r[0]?.v === "Total");
+    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6059.41, 33850.93]);
+  });
+
+  it("ME4: the overview and service tables export too, with the page's period and Accrued/Cash mode", async () => {
+    const o = await page(FINANCE, "/?month=2026-11&basis=cash");
+    assert.match(o.body, /href="\/export\/overview\?month=2026-11&amp;basis=cash">Download \.xlsx<\/a>/);
+    const ob = readXlsx((await get(FINANCE, "/export/overview?month=2026-11&basis=cash")).bytes);
+    assert.deepEqual(ob.names, ["Services", "Chart"]);
+    assert.ok(texts(ob.sheets[1]).some((v) => /^Cash \(as charged\)/.test(v)), "the chart sheet is on the cash basis asked");
+    const ghRow = ob.sheets[0].find((r) => r[0]?.v === "GitHub Actions");
+    assert.equal(ghRow?.find((c) => c.t === "n")?.v, "35029.05", "the services table is what the page shows: November, accrued");
+    const s = await page(FINANCE, "/service?id=depot&month=2026-11");
+    assert.match(s.body, /href="\/export\/service\?id=depot&amp;month=2026-11">Download \.xlsx<\/a>/);
+    const sb = readXlsx((await get(FINANCE, "/export/service?id=depot&month=2026-11")).bytes);
+    assert.ok(sb.names[0].startsWith("By "), "the drill-down's first table");
+    assert.ok(sb.sheets[0].flat().some((c) => c.t === "n" && Number(c.v) === 4581.29));
+    const csv = await page(FINANCE, "/export/month-end?format=csv");
+    assert.equal(csv.type, "text/csv; charset=utf-8");
+    assert.match(csv.body, /^"Unbilled accruals"/);
+    assert.match(csv.body, /"GitHub Actions",[^\n]*35029\.05,1200\.00,33829\.05/);
+  });
+
+  it("ME5: a non-admin's exports never carry a person, card nickname or card digits, nor a person or card column (the server enforces it)", async () => {
+    for (const path of ["/export/month-end", "/export/overview?month=2026-11", "/export/overview?month=2026-11&basis=cash&span=3", "/export/service?id=saas&month=2026-11", "/export/service?id=github-actions&month=2026-11", "/export/service?id=saas&month=2026-11&admin=1"]) {
+      const x = await get(FINANCE, path);
+      assert.equal(x.status, 200, path);
+      const book = readXlsx(x.bytes);
+      const blob = Object.values(book.files).join("\n");
+      for (const s of PRIVATE_STRINGS) assert.ok(!blob.includes(s), `${path}: no "${s}"`);
+      const heads = texts(book.sheets.flat()).filter((v) => /holder|card ?(name|nickname|last|digits)|person|owner|email/i.test(v));
+      assert.deepEqual(heads, [], `${path}: no person or card field`);
+    }
+    // The same exports for an admin do carry them: the guard is what keeps them from a non-admin.
+    const ad = readXlsx((await get(ADMIN, "/export/overview?month=2026-11")).bytes);
+    assert.ok(ad.names.includes("Personal-looking charges"), "the admin-only sheet");
+    assert.ok(Object.values(ad.files).join("\n").includes("Ada Lovelace"));
+  });
+
+  it("ME6: the reconcile helper on a service page bridges highwater's number to the figure entered, line by line, to the cent", async () => {
+    const base = "/service?id=github-actions&month=2026-11";
+    const blank = await page(FINANCE, base);
+    assert.match(blank.body, /<form[^>]* action="\/service"[^>]*>[\s\S]*name="rec_amount"/, "the form is on the service page");
+    const p = await page(FINANCE, `${base}&rec_from=2026-09&rec_to=2026-11&rec_amount=4403.73`);
+    const line = (k: string) => new RegExp(`data-line="${k}" data-amount="([^"]+)"`).exec(p.body)?.[1];
+    assert.equal(line("usage"), "38316.40", "highwater: usage Sep–Nov");
+    assert.equal(line("not-yet-charged"), "-35029.05", "November usage, charged after Nov 30");
+    assert.equal(line("earlier-usage"), "1117.39", "Sep 23: pays August");
+    assert.equal(line("billing-difference"), "-1.01", "billed vs usage for Sep and Oct");
+    assert.equal(line("cash"), "4403.73", "the card charges posted Sep 1–Nov 30");
+    assert.equal(line("unexplained"), "0.00");
+    assert.match(p.body, /Ties to your figure/);
+    const off = await page(FINANCE, `${base}&rec_from=2026-09&rec_to=2026-11&rec_amount=4500`);
+    assert.equal(new RegExp(`data-line="unexplained" data-amount="([^"]+)"`).exec(off.body)?.[1], "96.27");
+    // The bridge goes into the service export too.
+    const book = readXlsx((await get(FINANCE, `/export/service?id=github-actions&month=2026-11&rec_from=2026-09&rec_to=2026-11&rec_amount=4403.73`)).bytes);
+    assert.ok(book.names.includes("Reconcile"));
+    const rec = book.sheets[book.names.indexOf("Reconcile")];
+    assert.ok(rec.flat().some((c) => c.t === "n" && Number(c.v) === -35029.05));
+  });
+});

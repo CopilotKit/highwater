@@ -13,10 +13,13 @@ version: 1
 org: { name: Example Co, time_zone: America/Los_Angeles }
 connectors:
   depot: { type: depot, price_per_minute: { default: 0.006 } }
+  github: { type: github, orgs: [example-org], auth: { token_env: TEST_GH_TOKEN } }
   brex: { type: brex, merchants: [{ match: "late", service: late }, { match: "annual", service: annual }] }
 services:
   late: { name: Late Co, category: ci, primary_connector: depot }
   annual: { name: Annual Co, category: ci, primary_connector: depot }
+  retry: { name: Retry Co, category: ci, primary_connector: github }
+  slow: { name: Slow Co, category: ci, primary_connector: github }
   card-fees: { name: Card fees, category: dev-tools, cost_type: card, primary_connector: brex }
 `;
 
@@ -72,11 +75,51 @@ const cardOnly = (service: string, date: string, net: number): FactInput => ({
  * credit that must not net against anything else's accrual.
  * Card fees (card-paid): a service whose NAME reads like a card field, paid on a card booked with no line item, so the
  * card ("Ops card") is its contributor.
+ * Retry Co and Slow Co are vendor-reported dollars (github-type), where a month's usage is what its bill should be.
+ * Retry Co: Sep, Oct and Nov 100.00 each. Charged Oct 2 100.00 (September), Nov 28 60.00 (part of October), and a Dec 3
+ * retry of 40.00 for the rest of October. November is not paid yet.
+ * Slow Co: Oct and Nov 100.00 each. October's bill is paid Dec 20, past its 45-day window. November is not paid yet.
  */
 export async function seedEdge(db: Db, config: SpendConfig): Promise<void> {
   await syncRegistry(db, config);
-  await upsertFacts(db, "depot", "metered", [usage("late", "2026-10-15", 1000), usage("late", "2026-11-15", 1000), usage("annual", "2026-11-15", 1000)], 2, ME_TODAY);
-  await upsertFacts(db, "brex", "card", [charge("late", "2026-12-02", "LATE CO", 1000), charge("annual", "2026-12-05", "ANNUAL CO", 12000), cardOnly("card-fees", "2026-11-03", 50), cardOnly("card-fees", "2026-10-03", 50)], 2, ME_TODAY);
+  await upsertFacts(
+    db,
+    "depot",
+    "metered",
+    [
+      usage("late", "2026-10-15", 1000),
+      usage("late", "2026-11-15", 1000),
+      usage("annual", "2026-11-15", 1000),
+    ],
+    2,
+    ME_TODAY,
+  );
+  // Vendor-reported dollars (a github-type source): a month's usage is its bill, so a shortfall is still owed.
+  await upsertFacts(
+    db,
+    "github",
+    "metered",
+    [usage("retry", "2026-09-15", 100), usage("retry", "2026-10-15", 100), usage("retry", "2026-11-15", 100), usage("slow", "2026-10-15", 100), usage("slow", "2026-11-15", 100)],
+    2,
+    ME_TODAY,
+  );
+  await upsertFacts(
+    db,
+    "brex",
+    "card",
+    [
+      charge("late", "2026-12-02", "LATE CO", 1000),
+      charge("annual", "2026-12-05", "ANNUAL CO", 12000),
+      cardOnly("card-fees", "2026-11-03", 50),
+      cardOnly("card-fees", "2026-10-03", 50),
+      charge("retry", "2026-10-02", "RETRY CO", 100),
+      charge("retry", "2026-11-28", "RETRY CO", 60),
+      charge("retry", "2026-12-03", "RETRY CO", 40),
+      charge("slow", "2026-12-20", "SLOW CO", 100),
+    ],
+    2,
+    ME_TODAY,
+  );
   const run = async (connector: string) => finishRun(db, await startRun(db, connector, new Date(ME_NOW.getTime() - 3_600_000)), true, 10, 0, ME_TODAY, null);
-  for (const c of ["depot", "brex"]) await run(c);
+  for (const c of ["depot", "github", "brex"]) await run(c);
 }

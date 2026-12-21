@@ -7,7 +7,7 @@ import { addDays, addMonths, DAY_MS, isoDay } from "../../time.ts";
 import { forViewer, sheetsOf, type Export } from "../export.ts";
 import { csv, xlsx } from "../xlsx.ts";
 import { monthEndExport, overviewExport, serviceExport } from "./exports.ts";
-import { boundReconcile, closeMonthOf, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd, type ReconcileAsk } from "./month-end.ts";
+import { boundReconcile, closeMonthOf, MATCH_HISTORY_MONTHS, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd, type ReconcileAsk } from "./month-end.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
 import { readAlerts, readCardPeople, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
@@ -170,7 +170,7 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     // A first read to know today's local date and the months with data; then from the month asked, if older than the window.
     const today = isoDay(now);
     const guess = asked && /^\d{4}-(0[1-9]|1[0-2])$/.test(asked) ? `${asked}-01` : `${today.slice(0, 7)}-01`;
-    const { c, rows } = await load(url, now, addMonths(guess, -1));
+    const { c, rows } = await load(url, now, addMonths(guess, -MATCH_HISTORY_MONTHS));
     const month = closeMonthOf(c, asked);
     const me = monthEndAccruals(c, month);
     log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue });
@@ -224,7 +224,7 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
 
     "/service": serve("/service", async (url, now, viewer) => {
       const asked = parseReconcile(url.searchParams);
-      const { c, rows } = await load(url, now, asked && !("error" in asked) ? asked.from : null);
+      const { c, rows } = await load(url, now, asked && !("error" in asked) ? addMonths(asked.from, -MATCH_HISTORY_MONTHS) : null);
       const id = url.searchParams.get("id") || biggestService(c);
       const m = id ? serviceV2(c, id) : null;
       if (!m) return notFound("service", "service", rows);
@@ -252,7 +252,7 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     }),
     "/export/service": exporter("/export/service", async (url, now, admin) => {
       const asked = parseReconcile(url.searchParams);
-      const { c, rows } = await load(url, now, asked && !("error" in asked) ? asked.from : null);
+      const { c, rows } = await load(url, now, asked && !("error" in asked) ? addMonths(asked.from, -MATCH_HISTORY_MONTHS) : null);
       const id = url.searchParams.get("id") || biggestService(c);
       const m = id ? serviceV2(c, id) : null;
       if (!m) return null;

@@ -56,7 +56,7 @@ export function monthEndExport(me: MonthEnd, now: Date, timeZone: string): Expor
     charged: r.charged,
     accrue: r.accrue,
     credit: r.credit || null,
-    charges: r.basis === "card" || r.basis === "invoice" ? "its charges are its spend" : r.charges.map((c) => `${fmtDay(c.day)} ${c.amount.toFixed(2)}`).join("; ") || "none yet",
+    charges: r.basis === "card" || r.basis === "invoice" ? "its charges are its spend" : r.charges.map((c) => `${fmtDay(c.day)} ${c.amount.toFixed(2)}${c.of != null ? ` (part of ${c.of.toFixed(2)})` : ""}`).join("; ") || "none yet",
     until: r.postsUntil ? `${fmtDay(r.postsUntil)}, ${r.postsUntil.slice(0, 4)}` : "",
     note: r.note ?? "",
   }));
@@ -68,7 +68,7 @@ export function monthEndExport(me: MonthEnd, now: Date, timeZone: string): Expor
       {
         name: "Unbilled accruals",
         title: "Unbilled accruals",
-        mode: `Accrued usage against the charges that pay it, posted through ${fmtDay(me.asOf)}, ${me.asOf.slice(0, 4)} (a charge pays the month before it posts)`,
+        mode: `Accrued usage against the charges that pay it, posted through ${fmtDay(me.asOf)}, ${me.asOf.slice(0, 4)} (each charge settles the oldest unpaid month first)`,
         notes: ["Basis: an estimate is priced by highwater from the vendor's usage: true it up to the vendor's invoice."],
         columns,
         rows,

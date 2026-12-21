@@ -95,7 +95,75 @@ describe("export privacy guard (forViewer)", () => {
 describe("payment matching (matchPayments)", () => {
   const svc: ServiceRow = { id: "vendor", name: "Vendor", category: "ci", primaryConnector: "depot", owner: null, costType: "metered" };
   const fact = (day: string, net: number): FactRow => ({ service: "vendor", connector: "depot", day, kind: "usage", basis: "usage", list: net, net, contributor: 1 });
-  const paid = (payments: [string, number][]): Paid => ({ svc, cash: false, basis: "estimate", dueDays: 45, payments: new Map(payments) });
+  const paid = (payments: [string, number][], basis: Paid["basis"] = "provider"): Paid => ({ svc, cash: false, basis, dueDays: 45, payments: new Map(payments) });
+
+  it("ME10 (property): for any series of charges, the dollars applied equal the charges, and to-accrue = usage - applied per month", () => {
+    // A seeded generator: the same 500 series every run.
+    let seed = 20261221;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const months = ["2026-07-01", "2026-08-01", "2026-09-01", "2026-10-01", "2026-11-01"];
+    const addM = (m: string, n: number) => {
+      const d = new Date(`${m}T00:00:00Z`);
+      d.setUTCMonth(d.getUTCMonth() + n);
+      return d.toISOString().slice(0, 10);
+    };
+    for (let run = 0; run < 500; run++) {
+      const usage = new Map(months.map((m) => [m, rand() < 0.2 ? 0 : Math.round(rand() * 50000)])); // cents
+      const facts = [...usage].filter(([, c]) => c > 0).map(([m, c]) => fact(`${m.slice(0, 8)}15`, c / 100));
+      const charges = new Map<string, number>();
+      const n = 1 + Math.floor(rand() * 8);
+      for (let i = 0; i < n; i++) {
+        const day = `2026-${String(8 + Math.floor(rand() * 5)).padStart(2, "0")}-${String(1 + Math.floor(rand() * 28)).padStart(2, "0")}`;
+        const amount = rand() < 0.1 ? -Math.round(rand() * 5000) : Math.round(rand() * 60000); // cents; some refunds
+        charges.set(day, (charges.get(day) ?? 0) + amount);
+      }
+      const m = matchPayments(paid([...charges].map(([d, c]) => [d, c / 100])), facts, "2026-12-31");
+      const applied = new Map<string, number>();
+      for (const [month, ps] of m.byMonth) applied.set(month, ps.reduce((t, q) => t + Math.round(q.amount * 100), 0));
+      // 1. Conservation: every dollar of every charge is applied, once.
+      const sumOf = (xs: Iterable<number>) => [...xs].reduce((t, x) => t + x, 0);
+      assert.equal(sumOf(applied.values()), sumOf(charges.values()), `run ${run}: applied = charged`);
+      // 2. The oldest-first ledger, kept independently: each charge settles the oldest balance among the 3 months before
+      //    its own, the rest (or a refund) to the month just before it. It must give the same dollars per month.
+      const left = new Map(usage);
+      const want = new Map<string, number>();
+      for (const [day, c] of [...charges].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const payable = [3, 2, 1].map((k) => addM(`${day.slice(0, 7)}-01`, -k));
+        let rest = c;
+        for (const pm of payable) {
+          if (rest <= 0) break;
+          const take = Math.min(rest, left.get(pm) ?? 0);
+          if (take <= 0) continue;
+          left.set(pm, (left.get(pm) ?? 0) - take);
+          want.set(pm, (want.get(pm) ?? 0) + take);
+          rest -= take;
+        }
+        if (rest !== 0) want.set(payable[2], (want.get(payable[2]) ?? 0) + rest);
+      }
+      for (const month of new Set([...want.keys(), ...applied.keys()])) assert.equal(applied.get(month) ?? 0, want.get(month) ?? 0, `run ${run}: ${month}`);
+      // 3. Per month, without refunds: the balance still open is usage - applied (none of a month's dollars is lost or
+      //    counted twice), and a month is only applied more than its usage once every month before it is settled.
+      if ([...charges.values()].every((c) => c >= 0)) {
+        for (const month of months) {
+          const u = usage.get(month) ?? 0;
+          const a = applied.get(month) ?? 0;
+          assert.equal(Math.max(0, u - a), left.get(month) ?? u, `run ${run}: ${month} to accrue = usage - applied`);
+        }
+      }
+    }
+  });
+
+  it("ME11: an estimated month is settled by the charge that pays it: its shortfall is variance, not a balance the next bill pays", () => {
+    // Depot-shaped: October estimated 6,452.81 and billed 6,055.85 on Nov 2; November estimated 4,581.29, billed Dec 3.
+    const facts = [fact("2026-10-12", 6452.81), fact("2026-11-12", 4581.29)];
+    const p = paid([["2026-11-02", 6055.85], ["2026-12-03", 4559.41]], "estimate");
+    const m = matchPayments(p, facts, "2026-12-21");
+    assert.deepEqual(m.byMonth.get("2026-11-01"), [{ day: "2026-12-03", amount: 4559.41 }], "all of the Dec 3 bill is November's");
+    // The same charges on vendor-reported dollars: October's 396.96 is still owed, so the Dec 3 charge pays it first.
+    const v = matchPayments(paid([["2026-11-02", 6055.85], ["2026-12-03", 4559.41]]), facts, "2026-12-21");
+    assert.deepEqual(v.byMonth.get("2026-10-01")?.map((q) => q.amount), [6055.85, 396.96]);
+    assert.deepEqual(v.byMonth.get("2026-11-01")?.map((q) => q.amount), [4162.45]);
+  });
 
   it("ME8: a charge dated after the as-of day pays nothing yet", () => {
     const facts = [fact("2026-11-15", 500)];
@@ -150,8 +218,8 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.match(p.body, /as of Dec 21, 2026/);
     // GitHub-like: November usage, charged Dec 3 (after month-end) for part of it.
     const gh = rowOf(p.body, "github-actions");
-    assert.deepEqual([gh.usage, gh.charged, gh.accrue, gh.basis], ["35029.05", "1200.00", "33829.05", "provider"]);
-    assert.match(p.body, /Dec 3 \$1,200\.00/, "the charge that pays November, by its posted day");
+    assert.deepEqual([gh.usage, gh.charged, gh.accrue, gh.basis], ["35029.05", "1198.99", "33830.06", "provider"]);
+    assert.match(p.body, /Dec 3 \$1,198\.99 \(part of \$1,200\.00\)/, "the part of the Dec 3 charge that pays November (1.01 of it finished October)");
     // Depot: priced from usage, an estimate to true up to the bill (Dec 3).
     const dp = rowOf(p.body, "depot");
     assert.deepEqual([dp.usage, dp.charged, dp.accrue, dp.basis], ["4581.29", "4559.41", "21.88", "estimate"]);
@@ -160,7 +228,7 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.deepEqual([sa.usage, sa.charged, sa.accrue, sa.basis], ["300.00", "300.00", "0.00", "card"]);
     // The biggest accrual first; totals.
     assert.ok(p.body.indexOf('data-service="github-actions"') < p.body.indexOf('data-service="depot"') && p.body.indexOf('data-service="depot"') < p.body.indexOf('data-service="saas"'), "sorted by the amount to accrue");
-    assert.match(p.body, /data-total-usage="39910.34"[^>]*data-total-charged="6059.41"[^>]*data-total-accrue="33850.93"/);
+    assert.match(p.body, /data-total-usage="39910.34"[^>]*data-total-charged="6058.40"[^>]*data-total-accrue="33851.94"/);
     // GitHub's card is charged mid-month: its period mapping is flagged.
     assert.match(p.body, /<tr data-service="github-actions"[\s\S]*?class="note"[^>]*>[^<]*mid-month/);
   });
@@ -169,8 +237,8 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const p = await page(FINANCE, "/month-end?close=2026-10");
     assert.equal(p.status, 200);
     const gh = rowOf(p.body, "github-actions");
-    // Charged 57.19 more than October's usage: a credit, not a negative accrual.
-    assert.deepEqual([gh.usage, gh.charged, gh.accrue, gh.credit], ["1722.85", "1780.04", "0.00", "57.19"], "October, paid Nov 27");
+    // The Nov 27 charge first settles the 58.20 September was short, so October is 1.01 short until the Dec 3 charge.
+    assert.deepEqual([gh.usage, gh.charged, gh.accrue, gh.credit], ["1722.85", "1722.85", "0.00", "0.00"], "October: 1,721.84 of the Nov 27 charge and 1.01 of the Dec 3 one");
     const dp = rowOf(p.body, "depot");
     assert.deepEqual([dp.usage, dp.charged, dp.accrue], ["6452.81", "6055.85", "396.96"]);
   });
@@ -192,9 +260,9 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const gh = rows.find((r) => r[0]?.v === "GitHub Actions");
     assert.ok(gh, "a GitHub Actions row");
     const nums = gh.filter((c) => c.t === "n").map((c) => Number(c.v));
-    assert.deepEqual(nums, [35029.05, 1200, 33829.05], "usage, charged so far, to accrue: numeric cells");
+    assert.deepEqual(nums, [35029.05, 1198.99, 33830.06], "usage, charged so far, to accrue: numeric cells");
     const total = rows.find((r) => r[0]?.v === "Total");
-    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6059.41, 33850.93, 0], "usage, charged, to accrue, prepaid / credits");
+    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6058.4, 33851.94, 0], "usage, charged, to accrue, prepaid / credits");
   });
 
   it("ME9: a method other than GET or HEAD is refused with 405, never cached", async () => {
@@ -223,7 +291,7 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const csv = await page(FINANCE, "/export/month-end?format=csv");
     assert.equal(csv.type, "text/csv; charset=utf-8");
     assert.match(csv.body, /^"Unbilled accruals"/);
-    assert.match(csv.body, /"GitHub Actions",[^\n]*35029\.05,1200\.00,33829\.05/);
+    assert.match(csv.body, /"GitHub Actions",[^\n]*35029\.05,1198\.99,33830\.06/);
   });
 
   it("ME5: a non-admin's exports never carry a person, card nickname or card digits, nor a person or card column (the server enforces it)", async () => {
@@ -328,12 +396,31 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
     const an = rowOf(p.body, "annual");
     assert.deepEqual([an.usage, an.charged, an.accrue, an.credit], ["1000.00", "12000.00", "0.00", "11000.00"]);
     assert.match(noteOf(p.body, "annual"), /Prepaid or overpaid/);
-    // To accrue is Late Co's 1,000.00 only: the 11,000.00 credit does not wipe it out.
-    assert.match(p.body, /data-total-accrue="1000\.00" data-total-credit="11000\.00"/);
-    assert.match(p.body, /To accrue at Nov 30, 2026: \$1,000\.00/);
+    // To accrue is Late Co's 1,000.00, Retry Co's 100.00 and Slow Co's 100.00: the 11,000.00 credit does not wipe it out.
+    assert.match(p.body, /data-total-accrue="1200\.00" data-total-credit="11000\.00"/);
+    assert.match(p.body, /To accrue at Nov 30, 2026: \$1,200\.00/);
     const book = readXlsx((await get(FINANCE, "/export/month-end?close=2026-11")).bytes);
     const total = book.sheets[0].find((r) => r[0]?.v === "Total") ?? [];
-    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2050, 12050, 1000, 11000], "usage, charged, to accrue, prepaid / credits (Card fees adds 50.00 of card charges)");
+    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2250, 12050, 1200, 11000], "usage, charged, to accrue, prepaid / credits (Card fees adds 50.00 of card charges)");
+  });
+
+  it("E8: charges settle dollars, oldest unpaid balance first: a retry finishes October's bill, not November's", async () => {
+    const nov = await page(FINANCE, "/month-end?close=2026-11");
+    const n = rowOf(nov.body, "retry");
+    assert.deepEqual([n.usage, n.charged, n.accrue], ["100.00", "0.00", "100.00"], "November is not paid at all");
+    const oct = await page(FINANCE, "/month-end?close=2026-10");
+    const o = rowOf(oct.body, "retry");
+    assert.deepEqual([o.usage, o.charged, o.accrue], ["100.00", "100.00", "0.00"], "October: 60.00 on Nov 28 and the 40.00 retry on Dec 3");
+    const sep = await page(FINANCE, "/month-end?close=2026-09");
+    const s = rowOf(sep.body, "retry");
+    assert.deepEqual([s.usage, s.charged, s.accrue], ["100.00", "100.00", "0.00"]);
+    // Every row of every closed month: to accrue less credit is usage less what was applied to the month.
+    for (const p of [sep, oct, nov]) {
+      for (const r of p.body.matchAll(/<tr data-service="[^"]+"([^>]*)>/g)) {
+        const a = Object.fromEntries([...r[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map((x) => [x[1], Number(x[2])]));
+        assert.equal(Math.round((a.accrue - a.credit) * 100), Math.round((a.usage - a.charged) * 100), r[0]);
+      }
+    }
   });
 
   it("E3: in the reconcile, a month paid after the period (inside its payment window) is timing, not 'no charge found'", async () => {

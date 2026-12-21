@@ -337,7 +337,8 @@ export const brex: Connector<BrexOptions> = spendSource<BrexOptions>({
     lookback: { days: 10 },
     // 1: per-charge card rows (card_charge) for the "paying an account we can't see" check; stored history is rebuilt once.
     // 2: a decline's `attempted` (payment_event, migration 008): every stored decline is marked once, from the raw store.
-    deriveVersion: 2,
+    // 3: each card charge's line item (card_charge.item, migration 011) for the By person card: stored history is rebuilt once.
+    deriveVersion: 3,
   },
   options: optionsSchema,
   fetch: fetchBrex,

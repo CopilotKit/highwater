@@ -438,11 +438,11 @@ export async function upsertCardCharges(db: Db, connector: string, charges: Card
     await inTransaction(db, log, `card charges ${connector}`, async (c) => {
       for (const x of charges) {
         await c.query(
-          `insert into card_charge (connector, external_id, service_id, day, amount, card, card_last4, cardholder)
-           values ($1, $2, $3, $4, $5, $6, $7, $8)
+          `insert into card_charge (connector, external_id, service_id, day, amount, card, card_last4, cardholder, item)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            on conflict (connector, external_id) do update set service_id = excluded.service_id, day = excluded.day, amount = excluded.amount,
-             card = excluded.card, card_last4 = excluded.card_last4, cardholder = excluded.cardholder, collected_at = now()`,
-          [connector, x.externalId, x.service, x.date, x.amount, x.card, x.cardLast4, x.cardholder],
+             card = excluded.card, card_last4 = excluded.card_last4, cardholder = excluded.cardholder, item = excluded.item, collected_at = now()`,
+          [connector, x.externalId, x.service, x.date, x.amount, x.card, x.cardLast4, x.cardholder, x.item ?? null],
         );
       }
       if (opts.window) {
@@ -499,6 +499,27 @@ export async function loadCardCharges(db: Db, services: string[]): Promise<CardC
     [services],
   );
   return r.rows.map((x) => ({ connector: x.connector, externalId: x.external_id, service: x.service_id, day: x.day, amount: x.amount, card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder }));
+}
+
+/** One service's card charges posted in a span, per holder, card and line item (the dashboard's By person card). */
+export interface CardPersonRow {
+  cardholder: string | null;
+  card: string | null;
+  cardLast4: string | null;
+  /** null: charged before the item was recorded (migration 011), until the next read or a rederive. */
+  item: string | null;
+  charges: number;
+  total: number;
+}
+
+/** A service's card charges (purchases) posted in [fromDay, toDay], summed by holder, card and line item. */
+export async function loadCardPeople(db: Db, service: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
+  const r = await db.query<{ cardholder: string | null; card: string | null; card_last4: string | null; item: string | null; charges: number; total: number }>(
+    `select cardholder, card, card_last4, item, count(*)::int as charges, sum(amount)::float8 as total from card_charge
+      where service_id = $1 and day between $2 and $3 group by 1, 2, 3, 4 order by 1, 2, 3, 4`,
+    [service, fromDay, toDay],
+  );
+  return r.rows.map((x) => ({ cardholder: x.cardholder, card: x.card, cardLast4: x.card_last4, item: x.item, charges: x.charges, total: Number(x.total) }));
 }
 
 export interface AccountPaymentRow {

@@ -294,6 +294,8 @@ export interface CardChargeInput {
   cardLast4: string | null;
   /** Who holds the card (the configured owner, else the Brex user it is issued to), when known. */
   cardholder: string | null;
+  /** The line item the charge landed on (the plan or product, else the cleaned descriptor), as in its fact's path. */
+  item?: string | null;
 }
 
 /**

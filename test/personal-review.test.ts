@@ -154,7 +154,7 @@ web: { public_url: "https://spend.example.com" }
     const slack = fakeSlack();
     const logs: Record<string, unknown>[] = [];
     const log = (m: Record<string, unknown>) => logs.push(m);
-    const fetchImpl: FetchLike = (url, init) => (new URL(url).hostname.endsWith("slack.com") ? slack.fetchImpl(url, init) : brex(url, init));
+    const fetchImpl: FetchLike = (url, init) => (["slack.com", "hooks.slack.com"].includes(new URL(url).hostname) ?slack.fetchImpl(url, init) : brex(url, init));
     const summary = await collectOnce({ config, db, env, now: at, fetchImpl, log, outputs: makeOutputs(config, live, env, fetchImpl, log, async () => {}), notion: null, force: true });
     return { summary, slack, logs };
   };

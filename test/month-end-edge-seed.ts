@@ -1,0 +1,61 @@
+/**
+ * SYNTHETIC month-end edge cases (invented vendors and amounts), each on its own service so one case never moves
+ * another's numbers. Every service but the card-paid one is read from its vendor (depot here, standing in for any
+ * usage API) and paid by card charges in the ledger (payment only). The clock is month-end-seed.ts ME_NOW (Dec 21 2026).
+ */
+import { parseConfig, type SpendConfig } from "../src/config/index.ts";
+import type { FactInput } from "../src/connectors/types.ts";
+import { finishRun, startRun, syncRegistry, upsertFacts, type Db } from "../src/db.ts";
+import { ME_NOW, ME_TODAY } from "./month-end-seed.ts";
+
+export const EDGE_YAML = `
+version: 1
+org: { name: Example Co, time_zone: America/Los_Angeles }
+connectors:
+  depot: { type: depot, price_per_minute: { default: 0.006 } }
+  brex: { type: brex, merchants: [{ match: "late", service: late }] }
+services:
+  late: { name: Late Co, category: ci, primary_connector: depot }
+`;
+
+export const edgeConfig = (): SpendConfig => parseConfig(EDGE_YAML);
+
+const usage = (service: string, date: string, net: number): FactInput => ({
+  service,
+  date,
+  kind: "usage",
+  basis: "usage",
+  path: [{ kind: "sku", id: "minutes", name: "minutes" }],
+  list: net,
+  discount: 0,
+  net,
+  currency: "USD",
+  quantity: null,
+  unit: null,
+});
+
+const charge = (service: string, date: string, item: string, net: number): FactInput => ({
+  service,
+  date,
+  kind: "usage",
+  basis: "charge",
+  path: [{ kind: "other", id: item, name: item }],
+  list: net,
+  discount: 0,
+  net,
+  currency: "USD",
+  quantity: null,
+  unit: null,
+});
+
+/**
+ * Late Co: Oct 1,000.00 and Nov 1,000.00 of usage. October's bill is paid late, on Dec 2 (inside both October's and
+ * November's payment windows); November's is not paid yet. So November is unbilled, October is paid.
+ */
+export async function seedEdge(db: Db, config: SpendConfig): Promise<void> {
+  await syncRegistry(db, config);
+  await upsertFacts(db, "depot", "metered", [usage("late", "2026-10-15", 1000), usage("late", "2026-11-15", 1000)], 2, ME_TODAY);
+  await upsertFacts(db, "brex", "card", [charge("late", "2026-12-02", "LATE CO", 1000)], 2, ME_TODAY);
+  const run = async (connector: string) => finishRun(db, await startRun(db, connector, new Date(ME_NOW.getTime() - 3_600_000)), true, 10, 0, ME_TODAY, null);
+  for (const c of ["depot", "brex"]) await run(c);
+}

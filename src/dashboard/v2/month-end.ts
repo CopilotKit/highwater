@@ -13,8 +13,9 @@ import type { Ctx } from "./model.ts";
  *
  * Which charge pays which usage month is one rule, the monthly-in-arrears billing period of the "paying an account we
  * can't see" check (spend/unseen.ts billWindow: a month's bill is charged from the 1st of the next month to its due days
- * after): a card charge or invoice that pays a vendor read directly pays the latest usage month whose bill window holds
- * its posted day, so a charge posted in December pays November. A service counted from its own charges (a card-paid
+ * after): a card charge or invoice that pays a vendor read directly pays the OLDEST unpaid usage month whose bill window
+ * holds its posted day (matchPayments, first in first out), so a late October bill paid Dec 2 pays October and leaves
+ * November unbilled; a charge that could pay two unpaid months says so. A service counted from its own charges (a card-paid
  * service) is cash already: nothing to accrue.
  */
 
@@ -42,6 +43,8 @@ export interface AccrualRow {
   postsUntil: string | null;
   /** Why the month's mapping is not exact, when it is not. */
   note: string | null;
+  /** A charge for it could also have paid another month with unpaid usage (matchPayments): its note says which. */
+  ambiguous: boolean;
 }
 
 export interface MonthEnd {
@@ -68,7 +71,7 @@ const ordinal = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : ([
 const EARLY_MONTH_DAYS = 7;
 
 /** How a service is measured and paid, for the month-end rules. */
-interface Paid {
+export interface Paid {
   svc: ServiceRow;
   /** Counted from its own charges or invoices (a card connector, or no primary source): cash already. */
   cash: boolean;
@@ -97,27 +100,79 @@ function paidOf(config: SpendConfig, svc: ServiceRow, facts: FactRow[]): Paid {
   return { svc, cash, basis, dueDays, payments: by.get("charge") ?? by.get("invoice") ?? new Map<string, number>() };
 }
 
-/**
- * The usage month (its first day) a payment posted on `day` pays: the latest month whose bill window (billWindow) holds
- * the day. null when none does (a connector's due days shorter than the day of the month): no month's bill explains it.
- */
-export function paysMonth(day: string, dueDays: number = DEFAULT_DUE_DAYS): string | null {
+/** The usage months (first days, oldest first) whose bill window (billWindow) holds `day`: the months a payment posted that day can pay. */
+export function eligibleMonths(day: string, dueDays: number = DEFAULT_DUE_DAYS): string[] {
+  const out: string[] = [];
   for (let m = addMonths(monthStart(day), -1), i = 0; i < 24; m = addMonths(m, -1), i++) {
     const w = billWindow(m, dueDays);
-    if (w.from <= day && day <= w.to) return m;
-    if (w.to < day) return null;
+    if (w.to < day) break;
+    if (w.from <= day) out.unshift(m);
   }
-  return null;
+  return out;
 }
 
-/** The last day a charge can pay `month`: its bill window's end, at most the next month's last day (a later charge pays the next month). */
-const postsUntil = (month: string, dueDays: number) => {
-  const w = billWindow(month, dueDays);
-  return w.to < monthEnd(w.from) ? w.to : monthEnd(w.from);
-};
+/** The last day a charge can pay `month`: the end of its bill window. */
+const postsUntil = (month: string, dueDays: number) => billWindow(month, dueDays).to;
 
 /** Counted usage of a service over [from, to]. */
 const usageOf = (facts: FactRow[], svc: ServiceRow, from: string, to: string) => sum(facts.filter((f) => f.service === svc.id && f.day >= from && f.day <= to && countsTowardTotal(f, svc)).map((f) => f.net));
+
+/** Which usage month each payment pays (matchPayments). */
+export interface Matched {
+  /** Per usage month: the payments that pay it, oldest first. */
+  byMonth: Map<string, Payment[]>;
+  /** Payments no usage month's bill window holds. */
+  unmapped: Payment[];
+  /** Per usage month: the payments that could also have paid another month with unpaid usage, and the months they could pay. */
+  ambiguous: Map<string, { day: string; amount: number; months: string[] }[]>;
+}
+
+/**
+ * Which usage month each payment (posted by `asOf`) pays, oldest payment first: the OLDEST month whose bill window holds
+ * the payment's day and that no payment has paid yet, preferring months with usage (FIFO: a late bill is paid before the
+ * next one). When every month it could pay is already paid, it is a second charge for the latest one's bill. A payment
+ * that could pay two or more unpaid months with usage is ambiguous: the months involved carry a note. The windows are
+ * the payment rule's (billWindow): the card charges carry no billing period of their own to match on.
+ */
+export function matchPayments(p: Paid, facts: FactRow[], asOf: string): Matched {
+  const usageIn = new Map<string, number>();
+  const used = (m: string) => {
+    if (!usageIn.has(m)) usageIn.set(m, usageOf(facts, p.svc, m, monthEnd(m)));
+    return usageIn.get(m) ?? 0;
+  };
+  const byMonth = new Map<string, Payment[]>();
+  const ambiguous = new Map<string, { day: string; amount: number; months: string[] }[]>();
+  const unmapped: Payment[] = [];
+  const payments = [...p.payments].filter(([day]) => day <= asOf).sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [day, raw] of payments) {
+    const pay = { day, amount: round2(raw) };
+    const months = eligibleMonths(day, p.dueDays);
+    if (!months.length) {
+      unmapped.push(pay);
+      continue;
+    }
+    const unpaid = months.filter((m) => !byMonth.has(m));
+    const owed = unpaid.filter((m) => used(m) !== 0);
+    const to = owed[0] ?? unpaid[0] ?? months[months.length - 1];
+    byMonth.set(to, [...(byMonth.get(to) ?? []), pay]);
+    if (owed.length > 1) for (const m of owed) ambiguous.set(m, [...(ambiguous.get(m) ?? []), { day, amount: pay.amount, months: owed }]);
+  }
+  return { byMonth, unmapped, ambiguous };
+}
+
+const monthWordLong = (m: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long" }).format(new Date(`${m}T00:00:00Z`));
+
+/** The note on a month whose match is ambiguous: which charge, which months, and where it went. */
+function ambiguousNote(m: Matched, month: string): string | null {
+  const xs = m.ambiguous.get(month);
+  if (!xs?.length) return null;
+  return xs
+    .map((x) => {
+      const went = [...m.byMonth].find(([, ps]) => ps.some((q) => q.day === x.day))?.[0] ?? x.months[0];
+      return `Ambiguous match: the ${fmtDay(x.day)} charge ($${x.amount.toFixed(2)}) could pay ${x.months.map(monthWordLong).join(" or ")}. highwater gave it to the oldest unpaid month (${monthWordLong(went)}). Check the vendor's invoice.`;
+    })
+    .join(" ");
+}
 
 /** Why a service's month mapping is approximate: its payments post mid-month (a billing period across two calendar months). */
 function mappingNote(p: Paid): string | null {
@@ -140,7 +195,7 @@ export function closeMonthOf(c: Ctx, asked: string | null): string {
 
 /**
  * The unbilled accruals of `month` (its first day) as of today: per service, the month's usage, the charges that pay it
- * posted so far (paysMonth), and what is left to accrue. Rows with neither usage nor charges are left out. Sorted by
+ * posted so far (matchPayments), and what is left to accrue. Rows with neither usage nor charges are left out. Sorted by
  * the amount to accrue, biggest first, so the big-ticket items are on top.
  */
 export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
@@ -151,16 +206,16 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
     const p = paidOf(c.config, svc, facts);
     const usage = usageOf(facts, svc, month, end);
     if (p.cash) {
-      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, postsUntil: null, note: null });
+      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, postsUntil: null, note: null, ambiguous: false });
       continue;
     }
-    const charges = [...p.payments]
-      .filter(([day]) => day <= c.today && paysMonth(day, p.dueDays) === month)
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([day, amount]) => ({ day, amount: round2(amount) }));
+    const matched = matchPayments(p, facts, c.today);
+    const charges = matched.byMonth.get(month) ?? [];
     const charged = sum(charges.map((x) => x.amount));
     if (usage === 0 && charged === 0) continue;
     const never = p.payments.size === 0;
+    const ambiguous = ambiguousNote(matched, month);
+    const notes = [never ? "highwater sees no card charge or invoice for this service, so the whole month is shown as unbilled. Check how it is paid." : mappingNote(p), ambiguous].filter((n): n is string => n != null);
     rows.push({
       id: svc.id,
       name: svc.name,
@@ -170,7 +225,8 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
       charges,
       accrue: round2(usage - charged),
       postsUntil: postsUntil(month, p.dueDays),
-      note: never ? "highwater sees no card charge or invoice for this service, so the whole month is shown as unbilled. Check how it is paid." : mappingNote(p),
+      note: notes.length ? notes.join(" ") : null,
+      ambiguous: ambiguous != null,
     });
   }
   rows.sort((a, b) => b.accrue - a.accrue || b.usage - a.usage || a.name.localeCompare(b.name));
@@ -239,7 +295,7 @@ const monthWord = (m: string) => new Intl.DateTimeFormat("en-US", { timeZone: "U
  * posts after the period, plus charges in the period for usage before it, plus each billed month's difference between its
  * charges and its usage (the estimate's variance, or what the usage API does not report, such as seats), equals the
  * charges posted in the period (cash, what the books carry); the rest is unexplained. Every line from the same rule as
- * the accruals (paysMonth). A card-paid service's usage is its charges: the bridge is one step. null: no such service.
+ * the accruals (matchPayments). A card-paid service's usage is its charges: the bridge is one step. null: no such service.
  */
 export function reconcile(c: Ctx, id: string, from: string, to: string, external: number): Bridge | null {
   const svc = c.read.services.find((s) => s.id === id);
@@ -253,11 +309,14 @@ export function reconcile(c: Ctx, id: string, from: string, to: string, external
   const lines: BridgeLine[] = [{ key: "usage", label: "highwater usage (accrued)", amount: usage, detail: `${svc.name}, ${monthWord(from)} to ${monthWord(to)}, counted on the day it happened` }];
   let cash = usage;
   if (!p.cash) {
-    const posted = [...p.payments].filter(([day]) => day >= from && day <= to).sort((a, b) => a[0].localeCompare(b[0]));
+    const posted = [...p.payments].filter(([day]) => day >= from && day <= to && day <= c.today).sort((a, b) => a[0].localeCompare(b[0]));
     const earlier: [string, number][] = [];
     const unmapped: [string, number][] = [];
+    const matched = matchPayments(p, facts, c.today);
+    const paysOf = new Map<string, string>();
+    for (const [m, ps] of matched.byMonth) for (const q of ps) paysOf.set(q.day, m);
     for (const [day, amount] of posted) {
-      const pm = paysMonth(day, p.dueDays);
+      const pm = paysOf.get(day) ?? null;
       const m = pm ? months.find((x) => x.month === pm) : undefined;
       if (m) {
         m.paid = round2(m.paid + amount);

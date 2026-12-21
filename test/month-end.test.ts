@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { strFromU8, unzipSync } from "fflate";
 import { connect, migrate, type Db } from "../src/db.ts";
 import { ME_NOW, ME_YAML, meConfig, PRIVATE_STRINGS, seedMonthEnd } from "./month-end-seed.ts";
+import { EDGE_YAML, edgeConfig, seedEdge } from "./month-end-edge-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { CARD_PLACEHOLDER, forViewer, type Export } from "../src/dashboard/export.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
@@ -237,5 +238,58 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.ok(book.names.includes("Reconcile"));
     const rec = book.sheets[book.names.indexOf("Reconcile")];
     assert.ok(rec.flat().some((c) => c.t === "n" && Number(c.v) === -35029.05));
+  });
+});
+
+describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let issuer: FakeIssuer;
+  let a: Awaited<ReturnType<typeof app>>;
+  let db: Db;
+  const cookies: Record<string, string> = {};
+
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+    await db.query("drop schema if exists public cascade; create schema public");
+    await migrate(db, MIGRATIONS);
+    await seedEdge(db, edgeConfig());
+    issuer = await fakeIssuer();
+    a = await app(issuer, { dbUrl: URL_!, yaml: EDGE_YAML, authorizedUsers: [ADMIN, FINANCE], authorizedAdmins: [ADMIN], now: () => ME_NOW });
+    for (const who of [ADMIN, FINANCE]) cookies[who] = await signIn(a, issuer, who);
+  });
+  after(async () => {
+    await a?.close();
+    issuer?.server.close();
+    await db?.end();
+  });
+
+  const get = async (who: string, path: string) => {
+    const res = await fetch(`${a.url}${path}`, { redirect: "manual", headers: { cookie: cookies[who] } });
+    return { status: res.status, headers: res.headers, bytes: new Uint8Array(await res.arrayBuffer()) };
+  };
+  const page = async (who: string, path: string) => {
+    const r = await get(who, path);
+    return { ...r, body: new TextDecoder().decode(r.bytes) };
+  };
+  const rowOf = (body: string, id: string) => {
+    const m = new RegExp(`<tr data-service="${id}"([^>]*)>`).exec(body);
+    assert.ok(m, `a row for ${id}`);
+    return Object.fromEntries([...m[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
+  };
+  /** The note under a service's row: the text of its class="note" element. */
+  const noteOf = (body: string, id: string) => new RegExp(`<tr data-service="${id}"[^>]*>[\\s\\S]*?<small class="note"[^>]*>([^<]*)<`).exec(body)?.[1] ?? "";
+
+  it("E1: a late payment pays the OLDEST unpaid month (FIFO), and a charge that could pay two months says so on both rows", async () => {
+    const nov = await page(FINANCE, "/month-end?close=2026-11");
+    const n = rowOf(nov.body, "late");
+    assert.deepEqual([n.usage, n.charged, n.accrue], ["1000.00", "0.00", "1000.00"], "November is not paid yet: all of it to accrue");
+    assert.equal(n.ambiguous, "1");
+    assert.match(noteOf(nov.body, "late"), /Ambiguous match/);
+    assert.match(nov.body, /can post until Jan 15, 2027/, "November's charge can still post until its payment window ends");
+    const oct = await page(FINANCE, "/month-end?close=2026-10");
+    const o = rowOf(oct.body, "late");
+    assert.deepEqual([o.usage, o.charged, o.accrue], ["1000.00", "1000.00", "0.00"], "October's bill, paid Dec 2");
+    assert.equal(o.ambiguous, "1");
+    assert.match(noteOf(oct.body, "late"), /Ambiguous match/);
   });
 });

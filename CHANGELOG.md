@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **The review login gets `flag_review` from migrate.** Migration 013 grants `select, insert, update on flag_review` to `highwater_review` where that login exists (`docs/deploy.md` "Database logins"), so the reviewers' Looks fine / Follow up buttons work after an upgrade with no grant run by hand. Where the login does not exist, nothing changes.
+
 ## 0.11.12 (2026-12-21)
 
 In short, for finance:

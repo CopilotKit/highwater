@@ -14,6 +14,8 @@ import { ME_NOW, ME_YAML, meConfig, PRIVATE_STRINGS, seedMonthEnd } from "./mont
 import { EDGE_YAML, edgeConfig, seedEdge } from "./month-end-edge-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { CARD_PLACEHOLDER, forViewer, type Export } from "../src/dashboard/export.ts";
+import { matchPayments, type Paid } from "../src/dashboard/v2/month-end.ts";
+import type { FactRow, ServiceRow } from "../src/db.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
 
 const URL_ = process.env.TEST_DATABASE_URL;
@@ -83,6 +85,23 @@ describe("export privacy guard (forViewer)", () => {
     assert.throws(() => forViewer(digits, false), /export_private_field/);
     // An admin gets it all.
     assert.equal(JSON.stringify(forViewer(built(), true)).includes("Ada Lovelace"), true);
+  });
+});
+
+/**
+ * matchPayments on its own. Over HTTP a charge dated after today cannot reach it: the v2 context reads every vendor day
+ * onto the local calendar no later than today (local-day.ts localDayOf). So the as-of rule is proven here, directly.
+ */
+describe("payment matching (matchPayments)", () => {
+  const svc: ServiceRow = { id: "vendor", name: "Vendor", category: "ci", primaryConnector: "depot", owner: null, costType: "metered" };
+  const fact = (day: string, net: number): FactRow => ({ service: "vendor", connector: "depot", day, kind: "usage", basis: "usage", list: net, net, contributor: 1 });
+  const paid = (payments: [string, number][]): Paid => ({ svc, cash: false, basis: "estimate", dueDays: 45, payments: new Map(payments) });
+
+  it("ME8: a charge dated after the as-of day pays nothing yet", () => {
+    const facts = [fact("2026-11-15", 500)];
+    const p = paid([["2026-12-28", 500]]);
+    assert.equal(matchPayments(p, facts, "2026-12-21").byMonth.get("2026-11-01"), undefined, "as of Dec 21, November is unpaid");
+    assert.deepEqual(matchPayments(p, facts, "2026-12-28").byMonth.get("2026-11-01"), [{ day: "2026-12-28", amount: 500 }], "as of Dec 28, the charge pays November");
   });
 });
 

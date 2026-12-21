@@ -308,12 +308,33 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
   });
 
   it("E3: in the reconcile, a month paid after the period (inside its payment window) is timing, not 'no charge found'", async () => {
-    const p = await page(FINANCE, "/service?id=late&month=2026-11&rec_from=2026-09&rec_to=2026-11&rec_amount=0");
+    const p = await page(FINANCE, "/service?id=late&month=2026-11&rec_from=2026-10&rec_to=2026-11&rec_amount=0");
     const line = (k: string) => new RegExp(`data-line="${k}" data-amount="([^"]+)"`).exec(p.body)?.[1];
     assert.equal(line("no-charge"), undefined, "October was paid (Dec 2), not uncharged");
     assert.equal(line("not-yet-charged"), "-2000.00", "October (paid Dec 2) and November (not paid yet): both billed after Nov 30");
     assert.match(p.body, /Oct 2026 paid Dec 2/);
     assert.equal(line("cash"), "0.00");
     assert.equal(line("unexplained"), "0.00");
+  });
+
+  it("E4: the reconcile figure is parsed strictly (accounting negatives too), and its months are bounded", async () => {
+    const base = "/service?id=late&month=2026-11&rec_from=2026-10&rec_to=2026-11";
+    const yours = async (amount: string) => {
+      const p = await page(FINANCE, `${base}&rec_amount=${encodeURIComponent(amount)}`);
+      return { figure: /data-line="yours" data-amount="([^"]+)"/.exec(p.body)?.[1], error: /data-rec-error="([^"]*)"/.exec(p.body)?.[1] };
+    };
+    for (const [typed, want] of [["$1,234.56", "1234.56"], ["1234.56", "1234.56"], ["-1,234.56", "-1234.56"], ["(1,234.56)", "-1234.56"]]) {
+      assert.deepEqual(await yours(typed), { figure: want, error: undefined }, typed);
+    }
+    for (const typed of ["1,2,3", "1 000 0", "$-5", "12.345", "abc"]) {
+      const r = await yours(typed);
+      assert.equal(r.figure, undefined, `${typed}: no bridge`);
+      assert.match(r.error ?? "", /amount/i, `${typed}: a clear error`);
+    }
+    const early = await page(FINANCE, "/service?id=late&month=2026-11&rec_from=2026-01&rec_to=2026-11&rec_amount=0");
+    assert.match(/data-rec-error="([^"]*)"/.exec(early.body)?.[1] ?? "", /no data before/i);
+    assert.ok(!early.body.includes('data-line="yours"'));
+    const long = await page(FINANCE, "/service?id=late&month=2026-11&rec_from=2023-01&rec_to=2026-11&rec_amount=0");
+    assert.match(/data-rec-error="([^"]*)"/.exec(long.body)?.[1] ?? "", /36 months/);
   });
 });

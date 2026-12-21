@@ -287,14 +287,50 @@ export interface Bridge {
   excluded: number;
 }
 
-/** The ?rec_from=YYYY-MM&rec_to=YYYY-MM&rec_amount= a service page carries, when all three are valid. */
-export function parseReconcile(q: URLSearchParams): { from: string; to: string; amount: number } | null {
+/** The longest period a reconcile covers, in months. */
+export const MAX_RECONCILE_MONTHS = 36;
+
+/** A reconcile asked for: its months and figure, or why they cannot be used. */
+export type ReconcileAsk = { from: string; to: string; amount: number } | { error: string };
+
+/**
+ * A figure as people type it from the books: `1234.56`, `$1,234.56`, `-1,234.56`, `-$1,234.56`, or the accounting
+ * negative `(1,234.56)`. Thousands separators only in threes; at most two decimals. null: not an amount.
+ */
+export function parseAmount(typed: string): number | null {
+  const NUM = String.raw`(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?`;
+  const t = typed.trim();
+  const paren = new RegExp(String.raw`^\(\$?${NUM}\)$`).exec(t);
+  const plain = new RegExp(String.raw`^(-)?\$?${NUM}$`).exec(t);
+  if (paren) return -Number(`${paren[1].replace(/,/g, "")}${paren[2] ?? ""}`);
+  if (plain) return (plain[1] ? -1 : 1) * Number(`${plain[2].replace(/,/g, "")}${plain[3] ?? ""}`);
+  return null;
+}
+
+/**
+ * The ?rec_from=YYYY-MM&rec_to=YYYY-MM&rec_amount= a service page carries. null: none asked for. An error: what is
+ * wrong, to show by the form. The months are at most MAX_RECONCILE_MONTHS long; `withData` (the earliest month with
+ * data, checked once the page has read) bounds the start.
+ */
+export function parseReconcile(q: URLSearchParams): ReconcileAsk | null {
+  if (!q.has("rec_from") && !q.has("rec_to") && !q.has("rec_amount")) return null;
   const m = (v: string | null) => (v && /^\d{4}-(0[1-9]|1[0-2])$/.test(v) ? `${v}-01` : null);
   const from = m(q.get("rec_from"));
   const to = m(q.get("rec_to"));
-  const raw = (q.get("rec_amount") ?? "").replace(/[$,\s]/g, "");
-  if (!from || !to || from > to || !/^-?\d+(\.\d{1,2})?$/.test(raw)) return null;
-  return { from, to: monthEnd(to), amount: Number(raw) };
+  if (!from || !to) return { error: "Pick a from month and a to month." };
+  if (from > to) return { error: "The from month is after the to month." };
+  const months = (Number(to.slice(0, 4)) - Number(from.slice(0, 4))) * 12 + Number(to.slice(5, 7)) - Number(from.slice(5, 7)) + 1;
+  if (months > MAX_RECONCILE_MONTHS) return { error: `The period is ${months} months long: pick at most ${MAX_RECONCILE_MONTHS} months.` };
+  const amount = parseAmount(q.get("rec_amount") ?? "");
+  if (amount == null) return { error: `Not an amount: "${(q.get("rec_amount") ?? "").slice(0, 40)}". Type it like 1234.56, $1,234.56, -1,234.56 or (1,234.56).` };
+  return { from, to: monthEnd(to), amount };
+}
+
+/** The ask, or an error when it starts before `earliest` (the first month with data, or null when there is none). */
+export function boundReconcile(ask: ReconcileAsk, earliest: string | null): ReconcileAsk {
+  if ("error" in ask) return ask;
+  if (!earliest || ask.from < earliest) return { error: `highwater has no data before ${earliest ? monthWord(earliest) : "now"}: pick a from month on or after it.` };
+  return ask;
 }
 
 const monthWord = (m: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", year: "numeric" }).format(new Date(`${m}T00:00:00Z`));

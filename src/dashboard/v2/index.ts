@@ -7,7 +7,7 @@ import { addDays, addMonths, DAY_MS, isoDay } from "../../time.ts";
 import { forViewer, sheetsOf, type Export } from "../export.ts";
 import { csv, xlsx } from "../xlsx.ts";
 import { monthEndExport, overviewExport, serviceExport } from "./exports.ts";
-import { closeMonthOf, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd } from "./month-end.ts";
+import { boundReconcile, closeMonthOf, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd, type ReconcileAsk } from "./month-end.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
 import { readAlerts, readCardPeople, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
@@ -153,6 +153,17 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
   const logBridge = (b: Bridge) =>
     log({ event: "web_reconcile", service: b.service.id, from: b.from, to: b.to, basis: b.basis, ties: b.ties, lines: Object.fromEntries(b.lines.map((l) => [l.key, l.amount])) });
 
+  /** A service page's reconcile: the bridge, or why the months or figure asked for cannot be used (logged as `web_reconcile_rejected`). */
+  const bridgeOf = (c: Ctx, id: string, asked: ReconcileAsk | null): { bridge: Bridge | null; error: string | null } => {
+    if (!asked) return { bridge: null, error: null };
+    const ask = boundReconcile(asked, c.months[c.months.length - 1] ?? null);
+    if ("error" in ask) {
+      log({ event: "web_reconcile_rejected", service: id, reason: ask.error.split(":")[0] });
+      return { bridge: null, error: ask.error };
+    }
+    return { bridge: reconcile(c, id, ask.from, ask.to, ask.amount), error: null };
+  };
+
   /** The month-end page's month (?close=YYYY-MM, default the last closed month) and its accruals, read from that month on. */
   const loadMonthEnd = async (url: URL, now: Date): Promise<{ me: MonthEnd; rows: number }> => {
     const asked = url.searchParams.get("close");
@@ -212,15 +223,15 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     ),
 
     "/service": serve("/service", async (url, now, viewer) => {
-      const rec = parseReconcile(url.searchParams);
-      const { c, rows } = await load(url, now, rec?.from);
+      const asked = parseReconcile(url.searchParams);
+      const { c, rows } = await load(url, now, asked && !("error" in asked) ? asked.from : null);
       const id = url.searchParams.get("id") || biggestService(c);
       const m = id ? serviceV2(c, id) : null;
       if (!m) return notFound("service", "service", rows);
       if (m.chart) logChart("/service", m.chart);
-      const bridge = rec ? reconcile(c, m.service.id, rec.from, rec.to, rec.amount) : null;
-      if (bridge) logBridge(bridge);
-      const body = serviceV2View(m, { now, timeZone, url }, bridge);
+      const rec = bridgeOf(c, m.service.id, asked);
+      if (rec.bridge) logBridge(rec.bridge);
+      const body = serviceV2View(m, { now, timeZone, url }, rec.bridge, rec.error);
       const cc = claudeTeam && m.service.id === claudeTeam.service ? await readClaudeCode(c, viewer.admin) : null;
       const source = m.service.primaryConnector;
       const people = viewer.admin && source && showsCardPeople(m.service) ? await readCardPeopleCard(c, m.service, source) : null;
@@ -240,12 +251,12 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       return { e: overviewExport(overviewV2(c, parts?.reads ?? null), url, now, timeZone), rows: rows + (parts?.rows ?? 0) };
     }),
     "/export/service": exporter("/export/service", async (url, now, admin) => {
-      const rec = parseReconcile(url.searchParams);
-      const { c, rows } = await load(url, now, rec?.from);
+      const asked = parseReconcile(url.searchParams);
+      const { c, rows } = await load(url, now, asked && !("error" in asked) ? asked.from : null);
       const id = url.searchParams.get("id") || biggestService(c);
       const m = id ? serviceV2(c, id) : null;
       if (!m) return null;
-      const bridge = rec ? reconcile(c, m.service.id, rec.from, rec.to, rec.amount) : null;
+      const { bridge } = bridgeOf(c, m.service.id, asked);
       // The By person card (cardholders and their cards): read for an admin only, as on the page; an admin-only sheet.
       const source = m.service.primaryConnector;
       const people = admin && source && showsCardPeople(m.service) ? await readCardPeopleCard(c, m.service, source) : null;

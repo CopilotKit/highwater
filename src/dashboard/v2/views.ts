@@ -9,7 +9,7 @@ import { adminTag, change, COLORS, columnChart, compactUsd, dayRange, delta, fmt
 import type { CardPeopleSection } from "./card-people.ts";
 import type { ClaudeCodeSection, ModelUsage } from "./claude-code.ts";
 import { byValue, changeOf, costSorts, list, type ListSpec, type SortOption } from "../table.ts";
-import type { AccrualBasis, Bridge, MonthEnd } from "./month-end.ts";
+import { MAX_RECONCILE_MONTHS, type AccrualBasis, type Bridge, type MonthEnd } from "./month-end.ts";
 import { BASES, CAP, cap, defaultGrain, GRAINS, jointGap, kindMany, kindOne, monthFirst, monthName, monthParam, spanMonths, windowName, type AlertsV2, type Basis, type Bucket, type Grain, type MonthCell, type SpendChart, type View, SPANS, type BudgetLine, type Calendar, type ChildLine, type ContributorsV2, type LineItem, type Mover, type OverviewV2, type AdminOverview, type Period, type PersonalGroup, type RootLine, type ServiceLineV2, type ServicePeriod, type ServiceV2, type SourceSplit } from "./model.ts";
 
 /** v2's page bodies, from models, in the approved prototype's layout and wording. Pure: no I/O. */
@@ -382,7 +382,7 @@ ${m.reviewedCount ? html`<p class="sub" data-reviewed="${m.reviewedCount}">${m.r
 
 // ---- 2. service drill-down ----
 
-export function serviceV2View(m: ServiceV2, k: ViewClock, bridge: Bridge | null = null): Html {
+export function serviceV2View(m: ServiceV2, k: ViewClock, bridge: Bridge | null = null, recError: string | null = null): Html {
   const s = m.service;
   const { cal } = m;
   const month = monthName(cal.m0);
@@ -501,7 +501,7 @@ ${m.roots.length ? html`<table class="nw fit"><tr><th>${cap(rootOne)}</th><th cl
 <h2 style="margin-top:16px">What Slack showed</h2><p class="sub">The newest alert on this service, as it reads in the channel.</p>${slack}</div>
 </div>
 ${m.splits.map((x) => splitCard(x, s.name, s.primaryConnector, p.title, p.range, lastMonth))}
-${reconcileCard(m, k, bridge)}`;
+${reconcileCard(m, k, bridge, recError)}`;
 }
 
 /**
@@ -855,13 +855,13 @@ ${table}</div>`;
  * A service page's reconcile helper: a GET form (the figure from the books and its months) and, once filled in, the
  * bridge from highwater's usage to that figure, line by line (month-end.ts reconcile).
  */
-function reconcileCard(m: ServiceV2, k: ViewClock, b: Bridge | null): Html {
+function reconcileCard(m: ServiceV2, k: ViewClock, b: Bridge | null, error: string | null): Html {
   const q = k.url.searchParams;
   const year = m.cal.today.slice(0, 4);
   const lastClosed = monthParam(m.cal.partial ? m.cal.m1 : m.cal.m0);
   const keep = ["month", "span", "grain", "basis"].filter((p) => q.has(p)).map((p) => html`<input type="hidden" name="${p}" value="${q.get(p) ?? ""}">`);
   const form = html`<form class="rec" method="get" action="/service"><input type="hidden" name="id" value="${m.service.id}">${keep}
-<label>Your figure (US$) <input name="rec_amount" inputmode="decimal" required pattern="-?[0-9,$ ]+([.][0-9]{1,2})?" value="${q.get("rec_amount") ?? ""}" placeholder="9870.79"></label>
+<label>Your figure (US$) <input name="rec_amount" inputmode="decimal" required value="${q.get("rec_amount") ?? ""}" placeholder="1,234.56 or (1,234.56)"></label>
 <label>From month <input name="rec_from" type="month" required value="${q.get("rec_from") ?? `${year}-01`}"></label>
 <label>To month <input name="rec_to" type="month" required value="${q.get("rec_to") ?? lastClosed}"></label>
 <button type="submit">Reconcile</button></form>`;
@@ -877,10 +877,10 @@ function reconcileCard(m: ServiceV2, k: ViewClock, b: Bridge | null): Html {
           html`<tr><td>${monthYear(x.month)}</td><td class="n">${usd(x.usage)}</td><td class="n">${x.kind === "cash" ? "—" : usd(x.paid)}</td><td><small>${x.kind === "billed" ? `billed ${x.paidDays.map(fmtDay).join(", ")}` : x.kind === "after" ? (x.paidAfter.length ? `paid after the period (${x.paidAfter.map(fmtDay).join(", ")})` : "billed after the period (not charged yet)") : x.kind === "none" ? "no charge found" : "counted from its charges"}</small></td></tr>`,
       )}</table></details>`
     : asked
-      ? html`<p class="empty">Enter an amount (like 9870.79) and a from and to month (from not after to).</p>`
+      ? html`<p class="warn" role="alert" data-rec-error="${error ?? "incomplete"}"><b>Cannot reconcile:</b> ${error ?? "enter an amount (like 1234.56) and a from and to month."}</p>`
       : "";
   return html`<div class="card" id="rec"><h2>Reconcile with another figure</h2>
-<p class="sub">Enter a number from the books for ${m.service.name} (a QuickBooks year to date, a card statement) and its months. highwater walks from its usage to its cash (the charges posted in those months: timing, then billed against usage) and from there to your figure. Whatever is left is unexplained. The same rule as Unbilled accruals: a charge pays the month before it posts.</p>
+<p class="sub">Enter a number from the books for ${m.service.name} (a QuickBooks year to date, a card statement) and its months. highwater walks from its usage to its cash (the charges posted in those months: timing, then billed against usage) and from there to your figure. Whatever is left is unexplained. The same rule as Unbilled accruals: a charge pays the oldest unpaid month whose payment window it falls in. At most ${MAX_RECONCILE_MONTHS} months.</p>
 ${form}
 ${body}</div>`;
 }

@@ -326,6 +326,32 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.ok(!fiSvc.names.includes("By person"));
   });
 
+  /**
+   * Two layers, each tested on its own: a non-admin's request never READS the admin-only parts (the admin flag passed to
+   * the page model is the session's), and whatever was read, forViewer cuts by the session's flag. Mutation-checked:
+   * the model's flag forced true fails the read check (an admin-only read is logged); forViewer's forced true as well
+   * fails the content checks.
+   */
+  it("ME13: a non-admin's export, xlsx and CSV, has no admin-only sheet, column or value, and reads none", async () => {
+    const ADMIN_SHEETS = ["Personal-looking charges", "Excluded", "By person"];
+    const ADMIN_READS = ["web_personal", "web_excluded", "web_card_people"];
+    for (const path of ["/export/overview?month=2026-11", "/export/overview?month=2026-11&basis=cash&span=3", "/export/service?id=saas&month=2026-11", "/export/month-end?close=2026-11"]) {
+      const before = a.logs.length;
+      const x = await get(FINANCE, path);
+      assert.equal(x.status, 200, path);
+      const book = readXlsx(x.bytes);
+      assert.deepEqual(book.names.filter((n) => ADMIN_SHEETS.includes(n)), [], `${path}: sheets ${book.names.join(", ")}`);
+      const blob = Object.values(book.files).join("\n");
+      for (const s of PRIVATE_STRINGS) assert.ok(!blob.includes(s), `${path} xlsx: no "${s}"`);
+      const c = await get(FINANCE, `${path}&format=csv`);
+      const text = new TextDecoder().decode(c.bytes);
+      for (const s of PRIVATE_STRINGS) assert.ok(!text.includes(s), `${path} csv: no "${s}"`);
+      assert.doesNotMatch(text, /holder|person|card ?(name|last|digits)|e-?mail/i, `${path} csv: no person or card column`);
+      const read = a.logs.slice(before).map((l) => l.event).filter((e) => ADMIN_READS.includes(String(e)));
+      assert.deepEqual(read, [], `${path}: no admin-only read for a non-admin`);
+    }
+  });
+
   it("ME6: the reconcile helper on a service page bridges highwater's number to the figure entered, line by line, to the cent", async () => {
     const base = "/service?id=github-actions&month=2026-11";
     const blank = await page(FINANCE, base);

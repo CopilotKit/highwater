@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.11.13 (2026-12-21)
 
 - **The reviewers' private digest reaches them.** Slack answers `conversations.open` with only the channel id unless `return_im` is asked for, so the one-to-one check refused every real DM and no digest went out. highwater now asks for it.
 - **The review login gets `flag_review` from migrate.** Migration 013 grants `select, insert, update on flag_review` to `highwater_review` where that login exists (`docs/deploy.md` "Database logins"), so the reviewers' Looks fine / Follow up buttons work after an upgrade with no grant run by hand. Where the login does not exist, nothing changes.

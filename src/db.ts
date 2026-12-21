@@ -438,11 +438,11 @@ export async function upsertCardCharges(db: Db, connector: string, charges: Card
     await inTransaction(db, log, `card charges ${connector}`, async (c) => {
       for (const x of charges) {
         await c.query(
-          `insert into card_charge (connector, external_id, service_id, day, amount, card, card_last4, cardholder)
-           values ($1, $2, $3, $4, $5, $6, $7, $8)
+          `insert into card_charge (connector, external_id, service_id, day, amount, card, card_last4, cardholder, item, card_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
            on conflict (connector, external_id) do update set service_id = excluded.service_id, day = excluded.day, amount = excluded.amount,
-             card = excluded.card, card_last4 = excluded.card_last4, cardholder = excluded.cardholder, collected_at = now()`,
-          [connector, x.externalId, x.service, x.date, x.amount, x.card, x.cardLast4, x.cardholder],
+             card = excluded.card, card_last4 = excluded.card_last4, cardholder = excluded.cardholder, item = excluded.item, card_id = excluded.card_id, collected_at = now()`,
+          [connector, x.externalId, x.service, x.date, x.amount, x.card, x.cardLast4, x.cardholder, x.item ?? null, x.cardId ?? null],
         );
       }
       if (opts.window) {
@@ -499,6 +499,33 @@ export async function loadCardCharges(db: Db, services: string[]): Promise<CardC
     [services],
   );
   return r.rows.map((x) => ({ connector: x.connector, externalId: x.external_id, service: x.service_id, day: x.day, amount: x.amount, card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder }));
+}
+
+/** One service's card charges posted in a span, per holder, card and line item (the dashboard's By person card). */
+export interface CardPersonRow {
+  cardholder: string | null;
+  /** The ledger's id of the card: what keeps two cards apart. null on rows stored before migration 011 until the rebuild. */
+  cardId: string | null;
+  card: string | null;
+  cardLast4: string | null;
+  /** null: charged before the item was recorded (migration 011), until the connector's derive-version rebuild. */
+  item: string | null;
+  charges: number;
+  total: number;
+}
+
+/**
+ * A service's card charges (purchases) from `connector` (the service's spend source, the one its page counts) posted in
+ * [fromDay, toDay], summed by holder, card and line item. Another card connector's rows on the same service (one now
+ * disabled keeps them: nothing removes them) are left out.
+ */
+export async function loadCardPeople(db: Db, service: string, connector: string, fromDay: string, toDay: string): Promise<CardPersonRow[]> {
+  const r = await db.query<{ cardholder: string | null; card_id: string | null; card: string | null; card_last4: string | null; item: string | null; charges: number; total: number }>(
+    `select cardholder, card_id, card, card_last4, item, count(*)::int as charges, sum(amount)::float8 as total from card_charge
+      where service_id = $1 and connector = $2 and day between $3 and $4 group by 1, 2, 3, 4, 5 order by 1, 2, 3, 4, 5`,
+    [service, connector, fromDay, toDay],
+  );
+  return r.rows.map((x) => ({ cardholder: x.cardholder, cardId: x.card_id, card: x.card, cardLast4: x.card_last4, item: x.item, charges: x.charges, total: Number(x.total) }));
 }
 
 export interface AccountPaymentRow {

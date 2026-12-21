@@ -252,6 +252,8 @@ export const mercury: Connector<MercuryOptions> = spendSource<MercuryOptions>({
     history: historyCap("Mercury documents no history limit for transactions"),
     // Card charges post a few days after the swipe (pending -> posted), as on Brex.
     lookback: { days: 10 },
+    // 1: each card charge's line item and card id (card_charge.item, card_id: migration 011) for the By person card: stored history is rebuilt once.
+    deriveVersion: 1,
     experimental: "the Mercury spend source is experimental and needs testers: no real Mercury account has been read through it yet (docs/connectors.md)",
   },
   options: optionsSchema,

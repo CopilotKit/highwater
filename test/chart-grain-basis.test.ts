@@ -17,7 +17,7 @@ import { calendar, chartBuckets, periodFor } from "../src/dashboard/v2/model.ts"
 import { connect, migrate, syncRegistry, upsertFacts, type Db } from "../src/db.ts";
 import { localDayOf, localToday } from "../src/local-day.ts";
 import { addDays, daysInMonth, isoDay } from "../src/time.ts";
-import { DASH_YAML, seedDashboard, type Seeded } from "./dashboard-seed.ts";
+import { CI_CHARGE, DASH_YAML, seedDashboard, type Seeded } from "./dashboard-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { app, cookieHeader, cookiesOf, fakeIssuer, get, login, SESSION, type FakeIssuer } from "./web-helpers.ts";
 
@@ -154,7 +154,7 @@ describe("cash and accrued, monthly grain, and the links (?basis=, ?grain=)", { 
       assert.ok(!nopay.includes("Hosting"), "a service with charges is not");
     }
     // The CI runner's card charge (today, payment-only: never in accrued) is in this month's cash.
-    assert.ok(cash(m0, localNow) >= 9999, "the payment-only charge counts as cash");
+    assert.ok(cash(m0, localNow) >= CI_CHARGE, "the payment-only charge counts as cash");
   });
 
   it("G3: the monthly grain shows each month of the span, to the month shown, with its accrued total; 12 months default to it", async () => {
@@ -223,6 +223,6 @@ describe("cash and accrued, monthly grain, and the links (?basis=, ?grain=)", { 
     assert.match(sv.body, /<h2>Monthly spend, as charged, /, "the service page follows grain and basis");
     assert.match(sv.body, /<span class="on" aria-current="true">Monthly<\/span>/);
     // money() of the seeded charge, on the service page's table view.
-    assert.ok(sv.body.includes(money(9999)), "the service's card charge is its cash");
+    assert.ok(sv.body.includes(money(CI_CHARGE)), "the service's card charge is its cash");
   });
 });

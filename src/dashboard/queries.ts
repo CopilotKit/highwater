@@ -1,6 +1,7 @@
 import { PERSONAL_REASON } from "../connectors/spend-source/classify.ts";
 import { CASH_BASES } from "../connectors/types.ts";
 import { EXCLUDED_SUFFIX } from "../spend/exclusions.ts";
+import { loadUncovered } from "../spend/uncovered.ts";
 import { countReviewedCharges, lastRuns, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
 import { loadRecentAlerts } from "../spend/alert-store.ts";
 import type { AlertRow } from "../spend/alerts.ts";
@@ -24,9 +25,13 @@ export interface SpendRead {
   facts: FactRow[];
 }
 
-export async function readSpend(db: Db, fromDay: string): Promise<SpendRead> {
-  const [services, contributors, facts] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, fromDay)]);
-  return { services, contributors, facts };
+/**
+ * `arrears`: the connectors charged in arrears (spend/uncovered.ts arrearsConnectors): their card charges beyond the
+ * closed usage they pay (a plan, seats) are read as counted facts of the connector, beside the stored facts.
+ */
+export async function readSpend(db: Db, fromDay: string, arrears: readonly string[] = []): Promise<SpendRead> {
+  const [services, contributors, facts, uncovered] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, fromDay), loadUncovered(db, arrears, fromDay)]);
+  return { services, contributors, facts: uncovered.length ? [...facts, ...uncovered] : facts };
 }
 
 /**

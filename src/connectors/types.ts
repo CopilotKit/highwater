@@ -64,6 +64,14 @@ export interface ConnectorDescription {
    */
   payments?: AccountPayments;
   /**
+   * The vendor charges the card in arrears for the usage this connector reads (each month's metered usage is charged
+   * after the month closes), and the same card charges also carry what the connector cannot see (a plan, seats). Then
+   * the card charges to a service this connector is primary for are counted where they are more than the closed usage
+   * they can pay (spend/uncovered.ts), so a plan or seat charge is spend and metered usage is never counted twice.
+   * Omitted: those card charges are payment only (series.ts countsFor).
+   */
+  chargedInArrears?: boolean;
+  /**
    * Bump when `derive` starts producing something new from records already stored (e.g. per-charge card rows): the
    * collector then rebuilds this connector's whole raw coverage once (spend/run.ts), without calling the vendor.
    */

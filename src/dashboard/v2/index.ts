@@ -3,6 +3,7 @@ import type { SpendConfig } from "../../config/index.ts";
 import { CLAUDE_CODE_TYPE, type ClaudeCodeOptions } from "../../connectors/claude-code/index.ts";
 import type { Db } from "../../db.ts";
 import { sourceFreshness } from "../../freshness.ts";
+import { arrearsConnectors } from "../../spend/uncovered.ts";
 import { addDays, DAY_MS, isoDay } from "../../time.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
@@ -37,6 +38,8 @@ export function v2Pages(o: V2Options): Record<string, Page> {
   // The config's reviewed charges: business ones for the reviewed count; every one they name wins over a stored review.
   const reviewedIds = reviewedIdsOf(config.connectors);
   const configuredIds = configuredReviewIdsOf(config.connectors);
+  // Connectors charged in arrears: their card charges beyond the usage they pay (plan, seats) count (spend/uncovered.ts).
+  const arrears = arrearsConnectors(config);
   const serve = pageServer<NavV2>({
     log,
     clock,
@@ -58,7 +61,7 @@ const load = async (url: URL, now: Date): Promise<{ c: Ctx; rows: number }> => {
   const asked = parseMonth(askedRaw);
   const view = parseView(url.searchParams);
   const [read, alerts, events, cards, runs, coverage, profiles] = await Promise.all([
-    readSpend(db, v2WindowStart(today, asked && asked < today ? asked : undefined, view.span)),
+    readSpend(db, v2WindowStart(today, asked && asked < today ? asked : undefined, view.span), arrears),
     readAlerts(db, addDays(today, -RECENT_DAYS)),
     readPaymentEvents(db, new Date(now.getTime() - RECENT_DAYS * DAY_MS)),
     readCards(db),

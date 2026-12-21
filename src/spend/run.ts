@@ -45,6 +45,7 @@ import { cardConditions, evaluateTrends, paymentAlertEvent, paymentConditions, s
 import { alertLink, alertRoute, alertSummary, formatAlert, formatDigest, formatGoLive, type DigestInput, type MessageContext } from "./messages.ts";
 import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rebuildWithin } from "./derive.ts";
+import { arrearsConnectors, loadUncovered } from "./uncovered.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
 import { chunkRanges, initialFrom, lookbackOf, planFetch } from "./windows.ts";
 
@@ -638,7 +639,9 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   // Evaluate on the spike lookback plus two months of stored facts. History start is the oldest fact ever (for "new spender").
   const lookFrom = addDays(today, -(config.checks.spike.lookback_days + 62));
   const historyStart = (await db.query<{ d: string | null }>("select min(day)::text as d from spend_fact")).rows[0]?.d ?? today;
-  const [services, contributors, facts] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, lookFrom)]);
+  // Card charges of arrears connectors beyond the usage they pay (plan, seats) count too (spend/uncovered.ts).
+  const [services, contributors, storedFacts, uncovered] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, lookFrom), loadUncovered(db, arrearsConnectors(config), lookFrom)]);
+  const facts = uncovered.length ? [...storedFacts, ...uncovered] : storedFacts;
   const set = buildSeries(config, services, contributors, facts, today);
   set.first = historyStart;
 

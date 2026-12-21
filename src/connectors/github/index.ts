@@ -214,6 +214,9 @@ export const github: Connector<GitHubOptions> = {
     everyHours: 1,
     settleDays: 2,
     rereadDays: 7,
+    // GitHub charges each month's metered usage after the month, on the same card as the plan seats, which the usage
+    // report never lists: card charges beyond the closed usage they pay are the plan (spend/uncovered.ts).
+    chargedInArrears: true,
     // https://docs.github.com/en/rest/billing/usage : the org usage report states no history limit (other billing
     // endpoints say the past 24 months).
     history: historyCap("GitHub states no history limit for the org usage report"),

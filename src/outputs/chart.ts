@@ -18,6 +18,7 @@ import { escapeHtml } from "../dashboard/html.ts";
 import { readCoverage, readServiceProfiles, readSpend } from "../dashboard/queries.ts";
 import { dayRange, stackedChart } from "../dashboard/v2/html.ts";
 import { context, DEFAULT_VIEW, spendChart, v2WindowStart, type Calendar, type SpendChart } from "../dashboard/v2/model.ts";
+import { arrearsConnectors } from "../spend/uncovered.ts";
 import { addDays, DAY_MS, HOUR_MS, isoDay, localParts } from "../time.ts";
 
 /** The chart the digest shows: the dashboard overview's, and the days it covers. */
@@ -49,7 +50,7 @@ export function inLocalYesterday(now: Date, timeZone: string): Date {
  */
 export async function readDigestChart(config: SpendConfig, db: Db, now: Date): Promise<DigestChart> {
   const asOf = inLocalYesterday(now, config.org.time_zone);
-  const [read, coverage, profiles] = await Promise.all([readSpend(db, v2WindowStart(isoDay(asOf))), readCoverage(db), readServiceProfiles(db)]);
+  const [read, coverage, profiles] = await Promise.all([readSpend(db, v2WindowStart(isoDay(asOf)), arrearsConnectors(config)), readCoverage(db), readServiceProfiles(db)]);
   const c = context(config, { read, alerts: [], events: [], cards: [], fresh: [], coverage, profiles }, asOf, null, DEFAULT_VIEW);
   const chart = spendChart(c);
   return { chart, cal: c.cal, from: chart.buckets[0]?.from ?? c.cal.m0, to: chart.buckets[chart.buckets.length - 1]?.to ?? c.cal.end };

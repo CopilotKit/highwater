@@ -346,4 +346,25 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
       assert.ok(texts(book.sheets.flat()).includes("Card fees"), `${q}: the service is in the export by its name`);
     }
   });
+
+  /**
+   * Two layers keep a card's name out of a non-admin's export: v2's rollup takes card nodes out of a service's lines
+   * (rollup.ts PAYMENT_KINDS), and the export guard replaces a card-kind line's name (export.ts forViewer). This test
+   * holds with either layer alone. Mutation-checked: with PAYMENT_KINDS emptied the admin's export names "Ops card" and
+   * this still passes (forViewer alone); emptied AND forViewer's replacement removed, it fails.
+   */
+  it("E6: a card-kind line's name never reaches a non-admin's export, even when the model carries it", async () => {
+    const path = "/export/service?id=card-fees&month=2026-11";
+    const ad = readXlsx((await get(ADMIN, path)).bytes);
+    const x = await get(FINANCE, path);
+    assert.equal(x.status, 200);
+    const fi = readXlsx(x.bytes);
+    assert.ok(!Object.values(fi.files).join("\n").includes("Ops card"), "the card's name is not in the non-admin's file");
+    const c = new TextDecoder().decode((await get(FINANCE, `${path}&format=csv`)).bytes);
+    assert.ok(!c.includes("Ops card"), "nor in the CSV");
+    // The row is cut, not dropped: the same lines as the admin's, and where the admin's names the card, the placeholder.
+    const lines = (b: typeof ad) => b.sheets[0].length;
+    assert.equal(lines(fi), lines(ad));
+    if (texts(ad.sheets.flat()).includes("Ops card")) assert.ok(texts(fi.sheets.flat()).includes(CARD_PLACEHOLDER));
+  });
 });

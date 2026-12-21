@@ -10,14 +10,15 @@ import { monthEndExport, overviewExport, serviceExport } from "./exports.ts";
 import { closeMonthOf, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd } from "./month-end.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
-import { readAlerts, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
+import { readAlerts, readCardPeople, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
 import { adminOnly, assetServer, downloadServer, pageServer, type Page, type Rendered } from "../serve.ts";
+import { cardPeopleSection, type CardPeopleSection } from "./card-people.ts";
 import { billedFor, claudeCodeSection } from "./claude-code.ts";
 import { CLIENT_JS, CLIENT_SRC } from "./client.ts";
 import { dayRange } from "./html.ts";
 import { pageV2, type NavV2 } from "./html.ts";
 import { adminOverview, alertsV2, biggestService, context, contributorsV2, minDay, monthLast, monthParam, overviewV2, parseMonth, parseView, personalByHolder, REFUND_WINDOW_DAYS, serviceV2, v2WindowStart, type AdminReads, type AlertTab, type Ctx, type SpendChart } from "./model.ts";
-import { alertsV2View, claudeCodeView, contributorsV2View, monthEndView, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
+import { alertsV2View, cardPeopleView, claudeCodeView, contributorsV2View, monthEndView, overviewV2View, personalV2View, serviceV2View } from "./views.ts";
 
 const XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -123,6 +124,26 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     return { body: claudeCodeView(s, dayRange(period.from, period.to), admin), rows: usage.length };
   };
   /**
+   * Services with the vendor's own per-person data (today the claude-code connector's billed service): their page shows
+   * that data, and the cardholders of the card paying the plan would only repeat the plan's card, so they get no By
+   * person card. Every other service whose spend source is a card connector gets one, for admins.
+   */
+  const vendorPerPerson = new Set(claudeTeam ? [claudeTeam.service] : []);
+  const cardPaid = (primary: string | null) => config.connectors.find((k) => k.id === primary)?.connector.describe.costType === "card";
+  /**
+   * The By person card of a card-paid service: read for an admin only (a member's request never reads a name). Logged as
+   * `web_card_people` with counts and totals only, never a name or a card.
+   */
+  const readCardPeopleCard = async (c: Ctx, service: { id: string; name: string }, source: string): Promise<{ body: Html; section: CardPeopleSection; rows: number }> => {
+    const { period } = c;
+    const rows = await readCardPeople(db, service.id, source, period.from, period.to);
+    const s = cardPeopleSection(rows);
+    log({ event: "web_card_people", service: service.id, from: period.from, to: period.to, people: s.people.length, unknown_holders: s.people.filter((p) => !p.known).length, cards: s.people.reduce((n, p) => n + p.cards.length, 0), charges: s.charges, total: Math.round(s.total * 100) / 100, items_not_recorded: rows.filter((r) => r.item == null).length });
+    return { body: cardPeopleView(s, service.name, dayRange(period.from, period.to)), section: s, rows: rows.length };
+  };
+  /** Does the service page show the By person card to an admin? (A card-paid service without the vendor's own per-person data.) */
+  const showsCardPeople = (service: { id: string; primaryConnector: string | null }) => service.primaryConnector != null && !vendorPerPerson.has(service.id) && cardPaid(service.primaryConnector);
+  /**
    * What a page's spend chart drew: basis, grain, the y-axis floor both bases share, each series and its color, and under
    * cash who is paid later (with what is not charged yet) and who has no payment data. Logged as `web_chart`.
    */
@@ -201,7 +222,9 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       if (bridge) logBridge(bridge);
       const body = serviceV2View(m, { now, timeZone, url }, bridge);
       const cc = claudeTeam && m.service.id === claudeTeam.service ? await readClaudeCode(c, viewer.admin) : null;
-      return { status: 200, title: m.service.name, nav: "service", body: cc ? html`${body}${cc.body}` : body, rows: rows + (cc?.rows ?? 0) };
+      const source = m.service.primaryConnector;
+      const people = viewer.admin && source && showsCardPeople(m.service) ? await readCardPeopleCard(c, m.service, source) : null;
+      return { status: 200, title: m.service.name, nav: "service", body: html`${body}${people?.body ?? ""}${cc?.body ?? ""}`, rows: rows + (cc?.rows ?? 0) + (people?.rows ?? 0) };
     }),
 
     // Every signed-in user (finance included): the unbilled accruals of a closed month (?close=YYYY-MM, default the last one).
@@ -216,14 +239,17 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       const parts = admin ? await readAdminParts(c, now) : null;
       return { e: overviewExport(overviewV2(c, parts?.reads ?? null), url, now, timeZone), rows: rows + (parts?.rows ?? 0) };
     }),
-    "/export/service": exporter("/export/service", async (url, now) => {
+    "/export/service": exporter("/export/service", async (url, now, admin) => {
       const rec = parseReconcile(url.searchParams);
       const { c, rows } = await load(url, now, rec?.from);
       const id = url.searchParams.get("id") || biggestService(c);
       const m = id ? serviceV2(c, id) : null;
       if (!m) return null;
       const bridge = rec ? reconcile(c, m.service.id, rec.from, rec.to, rec.amount) : null;
-      return { e: serviceExport(m, bridge, url, now, timeZone), rows };
+      // The By person card (cardholders and their cards): read for an admin only, as on the page; an admin-only sheet.
+      const source = m.service.primaryConnector;
+      const people = admin && source && showsCardPeople(m.service) ? await readCardPeopleCard(c, m.service, source) : null;
+      return { e: serviceExport(m, bridge, url, now, timeZone, people?.section ?? null), rows: rows + (people?.rows ?? 0) };
     }),
     "/export/month-end": exporter("/export/month-end", async (url, now) => {
       const { me, rows } = await loadMonthEnd(url, now);

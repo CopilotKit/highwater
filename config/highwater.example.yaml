@@ -51,6 +51,7 @@ connectors:
       allow:
         - { note: offsite groceries, card: "offsite" }
     # Cardholders by last four or Brex user id; else the Brex user (users.readonly); else "unknown (card ••1234)".
+    # The page of each service paid here shows admins a By person card (holder, then card, then line item).
     card_owners: { "1234": Alex Example }
   # EXPERIMENTAL, needs testers (docs/connectors.md): card charges from linked accounts through Plaid. No MCC, so use
   # `match` rules; no cardholder, so name holders in card_owners by account mask or Plaid account id.

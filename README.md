@@ -111,7 +111,7 @@ With `web.auth`, every other route is behind one login gate:
 
 - **Sign-in:** OpenID Connect (authorization code with PKCE). Provider today: Google. The ID token is verified, `email_verified` must be true, and the hosted domain must be in `allowed_domains`.
 - **Authorized users:** `web.auth.authorized_users` decides who gets in. A signed-in account that is not on the list gets a 403 page. The list is checked on every request, so removing someone ends their session at their next request.
-- **Admins:** `web.auth.authorized_admins` (each also an authorized user) see the admin-only parts: the Excluded row, personal-looking charges, and charge review. Everyone else never sees them. Admin does not imply access.
+- **Admins:** `web.auth.authorized_admins` (each also an authorized user) see the admin-only parts: the Excluded row, personal-looking charges, charge review, and each card-paid service's By person card (cardholder, card, line item). Everyone else never sees them. Admin does not imply access.
 - **Session:** an encrypted, HttpOnly, Secure, host-only cookie, 12 hours by default.
 
 **Local mode** (`HIGHWATER_LOCAL=1`, exactly `1`) replaces the sign-in for one person on their own machine: every request is `local@localhost`, an admin, and every page says so in a banner. It serves only requests whose socket peer is loopback, whose `Host` names this machine and that carry no proxy header (`src/auth/local.ts`), binds 127.0.0.1, and refuses to start under `NODE_ENV=production`, on a hosting platform, or with a `web.public_url` that is not localhost. Docker Compose uses it by default ("Run with Docker Compose" below).

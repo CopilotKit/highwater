@@ -209,6 +209,12 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const ad = readXlsx((await get(ADMIN, "/export/overview?month=2026-11")).bytes);
     assert.ok(ad.names.includes("Personal-looking charges"), "the admin-only sheet");
     assert.ok(Object.values(ad.files).join("\n").includes("Ada Lovelace"));
+    // The By person card (#65) of a card-paid service: in an admin's service export, never in a non-admin's.
+    const adSvc = readXlsx((await get(ADMIN, "/export/service?id=saas&month=2026-11")).bytes);
+    assert.ok(adSvc.names.includes("By person"), `admin service sheets: ${adSvc.names.join(", ")}`);
+    assert.ok(Object.values(adSvc.files).join("\n").includes("Ops card"), "the card's name, for an admin");
+    const fiSvc = readXlsx((await get(FINANCE, "/export/service?id=saas&month=2026-11")).bytes);
+    assert.ok(!fiSvc.names.includes("By person"));
   });
 
   it("ME6: the reconcile helper on a service page bridges highwater's number to the figure entered, line by line, to the cent", async () => {

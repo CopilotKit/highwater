@@ -404,6 +404,8 @@ export const plaid: Connector<PlaidOptions> = spendSource<PlaidOptions>({
     // https://plaid.com/docs/api/products/transactions/ : "up to 24 months of historical transaction data"
     // (days_requested is at most 730).
     history: vendorHistory(730),
+    // 1: each card charge's line item and card id (card_charge.item, card_id: migration 011) for the By person card: stored history is rebuilt once.
+    deriveVersion: 1,
     // Card charges post a few days after the swipe (pending -> posted), as on Brex.
     lookback: { days: 10 },
     experimental: "the Plaid spend source is experimental and needs testers: no real Plaid account has been read through it yet (docs/connectors.md)",

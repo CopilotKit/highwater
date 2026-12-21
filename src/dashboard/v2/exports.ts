@@ -3,6 +3,7 @@ import { changeOf, list, type ListSpec } from "../table.ts";
 import { cardMark, generatedAt, type Export, type ExportColumn, type ExportRow, type ExportTable } from "../export.ts";
 import { dayRange } from "./html.ts";
 import { cap, kindMany, kindOne, monthName, spanMonths, type AdminOverview, type OverviewV2, type ServiceV2 } from "./model.ts";
+import type { CardPeopleSection } from "./card-people.ts";
 import type { AccrualBasis, Bridge, MonthEnd } from "./month-end.ts";
 import { BASIS_WORD, CHILDREN, COST_WORD, GRAIN_WORD, ROOTS, SERVICES } from "./views.ts";
 
@@ -151,7 +152,7 @@ function adminTables(a: AdminOverview): ExportTable[] {
   return out;
 }
 
-export function serviceExport(m: ServiceV2, bridge: Bridge | null, url: URL, now: Date, timeZone: string): Export {
+export function serviceExport(m: ServiceV2, bridge: Bridge | null, url: URL, now: Date, timeZone: string, people: CardPeopleSection | null = null): Export {
   const { cal } = m;
   const range = dayRange(cal.m0, cal.end);
   const spanCols = m.monthCols.length > 0;
@@ -200,8 +201,29 @@ export function serviceExport(m: ServiceV2, bridge: Bridge | null, url: URL, now
   } else {
     tables.push({ name: "Daily", title: `${m.service.name}, daily spend`, mode: ACCRUED_TABLES, columns: [{ key: "day", label: "Day" }, { key: "net", label: "Net", money: true }, { key: "list", label: "List price", money: true }, { key: "flag", label: "Flag" }], rows: m.daily.map((d) => ({ day: d.day, net: d.net, list: d.list, flag: d.flagged ? "flagged" : "" })) });
   }
+  if (people?.people.length) tables.push(peopleTable(people, m.service.name, periodText(m.covers.from, m.covers.to)));
   if (bridge) tables.push(bridgeTable(bridge));
   return { file: `highwater-${m.service.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-${cal.m0.slice(0, 7)}`, period: `${periodText(m.covers.from, m.covers.to)}${cal.partial ? " (so far)" : ""}`, generated: generatedAt(now, timeZone), tables };
+}
+
+/** The service page's By person card (cardholder → card → line item). Admin only: never in a non-admin's export (forViewer). */
+function peopleTable(s: CardPeopleSection, service: string, range: string): ExportTable {
+  return {
+    name: "By person",
+    title: `${service} by person: the cards that pay it`,
+    mode: "Card charges on their posted day",
+    notes: [range],
+    admin: true,
+    columns: [
+      { key: "holder", label: "Cardholder", admin: true },
+      { key: "card", label: "Card", admin: true },
+      { key: "item", label: "Line item" },
+      { key: "charges", label: "Charges" },
+      { key: "total", label: "Total", money: true },
+    ],
+    rows: s.people.flatMap((p) => p.cards.flatMap((c) => c.items.map((i) => ({ holder: p.holder, card: c.label, item: i.item ?? "(not recorded)", charges: i.charges, total: i.total })))),
+    total: { holder: "Total", card: "", item: "", charges: s.charges, total: s.total },
+  };
 }
 
 function bridgeTable(b: Bridge): ExportTable {

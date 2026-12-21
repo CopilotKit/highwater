@@ -119,6 +119,12 @@ export async function seedMonthEnd(db: Db, config: SpendConfig): Promise<void> {
   ], 2, ME_TODAY);
   // Personal-looking charges: their holders and card are admin only, on screen and in an export.
   await upsertHeldCharges(db, "brex", [held("p1", "2026-11-09", "CVS/PHARMACY #01234", 4.19, "Ada Lovelace"), held("p2", "2026-11-14", "CVS/PHARMACY #01234", 9.99, "Grace Hopper")]);
+  // The card ledger's charges for the card-paid service (what the admin-only By person card reads): a holder and a card.
+  await db.query(
+    `insert into card_charge (connector, external_id, service_id, day, amount, card, card_last4, cardholder, item)
+     values ('brex', 'saas-11', 'saas', '2026-11-05', 300, 'Ops card', '4242', 'Grace Hopper', 'Team plan')
+     on conflict do nothing`,
+  );
   const run = async (connector: string) => finishRun(db, await startRun(db, connector, new Date(ME_NOW.getTime() - 3_600_000)), true, 10, 0, ME_TODAY, null);
   for (const c of ["github", "depot", "brex"]) await run(c);
 }

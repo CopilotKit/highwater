@@ -187,7 +187,7 @@ export function toLedgerFacts(charges: LedgerCharge[], o: SpendSourceOptions, ca
     if (cls.disposition === "service") {
       bump(counts.services, cls.service);
       facts.push(fact({ service: cls.service, date, kind, basis: "charge", path: [cls.item], net: signed }));
-      if (kind === "usage") cardCharges.push({ externalId: t.id, service: cls.service, date, amount: signed, card: cardName, cardLast4: card?.last4 ?? null, cardholder: card?.holder ?? null });
+      if (kind === "usage") cardCharges.push({ externalId: t.id, service: cls.service, date, amount: signed, card: cardName, cardLast4: card?.last4 ?? null, cardholder: card?.holder ?? null, item: cls.item.name, cardId: t.cardId });
       continue;
     }
     if (reviewedIds.has(t.id)) bump(counts.reviewed, cls.disposition === "excluded" && cls.reason === PERSONAL_REASON ? "personal" : "business");

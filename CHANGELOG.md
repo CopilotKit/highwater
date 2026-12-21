@@ -2,6 +2,11 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **GitHub plan seats count: card charges beyond the usage they pay are spend.** GitHub's usage report lists metered usage (Actions, storage, Copilot) but not the plan seats, and the card charges to a GitHub service were payment only, so the seats were never counted. Now a connector that bills in arrears (`chargedInArrears`, set for `github`) pays its closed months of usage oldest first with the card charges to its services; a charge, or the part of one, beyond the closed usage is counted on its charge day as spend (`src/spend/uncovered.ts`). Metered usage is still counted once, from the usage report. A month paid late is not read as seats, a refund takes back what was counted first, and charges in the connector's first month read stay payment only. Other connector-plus-card vendors are unchanged: Vercel and Railway already read plan and seat lines, Depot's connector prices the plan, and prepaid credit vendors (OpenAI, Anthropic, OpenRouter) would count twice.
+- **Cash (as charged) ties to the card.** Under `?basis=cash`, the overview tiles, the weekly and monthly totals and the services table, and a service page's period tiles, are each service's card charges by charge date (its invoices when it has no card charge), as the chart already was. Before, only the chart was cash and every total stayed accrued. Line items, Top movers and the projection stay accrued.
+
 ## 0.11.11 (2026-12-18)
 
 - **Railway: a project-span that fails is split, so only the part that keeps failing is a gap.** Railway answers some project usage queries with "Problem processing request" (an HTTP 200 GraphQL error). Before, the project's whole month or billing period was one gap: its per-project, per-service and per-environment detail was missing for the period (the dollars stayed right), and each retry read the whole period for every project again, using the read's 4-minute budget.

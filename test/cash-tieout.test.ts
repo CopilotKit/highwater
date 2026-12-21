@@ -4,6 +4,9 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { BrexTransaction } from "../src/connectors/brex/index.ts";
 import type { UsageItem } from "../src/connectors/github/index.ts";
+import type { FactInput } from "../src/connectors/types.ts";
+import { upsertFacts } from "../src/db.ts";
+import { compactUsd } from "../src/dashboard/v2/html.ts";
 import { parseConfig } from "../src/config/index.ts";
 import { LogOutputs } from "../src/outputs/sinks.ts";
 import { collectOnce } from "../src/spend/run.ts";
@@ -37,7 +40,10 @@ connectors:
     merchants:
       - { match: "^github", service: github-actions }
       - { match: "^depot", service: depot }
+      - { match: "^example edge", service: edge }
+  edge-bills: { type: cloudflare, account_id: 0123456789abcdef0123456789abcdef, auth: { token_env: TEST_CF_TOKEN } }
 services:
+  edge: { name: Edge network, vendor: example-edge, category: cloud, cost_type: invoice, primary_connector: edge-bills }
   github-actions: { name: GitHub Actions, vendor: github, category: ci, cost_type: metered, primary_connector: github-main }
   github-storage: { name: GitHub storage, vendor: github, category: ci, cost_type: metered, primary_connector: github-main }
   depot: { name: Depot, vendor: depot, category: ci, primary_connector: builds }
@@ -89,7 +95,23 @@ const DEPOT_CHARGES: [string, number][] = [
   ["2026-10-03", 275],
   ["2026-11-02", 310],
 ];
-const TXS: BrexTransaction[] = [...GITHUB_CHARGES.map(([d, a], i) => tx(`tx-gh-${i}`, d, a, "GITHUB, INC.")), ...DEPOT_CHARGES.map(([d, a], i) => tx(`tx-dp-${i}`, d, a, "DEPOT.DEV"))];
+/**
+ * An invoice-billed vendor: a small card charge in August (an add-on), its October invoice paid by card on Oct 20, and
+ * its $10,000 November invoice paid another way (a bank transfer: no card charge).
+ */
+const EDGE_CHARGES: [string, number][] = [
+  ["2026-08-12", 50],
+  ["2026-10-20", 700],
+];
+const EDGE_INVOICES: [string, number][] = [
+  ["2026-10-01", 700],
+  ["2026-11-15", 10_000],
+];
+const TXS: BrexTransaction[] = [
+  ...GITHUB_CHARGES.map(([d, a], i) => tx(`tx-gh-${i}`, d, a, "GITHUB, INC.")),
+  ...DEPOT_CHARGES.map(([d, a], i) => tx(`tx-dp-${i}`, d, a, "DEPOT.DEV")),
+  ...EDGE_CHARGES.map(([d, a], i) => tx(`tx-edge-${i}`, d, a, "EXAMPLE EDGE NETWORK")),
+];
 
 function fakeVendors(): FetchLike {
   return async (url, init) => {
@@ -115,6 +137,15 @@ function rowTotal(body: string, name: string): string {
   return m[1];
 }
 
+/** One month's total in the spend chart's table view (monthly grain), as shown. */
+function chartMonth(body: string, label: string): string {
+  const card = body.slice(body.indexOf('id="chart"'));
+  const tv = card.slice(card.indexOf('<details class="tv">'), card.indexOf("</details>"));
+  const row = [...tv.matchAll(/<tr><td>([^<]*)<\/td>(?:<td class="n">[^<]*<\/td>)*<td class="n"><b>([^<]*)<\/b><\/td><\/tr>/g)].find((x) => x[1].replace(/ \(so far\)$/, "") === label);
+  assert.ok(row, `no chart row for ${label}`);
+  return row[2];
+}
+
 /** A tile's value by the start of its label. */
 function tileValue(body: string, label: string): string {
   const m = new RegExp(`<div class="l">${label}[^<]*</div><div class="v">([^<]*)</div>`).exec(body);
@@ -137,8 +168,12 @@ describe("highwater ties to the card: GitHub seats and the Cash view (Postgres)"
   let d: Dashboard;
   before(async () => {
     d = await dashboard(URL_!, MIGRATIONS, YAML, async (db) => {
-      const s = await collectOnce({ config: parseConfig(YAML), db, env: ENV, now: new Date("2026-12-01T20:00:00Z"), fetchImpl: fakeVendors(), log: () => {}, outputs: new LogOutputs(() => {}), notion: null });
+      const now = new Date("2026-12-01T20:00:00Z");
+      const s = await collectOnce({ config: parseConfig(YAML), db, env: ENV, now, fetchImpl: fakeVendors(), log: () => {}, outputs: new LogOutputs(() => {}), notion: null, only: ["github-main", "builds", "cards"] });
       assert.deepEqual(s.sources.map((x) => [x.connector, x.state]).sort(), [["builds", "ok"], ["cards", "ok"], ["github-main", "ok"]]);
+      // The invoice vendor's invoices, as its connector stores them (basis invoice).
+      const invoices: FactInput[] = EDGE_INVOICES.map(([date, net]) => ({ service: "edge", date, kind: "usage", basis: "invoice", path: [{ kind: "account", id: "acct-1", name: "Example account" }], list: net, discount: 0, net, currency: "USD", quantity: null, unit: null }));
+      await upsertFacts(db, "edge-bills", "invoice", invoices, 2, "2026-12-01");
     });
   });
   after(async () => d?.close());
@@ -155,7 +190,20 @@ describe("highwater ties to the card: GitHub seats and the Cash view (Postgres)"
     assert.equal(page.status, 200);
     assert.equal(rowTotal(page.body, "GitHub Actions"), usd(sum(GITHUB_CHARGES, FROM, TO)), "GitHub card charges Sep 1 to Nov 30");
     assert.equal(rowTotal(page.body, "Depot"), usd(sum(DEPOT_CHARGES, FROM, TO)), "Depot card charges Sep 1 to Nov 30");
-    assert.equal(tileValue(page.body, "September – November, 3 months"), usd(sum(GITHUB_CHARGES, FROM, TO) + sum(DEPOT_CHARGES, FROM, TO)), "the range tile is the card total");
+    const edge = 700 + 10_000; // October's invoice once (paid by the Oct 20 charge), November's invoice (no charge)
+    assert.equal(rowTotal(page.body, "Edge network"), usd(edge), "card charges plus the invoices no card charge paid");
+    assert.equal(tileValue(page.body, "September – November, 3 months"), compactUsd(sum(GITHUB_CHARGES, FROM, TO) + sum(DEPOT_CHARGES, FROM, TO) + edge), "the range tile is the payments total");
+  });
+
+  it("T5: an invoice and a card charge are both cash, a card-paid invoice once, and a month's cash does not depend on the span", async () => {
+    const nov = "month=2026-11";
+    for (const span of [1, 3, 12]) {
+      const page = await d.page(`/?${nov}&span=${span}&grain=month&basis=cash`);
+      assert.equal(page.status, 200);
+      assert.equal(chartMonth(page.body, "November 2026"), usd(10_000 + sum(GITHUB_CHARGES, "2026-11-01", TO) + sum(DEPOT_CHARGES, "2026-11-01", TO)), `span ${span}: November's cash`);
+    }
+    assert.equal(rowTotal((await d.page(`/?${nov}&span=1&basis=cash`)).body, "Edge network"), usd(10_000), "November: the $10,000 invoice, not $0");
+    assert.equal(rowTotal((await d.page(`/?${nov}&span=12&basis=cash`)).body, "Edge network"), usd(50 + 700 + 10_000), "12 months: the add-on charge, the card-paid invoice once, the invoice");
   });
 
   it("T3: the GitHub Actions page under Cash shows the card charges for the range", async () => {

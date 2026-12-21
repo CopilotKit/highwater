@@ -103,7 +103,8 @@ function fakeSlack() {
     const u = new URL(url);
     if (u.hostname === "hooks.slack.com") return ok({});
     if (u.pathname === "/api/users.lookupByEmail") return new URLSearchParams(body).get("email") === REVIEWER ? ok({ ok: true, user: { id: REVIEWER_ID } }) : ok({ ok: false, error: "users_not_found" });
-    if (u.pathname === "/api/conversations.open") return ok({ ok: true, channel: { id: DM, is_im: true } });
+    // As Slack answers: the channel's full definition (is_im) only when return_im is asked for, else only its id.
+    if (u.pathname === "/api/conversations.open") return ok({ ok: true, channel: JSON.parse(body).return_im === true ? { id: DM, is_im: true } : { id: DM } });
     if (u.pathname === "/api/chat.postMessage") return ok({ ok: true, ts: "1.1" });
     return { ok: false, status: 404, json: async () => ({}) };
   };
@@ -335,12 +336,16 @@ web: { public_url: "https://spend.example.com" }
 });
 
 describe("the reviewer's DM is one-to-one", () => {
-  /** A fake conversations.open that answers `channel`, recording the users it was asked for. */
-  const api = (channel: unknown) => {
+  /**
+   * A fake conversations.open that answers `channel`, recording the users it was asked for. As Slack does, it gives the
+   * channel's full definition (is_im) only when return_im is asked for, else only its id.
+   */
+  const api = (channel: { id: string; [k: string]: unknown }) => {
     const asked: string[] = [];
     const fetchImpl: FetchLike = async (_url, init) => {
-      asked.push(String(JSON.parse(String(init?.body ?? "{}")).users));
-      return { ok: true, status: 200, json: async () => ({ ok: true, channel }), text: async () => "" };
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      asked.push(String(body.users));
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel: body.return_im === true ? channel : { id: channel.id } }), text: async () => "" };
     };
     return { asked, slack: new SlackApi("placeholder-bot-token", fetchImpl, () => {}, async () => {}) };
   };

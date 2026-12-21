@@ -1,6 +1,7 @@
 import { PERSONAL_REASON } from "../connectors/spend-source/classify.ts";
 import { CASH_BASES } from "../connectors/types.ts";
 import { EXCLUDED_SUFFIX } from "../spend/exclusions.ts";
+import { loadUncovered } from "../spend/uncovered.ts";
 import { countReviewedCharges, lastRuns, loadCardPeople, type CardPersonRow, loadCards, loadExcluded, loadPersonalCharges, loadContributors, loadReported, type ReportedRow, loadFacts, loadRecentPaymentEvents, loadServices, type CardRow, type ContributorRow, type Db, type ExcludedSpend, type FactRow, type PersonalCharge, type PaymentEventRow, type RunInfo, type ServiceRow } from "../db.ts";
 import { loadRecentAlerts } from "../spend/alert-store.ts";
 import type { AlertRow } from "../spend/alerts.ts";
@@ -22,11 +23,40 @@ export interface SpendRead {
   services: ServiceRow[];
   contributors: ContributorRow[];
   facts: FactRow[];
+  /**
+   * Every card charge and invoice ever stored (not excluded), by service, source and day: what Cash pairs (v2 model.ts
+   * cashByService), so which charge paid which invoice does not depend on the window. Absent: the facts are used.
+   */
+  payments?: PaymentRow[];
 }
 
-export async function readSpend(db: Db, fromDay: string): Promise<SpendRead> {
-  const [services, contributors, facts] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, fromDay)]);
-  return { services, contributors, facts };
+/** A day's card charges or invoices of one service from one source. */
+export interface PaymentRow {
+  service: string;
+  connector: string;
+  day: string;
+  basis: "charge" | "invoice";
+  net: number;
+}
+
+/** Every card charge and invoice (CASH_BASES), excluded line items aside: one aggregate, a row per service, source, day and basis. */
+export async function readPayments(db: Db): Promise<PaymentRow[]> {
+  const r = await db.query<{ service_id: string; connector: string; day: string; basis: "charge" | "invoice"; net: number }>(
+    `select service_id, connector, day::text as day, basis, sum(net_amount)::float8 as net
+       from spend_fact where basis = any($1) and right(connector, length($2)) <> $2
+      group by service_id, connector, day, basis`,
+    [[...CASH_BASES], EXCLUDED_SUFFIX],
+  );
+  return r.rows.map((x) => ({ service: x.service_id, connector: x.connector, day: x.day, basis: x.basis, net: Number(x.net) }));
+}
+
+/**
+ * `arrears`: the connectors charged in arrears (spend/uncovered.ts arrearsConnectors): their card charges beyond the
+ * closed usage they pay (a plan, seats) are read as counted facts of the connector, beside the stored facts.
+ */
+export async function readSpend(db: Db, fromDay: string, arrears: readonly string[] = []): Promise<SpendRead> {
+  const [services, contributors, facts, uncovered, payments] = await Promise.all([loadServices(db), loadContributors(db), loadFacts(db, fromDay), loadUncovered(db, arrears, fromDay), readPayments(db)]);
+  return { services, contributors, facts: uncovered.length ? [...facts, ...uncovered] : facts, payments };
 }
 
 /**

@@ -29,6 +29,9 @@ services:
 
 export const dashConfig = (): SpendConfig => parseConfig(DASH_YAML);
 
+/** The CI runner's card charge today: less than last month's CI usage (about $1,500), so it is payment only. */
+export const CI_CHARGE = 987;
+
 /** A repo whose name must come out escaped. */
 export const HOSTILE_REPO = `<img src=x onerror=alert(1)>`;
 
@@ -72,8 +75,9 @@ export async function seedDashboard(db: Db, config: SpendConfig, today: string, 
     buildFacts.push({ service: "build-cache", date: d, kind: "usage", basis: "usage", path: [{ kind: "project", id: "p1", name: "monorepo" }], list: 20 * wobble, discount: 0, net: 20 * wobble, currency: "USD", quantity: null, unit: null });
     if (d.endsWith("-03")) cardFacts.push({ service: "hosting", date: d, kind: "usage", basis: "charge", path: [{ kind: "card", id: "card-ops", name: "Ops card" }, { kind: "other", id: "example-hosting", name: "Example Hosting" }], list: 450, discount: 0, net: 450, currency: "USD", quantity: null, unit: null });
   });
-  // A card charge for the CI runner from the card source: kept for reconciliation, never counted.
-  cardFacts.push({ service: "ci-runner", date: today, kind: "usage", basis: "charge", path: [{ kind: "card", id: "card-ops", name: "Ops card" }], list: 9999, discount: 0, net: 9999, currency: "USD", quantity: null, unit: null });
+  // A card charge for the CI runner from the card source: it pays last month's usage (no more than it), so it is kept
+  // for reconciliation and cash, never counted as spend (spend/uncovered.ts counts only a charge beyond the closed usage).
+  cardFacts.push({ service: "ci-runner", date: today, kind: "usage", basis: "charge", path: [{ kind: "card", id: "card-ops", name: "Ops card" }], list: CI_CHARGE, discount: 0, net: CI_CHARGE, currency: "USD", quantity: null, unit: null });
   await upsertFacts(db, "ci", "metered", ciFacts, 2, today);
   await upsertFacts(db, "builds", "metered", buildFacts, 2, today);
   await upsertFacts(db, "cards", "card", cardFacts, 2, today);

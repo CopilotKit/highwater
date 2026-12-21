@@ -6,6 +6,7 @@ import type { Episode } from "./checks.ts";
 import { budgetFor, evaluateTrends } from "./evaluate.ts";
 import { money } from "./messages.ts";
 import { buildSeries, type SeriesSet } from "./series.ts";
+import { arrearsConnectors, loadUncovered } from "./uncovered.ts";
 
 /** Monthly list and net totals of a scope. */
 export function monthTotals(set: SeriesSet, scopeKey: string): { month: string; list: number; net: number }[] {
@@ -36,7 +37,8 @@ export function formatEpisodes(eps: Episode[], currency: string): string[] {
 /** Replay the checks on stored facts up to `to` and print each check's episodes for one scope. */
 export async function backtestReport(db: Db, config: SpendConfig, o: { scope: string; from: string | null; to: string }): Promise<string> {
   const historyStart = (await db.query<{ d: string | null }>("select min(day)::text as d from spend_fact")).rows[0]?.d ?? o.to;
-  const facts = (await loadFacts(db, o.from ?? historyStart)).filter((f) => f.day <= o.to);
+  const from = o.from ?? historyStart;
+  const facts = [...(await loadFacts(db, from)), ...(await loadUncovered(db, arrearsConnectors(config), from))].filter((f) => f.day <= o.to);
   const set = buildSeries(config, await loadServices(db), await loadContributors(db), facts, o.to);
   set.first = historyStart;
   const x = set.all.get(o.scope);

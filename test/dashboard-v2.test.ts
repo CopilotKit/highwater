@@ -15,7 +15,7 @@ import { connect, migrate, upsertFacts, type Db } from "../src/db.ts";
 import { localDayOf, localToday } from "../src/local-day.ts";
 import { addDays } from "../src/time.ts";
 import { isoDay } from "../src/time.ts";
-import { DASH_YAML, HOSTILE_REPO, seedDashboard, type Seeded } from "./dashboard-seed.ts";
+import { CI_CHARGE, DASH_YAML, HOSTILE_REPO, seedDashboard, type Seeded } from "./dashboard-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { app, cookieHeader, cookiesOf, fakeIssuer, get, login, SESSION, type FakeIssuer } from "./web-helpers.ts";
 
@@ -241,7 +241,7 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
       .reduce((t, x) => t + x.fact.net, 0);
     assert.ok(o.body.includes(money(mtd)), `month so far ${money(mtd)} in the by-month table`);
     assert.ok(o.body.includes(compactUsd(mtd)), `month so far ${compactUsd(mtd)} in the hero tile`);
-    assert.ok(!o.body.includes("$9,999"), "the card charge for the CI runner is not counted");
+    assert.ok(!o.body.includes(money(CI_CHARGE)), "the card charge for the CI runner is not counted");
     assert.match(o.body, /href="\/service\?id=ci-runner"/);
     assert.match(o.body, /CI runner is 4\.1x its usual day/); // the alert banner
     // CI runner's status counts its contributor's acknowledged alert too: its key (contributorKey) names CI runner exactly.

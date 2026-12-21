@@ -64,6 +64,14 @@ export interface ConnectorDescription {
    */
   payments?: AccountPayments;
   /**
+   * The vendor charges the card in arrears for the usage this connector reads (each month's metered usage is charged
+   * after the month closes), and the same card charges also carry what the connector cannot see (a plan, seats). Then
+   * the card charges to a service this connector is primary for are counted where they are more than the closed usage
+   * they can pay (spend/uncovered.ts), so a plan or seat charge is spend and metered usage is never counted twice.
+   * Omitted: those card charges are payment only (series.ts countsFor).
+   */
+  chargedInArrears?: boolean;
+  /**
    * "estimate": the vendor's API sends quantities and the connector prices them itself (list prices in the code or the
    * config), so its dollars are an estimate to true up to the vendor's bill (Depot, Neon). Omitted: the dollars are the
    * vendor's own. The month-end accruals page shows it as each row's basis (dashboard/v2/month-end.ts).

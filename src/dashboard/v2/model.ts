@@ -6,7 +6,7 @@ import { median, replaySpike, type DailySeries, type DayEval, type Episode } fro
 import { budgetFor, cardUsedShare, declineAmount, isSettled, isZeroDecline, paymentLevel, type DeclineRule } from "../../spend/evaluate.ts";
 import { checkName, routeFor } from "../../spend/messages.ts";
 import { isExcludedSource } from "../../spend/exclusions.ts";
-import { buildSeries, contributorKey, contributorOwner, denseDays, keyService, monthProjection, monthToDate, trendChecked, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
+import { buildSeries, contributorKey, contributorOwner, denseDays, keyService, serviceKey, monthProjection, monthToDate, trendChecked, type ScopedSeries, type SeriesSet } from "../../spend/series.ts";
 import { unseenAlertText, unseenCardLabel, unseenTitle } from "../../spend/unseen.ts";
 import { localDays, localToday } from "../../local-day.ts";
 import { addDays, addMonths, daysInMonth, fmtDay, monthEnd, monthStart } from "../../time.ts";
@@ -218,6 +218,25 @@ export function cashByService(facts: FactRow[]): Map<string, At> {
     by.set(f.service, per);
   }
   return new Map([...by].map(([id, per]) => [id, per.get("charge") ?? per.get("invoice") ?? new Map<string, number>()]));
+}
+
+/** Several services' days, added up (the company's cash). */
+function sumAts(ats: At[]): At {
+  const out: At = new Map();
+  for (const at of ats) for (const [d, v] of at) out.set(d, (out.get(d) ?? 0) + v);
+  return out;
+}
+
+/**
+ * Under cash, the services with card charges or invoices but no counted spend in the days read (their usage source has
+ * none there): their rows, with an empty accrued series, so the services table adds up to the cash total.
+ */
+function cashOnly(c: Ctx, cash: Map<string, At> | null, shown: { s: ServiceRow }[]): { s: ServiceRow; x: ScopedSeries }[] {
+  if (!cash) return [];
+  const has = new Set(shown.map((r) => r.s.id));
+  return c.read.services
+    .filter((s) => !has.has(s.id) && cash.has(s.id))
+    .map((s) => ({ s, x: { scope: { key: serviceKey(s.id), label: s.name, level: "service", service: s.id, category: s.category, owner: s.owner, kind: null }, series: EMPTY, connector: null, name: null, firstSeen: null } }));
 }
 
 /** A service whose usage over the chart's period is more than what was charged for it in the period: its bill comes later. */
@@ -729,13 +748,18 @@ export function overviewV2(c: Ctx, admin: AdminReads | null = null): OverviewV2 
   const { cal, set, config, period } = c;
   const { end } = cal;
   const company = set.all.get("company")?.series ?? EMPTY;
-  const at = atOf(company);
+  // Cash (as charged): the tiles, the week and month totals and the services table are each service's card charges
+  // and invoices (cashByService), as the chart is; Top movers and the projection stay accrued (they are about usage).
+  const cash = c.view.basis === "cash" ? cashByService(c.read.facts) : null;
+  const at = cash ? sumAts([...cash.values()]) : atOf(company);
   const svcSeries = c.read.services.map((s) => ({ s, x: set.all.get(`service:${s.id}`) })).filter((r): r is { s: ServiceRow; x: ScopedSeries } => r.x != null);
+  const svcAt = (s: ServiceRow, x: ScopedSeries) => (cash ? (cash.get(s.id) ?? new Map<string, number>()) : atOf(x.series));
   const everySource = countedSources(c);
 
   const mtd = sumAt(at, cal.m0, end);
   const cats = [...set.all.values()].filter((x) => x.scope.level === "category").map((x) => ({ name: x.scope.label, at: atOf(x.series) }));
-  const topCat = cats.map((k) => ({ ...k, mtd: sumAt(k.at, cal.m0, end) })).sort((a, b) => b.mtd - a.mtd)[0];
+  // The top category's share is of accrued spend: under cash it is not shown (its share of the card total would mix bases).
+  const topCat = cash ? undefined : cats.map((k) => ({ ...k, mtd: sumAt(k.at, cal.m0, end) })).sort((a, b) => b.mtd - a.mtd)[0];
 
   // Top movers: root contributors (a repo, a project, an account) of metered services, the period against the
   // equal period before it. Card and invoice charges land once a month, so they would always read as +/-100%.
@@ -768,8 +792,8 @@ export function overviewV2(c: Ctx, admin: AdminReads | null = null): OverviewV2 
     });
 
   // The current month only: each service projected the way it is billed (projectService), summed.
-  const projectedBy = cal.partial ? svcSeries.map((r) => projectService(c, r.s, r.x.series)).sort((a, b) => b.value - a.value || a.id.localeCompare(b.id)) : [];
-  const projected = cal.partial ? projectedBy.reduce((t, p) => t + p.value, 0) : null;
+  const projectedBy = cal.partial && !cash ? svcSeries.map((r) => projectService(c, r.s, r.x.series)).sort((a, b) => b.value - a.value || a.id.localeCompare(b.id)) : [];
+  const projected = cal.partial && !cash ? projectedBy.reduce((t, p) => t + p.value, 0) : null;
   const lastMonth = sumAt(at, cal.m1, monthLast(cal.m1));
   const monthBefore = sumAt(at, cal.m2, monthLast(cal.m2));
   const months = [
@@ -793,10 +817,11 @@ export function overviewV2(c: Ctx, admin: AdminReads | null = null): OverviewV2 
       .map(([k, names]) => `${names.size} ${kindMany(k, names.size)}`)
       .join(" · ");
 
-  const lines = svcSeries
+  const lines = [...svcSeries, ...cashOnly(c, cash, svcSeries)]
     .map(({ s, x }): ServiceLineV2 => {
-      const sat = atOf(x.series);
-      const smtd = sumAt(sat, cal.m0, end);
+      const sat = svcAt(s, x);
+      // A budget is on spend as it accrues, whichever basis the table shows.
+      const smtd = sumAt(atOf(x.series), cal.m0, end);
       const sources = c.sourcesOf(s);
       const b = budgetFor(config, x);
       return {
@@ -822,7 +847,7 @@ export function overviewV2(c: Ctx, admin: AdminReads | null = null): OverviewV2 
     view: c.view,
     covers: period,
     monthList: c.months,
-    hasData: company.days.length > 0,
+    hasData: company.days.length > 0 || at.size > 0,
     banners: banners(c),
     kpi: {
       period: { now: mtd, before: sumAt(at, cal.m1, cal.prevEnd), gap: gapSince(c, everySource, cal.m1) },
@@ -1088,7 +1113,10 @@ export function serviceV2(c: Ctx, id: string): ServiceV2 | null {
   const compare = k.compare === "net" ? "net" : "list price";
   const atC = compare === "net" ? atN : atOf(series, "list");
   const mtd = sumAt(atN, cal.m0, end);
-  const lastMonth = sumAt(atN, cal.m1, monthLast(cal.m1));
+  // The tiles' totals: under cash, the service's card charges or invoices (cashByService), as the chart shows them;
+  // the line items below stay accrued (they are usage).
+  const atT = view.basis === "cash" ? (cashByService(c.read.facts).get(id) ?? new Map<string, number>()) : atN;
+  const lastMonth = sumAt(atT, cal.m1, monthLast(cal.m1));
   const sources = c.sourcesOf(svc);
 
   // The daily chart covers the period only: the month shown, or the span's months ending with it.
@@ -1145,11 +1173,11 @@ export function serviceV2(c: Ctx, id: string): ServiceV2 | null {
     ownerName: personName(config, svc.owner),
     categoryName: config.categories.find((k2) => k2.id === svc.category)?.name ?? svc.category,
     source: c.fresh.find((f) => f.id === svc.primaryConnector) ?? null,
-    period: { now: mtd, before: sumAt(atN, cal.m1, cal.prevEnd), gap: gapSince(c, sources, cal.m1) },
+    period: { now: sumAt(atT, cal.m0, end), before: sumAt(atT, cal.m1, cal.prevEnd), gap: gapSince(c, sources, cal.m1) },
     lastMonth,
-    monthBefore: sumAt(atN, cal.m2, monthLast(cal.m2)),
+    monthBefore: sumAt(atT, cal.m2, monthLast(cal.m2)),
     lastMonthGap: gapSince(c, sources, cal.m2),
-    ...servicePeriod(c, svc, atN),
+    ...servicePeriod(c, svc, atT),
     compare,
     usual,
     afterFirst: cur ? { from: cur.openedOn, total: sumAt(atN, cur.openedOn, today) } : null,

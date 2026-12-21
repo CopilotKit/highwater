@@ -123,7 +123,7 @@ function bucketWords(b: Bucket, grain: Grain, cal: Calendar): { label?: string; 
 /** What the chart's basis means, said where the chart is. */
 function basisNote(c: SpendChart): Html {
   if (c.basis === "accrued") return html`<p class="basis"><b>Accrued</b>: spend on the day it happened (net of discounts), as every total on this page counts it.</p>`;
-  return html`<p class="basis"><b>Cash (as charged)</b>: what was actually charged and when: card charges and invoices on their posted dates. Usage-metered services show the card or invoice payments that paid them, not their usage. The tiles and tables stay accrued. Cash and Accrued differ mostly by billing lag: usage-billed services (GitHub, Depot, AWS) are paid the month after.${
+  return html`<p class="basis"><b>Cash (as charged)</b>: what was actually charged and when: card charges and invoices on their posted dates. Usage-metered services show the card or invoice payments that paid them, not their usage. The totals (the tiles, the weekly and monthly totals and the services table) are cash too, so they tie to the card statement; the line items, Top movers and the projection stay accrued. Cash and Accrued differ mostly by billing lag: usage-billed services (GitHub, Depot, AWS) are paid the month after.${
     c.paidLater.length ? html` <span data-paidlater>Paid later (usage this period, bill not yet charged): ${c.paidLater.map((p) => `${p.name} ${compactUsd(p.amount)}`).join(", ")}.</span>` : ""
   }${c.noPayment.length ? html` <span data-nopay>No payment data: ${c.noPayment.join(", ")} (left out, not estimated).</span>` : ""}</p>`;
 }

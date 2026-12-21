@@ -110,6 +110,32 @@ const section = (body: string, id: string): string | null => {
   return body.slice(at, next < 0 ? undefined : next);
 };
 
+describe("card charges stored before the line item was recorded get it from the derive-version rebuild", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  let db: Db;
+  before(async () => {
+    refuseUnlessTestDatabase(URL_!);
+    db = connect(URL_!);
+    await db.query("drop schema if exists public cascade; create schema public");
+    await migrate(db, MIGRATIONS);
+  });
+  after(async () => db?.end());
+
+  it("rows stored with no item (before migration 011) are filled in place by the rebuild, outside the next read's window too", async () => {
+    const txs = [...TXS, tx("old1", "c_alice", 20000, "2026-11-05", "PERPLEXITY AI MAX")];
+    const run = (now: string) => collectOnce({ config: parseConfig(YAML), db, env: ENV, now: new Date(now), force: true, fetchImpl: fakeBrex(txs), log: () => {}, outputs: new LogOutputs(() => {}), notion: null });
+    await run("2026-12-21T18:00:00Z");
+    // As the previous derive version stored them: no item on any row, and this version's rebuild not run yet. The second
+    // read re-reads only its last days, so the older rows get their item from the rebuild alone.
+    await db.query("update card_charge set item = null");
+    await db.query("delete from marker where name like 'derive-version#brex#%'");
+    await run("2026-12-21T20:00:00Z");
+    const r = await db.query<{ external_id: string; item: string | null }>("select external_id, item from card_charge where connector = 'brex' order by external_id");
+    assert.ok(r.rows.length > 0);
+    assert.deepEqual(r.rows.filter((x) => x.item == null).map((x) => x.external_id), [], "every stored row has its item again");
+    assert.equal(r.rows.find((x) => x.external_id === "old1")?.item, "Max plan", "a November charge, which only the rebuild re-derives");
+  });
+});
+
 describe("card-paid subscriptions by person, collector to dashboard on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
   const ADMIN = "alex@example.com";
   const MEMBER = "sam@example.com";

@@ -72,6 +72,12 @@ export interface ConnectorDescription {
    */
   chargedInArrears?: boolean;
   /**
+   * "estimate": the vendor's API sends quantities and the connector prices them itself (list prices in the code or the
+   * config), so its dollars are an estimate to true up to the vendor's bill (Depot, Neon). Omitted: the dollars are the
+   * vendor's own. The month-end accruals page shows it as each row's basis (dashboard/v2/month-end.ts).
+   */
+  dollars?: "estimate";
+  /**
    * Bump when `derive` starts producing something new from records already stored (e.g. per-charge card rows): the
    * collector then rebuilds this connector's whole raw coverage once (spend/run.ts), without calling the vendor.
    */

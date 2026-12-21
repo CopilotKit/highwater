@@ -35,6 +35,8 @@ export interface WebOptions {
    * X-Origin-Auth, else 403 (enforce) or served and logged (log). Null or absent: off. Never with local mode.
    */
   cloudflare?: CloudflareLock | null;
+  /** The dashboard's clock (dashboard/index.ts). Tests may pin it; default the system clock. */
+  now?: () => Date;
 }
 
 /** Without a login, the server listens here only: nothing outside the machine can reach it. */
@@ -86,7 +88,7 @@ export function startWeb(o: WebOptions): Server {
   const open: Record<string, (res: ServerResponse) => Promise<void>> = { "/livez": livez, "/healthz": healthz };
   // Pages behind the login: the dashboard (dashboard/index.ts). Read-only; the one write is a review, through its own login.
   const reviewCharge = auth && o.reviewDb ? reviewEndpoint({ config, db: o.reviewDb, log }) : null;
-  const pages: Record<string, Page> = dashboardPages({ config, db, log, reviews: reviewCharge != null });
+  const pages: Record<string, Page> = dashboardPages({ config, db, log, reviews: reviewCharge != null, ...(o.now ? { now: o.now } : {}) });
   const notFound = (res: ServerResponse) => res.writeHead(404, { "Content-Type": "text/plain" }).end(`${PRODUCT}\n`);
 
   const local = o.local ?? null;

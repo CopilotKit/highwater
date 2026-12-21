@@ -998,6 +998,8 @@ function banners(c: Ctx): Banner[] {
 export interface RootLine {
   id: number;
   name: string;
+  /** Its contributor kind (a card's name is admin only in an export: dashboard/export.ts). */
+  kind: string;
   /** Spend over the days shown. */
   mtd: number;
   /** The earlier window (same days of last month, or the whole month before), for the change. */
@@ -1147,7 +1149,7 @@ function rootLines(r: Rollup, svc: string, cal: Calendar, total: number, trendDa
       for (const ch of children) ch.share = total > 0 ? ch.mtd / total : 0;
       const v = r.net.get(n.id) ?? [];
       const last = v.findLastIndex((x) => x !== 0);
-      return { id: n.id, name: n.name, mtd, prevSame: m(n.id, cal.m1, cal.prevEnd), lastMonth: m(n.id, cal.m1, monthLast(cal.m1)), months: earlier.map((x) => m(n.id, x, monthLast(x))), share: total > 0 ? mtd / total : 0, trend: v.slice(-trendDays), lastSeen: last < 0 ? null : r.days[last], children };
+      return { id: n.id, name: n.name, kind: n.kind, mtd, prevSame: m(n.id, cal.m1, cal.prevEnd), lastMonth: m(n.id, cal.m1, monthLast(cal.m1)), months: earlier.map((x) => m(n.id, x, monthLast(x))), share: total > 0 ? mtd / total : 0, trend: v.slice(-trendDays), lastSeen: last < 0 ? null : r.days[last], children };
     })
     .filter((l) => l.mtd !== 0 || l.lastMonth !== 0 || l.months.some((x) => x !== 0))
     .sort((a, b) => b.mtd - a.mtd || b.lastMonth - a.lastMonth || a.name.localeCompare(b.name));

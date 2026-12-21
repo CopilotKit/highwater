@@ -112,7 +112,7 @@ export type FakeIssuer = Awaited<ReturnType<typeof fakeIssuer>>;
  * defaults to a database that is not there (the gate needs none); `yaml` replaces the base test config. `reviewDbUrl`:
  * the review login, with which admins may mark charges as company (none by default).
  */
-export async function app(issuer: FakeIssuer, o: { dbUrl?: string; yaml?: string; authorizedUsers?: string[]; authorizedAdmins?: string[]; reviewDbUrl?: string } = {}) {
+export async function app(issuer: FakeIssuer, o: { dbUrl?: string; yaml?: string; authorizedUsers?: string[]; authorizedAdmins?: string[]; reviewDbUrl?: string; now?: () => Date } = {}) {
   const logs: Record<string, unknown>[] = [];
   const log = (m: Record<string, unknown>) => logs.push(m);
   const db = connect(o.dbUrl ?? "postgres://127.0.0.1:1/none_test");
@@ -123,7 +123,7 @@ export async function app(issuer: FakeIssuer, o: { dbUrl?: string; yaml?: string
   const config = configWith(WEB(`http://localhost:${port}`, accessLists(o.authorizedUsers ?? [DEFAULT_ADMIN], o.authorizedAdmins ?? [DEFAULT_ADMIN])), o.yaml);
   const auth = createWebAuth({ web: config.web, secrets: webAuthSecrets(config, ENV), log, provider: issuer.endpoints() });
   const reviewDb = o.reviewDbUrl ? connect(o.reviewDbUrl) : null;
-  const server = startWeb({ config, db, port, log, auth, reviewDb });
+  const server = startWeb({ config, db, port, log, auth, reviewDb, ...(o.now ? { now: o.now } : {}) });
   await new Promise((r) => server.once("listening", r));
   const url = `http://127.0.0.1:${port}`;
   return {

@@ -9,6 +9,7 @@ import { adminTag, change, COLORS, columnChart, compactUsd, dayRange, delta, fmt
 import type { CardPeopleSection } from "./card-people.ts";
 import type { ClaudeCodeSection, ModelUsage } from "./claude-code.ts";
 import { byValue, changeOf, costSorts, list, type ListSpec, type SortOption } from "../table.ts";
+import { MAX_RECONCILE_MONTHS, type AccrualBasis, type Bridge, type MonthEnd } from "./month-end.ts";
 import { BASES, CAP, cap, defaultGrain, GRAINS, jointGap, kindMany, kindOne, monthFirst, monthName, monthParam, spanMonths, windowName, type AlertsV2, type Basis, type Bucket, type Grain, type MonthCell, type SpendChart, type View, SPANS, type BudgetLine, type Calendar, type ChildLine, type ContributorsV2, type LineItem, type Mover, type OverviewV2, type AdminOverview, type Period, type PersonalGroup, type RootLine, type ServiceLineV2, type ServicePeriod, type ServiceV2, type SourceSplit } from "./model.ts";
 
 /** v2's page bodies, from models, in the approved prototype's layout and wording. Pure: no I/O. */
@@ -64,8 +65,8 @@ function monthNav(cal: Calendar, months: string[], url: URL): Html {
   }</nav>`;
 }
 
-const GRAIN_WORD: Record<Grain, string> = { day: "Daily", week: "Weekly", month: "Monthly" };
-const BASIS_WORD: Record<Basis, string> = { accrued: "Accrued", cash: "Cash (as charged)" };
+export const GRAIN_WORD: Record<Grain, string> = { day: "Daily", week: "Weekly", month: "Monthly" };
+export const BASIS_WORD: Record<Basis, string> = { accrued: "Accrued", cash: "Cash (as charged)" };
 
 /** 1 mo / 3 mo / 6 mo / 12 mo: months covered, ending at the month shown; one month is the default address. */
 const spanSeg = (url: URL, v: View) => seg(SPANS.map((n) => ({ label: `${n} mo`, href: paramHref(url, "span", n === 1 ? null : String(n)), on: n === v.span })), "span");
@@ -156,7 +157,7 @@ function periodWords(cal: Calendar): { range: string; vs: string; title: string 
 }
 const COST_TAG: Record<string, string> = { metered: "a", invoice: "b", card: "c" };
 /** How the amount is measured (not how it is paid): card-paid services are measured from their charges. */
-const COST_WORD: Record<string, string> = { metered: "metered", invoice: "invoice", card: "charges" };
+export const COST_WORD: Record<string, string> = { metered: "metered", invoice: "invoice", card: "charges" };
 
 /** "Newest data: ci 12:25 PM PST · builds 11:55 AM PST · 1 source stale". */
 function freshLine(sources: SourceFreshness[], k: ViewClock): Html {
@@ -168,7 +169,7 @@ function freshLine(sources: SourceFreshness[], k: ViewClock): Html {
 
 // ---- the lists, their caps and sorts (sorted and expanded through ?<key>_sort= and ?<key>_all=1) ----
 
-const SERVICES: ListSpec<ServiceLineV2> = { key: "svc", cap: CAP.services, noun: "services", sorts: costSorts({ cost: (s) => s.total, name: (s) => s.name, change: (s) => (s.gap ? null : changeOf(s.total, s.before)) }) };
+export const SERVICES: ListSpec<ServiceLineV2> = { key: "svc", cap: CAP.services, noun: "services", sorts: costSorts({ cost: (s) => s.total, name: (s) => s.name, change: (s) => (s.gap ? null : changeOf(s.total, s.before)) }) };
 /** "Top movers" ranks by the size of the move by default; the cost sorts follow. */
 const MOVERS: ListSpec<Mover> = {
   key: "mov",
@@ -176,8 +177,8 @@ const MOVERS: ListSpec<Mover> = {
   noun: "contributors",
   sorts: [{ id: "move", label: "Biggest move", compare: byValue((x) => Math.abs(x.now - x.before), "desc") }, ...costSorts<Mover>({ cost: (x) => x.now, name: (x) => x.name, change: (x) => (x.gap ? null : changeOf(x.now, x.before)) })],
 };
-const ROOTS = (noun: string): ListSpec<RootLine> => ({ key: "rt", cap: CAP.roots, noun, sorts: costSorts({ cost: (r) => r.mtd, name: (r) => r.name, change: (r) => changeOf(r.mtd, r.prevSame), recent: (r) => r.lastSeen, recentLabel: "Last spent" }) });
-const CHILDREN = (noun: string): ListSpec<ChildLine> => ({ key: "ch", cap: CAP.children, noun, sorts: costSorts({ cost: (c) => c.mtd, name: (c) => c.name, change: (c) => changeOf(c.mtd, c.prevSame), recent: (c) => c.firstSeen, recentLabel: "Newest first" }) });
+export const ROOTS = (noun: string): ListSpec<RootLine> => ({ key: "rt", cap: CAP.roots, noun, sorts: costSorts({ cost: (r) => r.mtd, name: (r) => r.name, change: (r) => changeOf(r.mtd, r.prevSame), recent: (r) => r.lastSeen, recentLabel: "Last spent" }) });
+export const CHILDREN = (noun: string): ListSpec<ChildLine> => ({ key: "ch", cap: CAP.children, noun, sorts: costSorts({ cost: (c) => c.mtd, name: (c) => c.name, change: (c) => changeOf(c.mtd, c.prevSame), recent: (c) => c.firstSeen, recentLabel: "Newest first" }) });
 const ITEMS = (noun: string): ListSpec<LineItem> => ({ key: "li", cap: CAP.lineItems, noun, sorts: costSorts({ cost: (i) => i.row.mtd, name: (i) => i.row.name, change: (i) => changeOf(i.row.mtd, i.row.prevSame), recent: (i) => i.row.lastSeen, recentLabel: "Last spent" }) });
 const TABS: ListSpec<{ id: string; name: string; mtd: number }> = { key: "tabs", cap: CAP.tabs, noun: "services", sorts: costSorts({ cost: (t) => t.mtd, name: (t) => t.name }) };
 /** One personal-looking charge and its cardholder's group. Every sort keeps a holder's charges together, oldest first. */
@@ -305,6 +306,7 @@ ${chart}</div>
 </div>
 <div class="card" id="svc"><h2>Spend by service, ${svcTitle}</h2>
 <p class="sub">${m.serviceCount} services tracked. <span class="tag a">metered</span> daily from the vendor's API · <span class="tag b">invoice</span> monthly, from the invoice · <span class="tag c">charges</span> from the charges billed, whatever pays them.${m.showBudget ? " Budgets come from the config." : ""}${svcCompares} Status is each service's open alerts now.</p>
+${downloads("/export/overview", k.url)}
 ${sv.controls}${m.services.length ? html`<div class="scroll"><table><tr><th>Service</th><th>Source</th><th class="n">${spanned ? nowName : p.range}</th><th class="n">${svcVs}</th>${monthHeads(spanMonths(m.covers))}${m.showBudget ? html`<th>Month budget</th>` : ""}<th>Status</th></tr>${svcRows}${more}${m.admin ? excludedRow(m.admin.excluded, m.showBudget) : ""}</table></div>${sv.expanded ? sv.toggle : ""}` : html`<p class="empty">No service spent in ${nowName} or ${beforeName}.</p>`}
 </div>
 ${m.admin ? adminSections(m.admin, covered, k) : ""}`;
@@ -380,7 +382,7 @@ ${m.reviewedCount ? html`<p class="sub" data-reviewed="${m.reviewedCount}">${m.r
 
 // ---- 2. service drill-down ----
 
-export function serviceV2View(m: ServiceV2, k: ViewClock): Html {
+export function serviceV2View(m: ServiceV2, k: ViewClock, bridge: Bridge | null = null, recError: string | null = null): Html {
   const s = m.service;
   const { cal } = m;
   const month = monthName(cal.m0);
@@ -479,7 +481,8 @@ ${columnChart(
 
   return html`<div class="crumb"><a href="${withPeriod("/", cal, m.view)}">Overview</a> › ${m.categoryName} › ${s.name}</div>
 <h1>${s.name}</h1>
-<p class="sub">${m.repoCount} ${kindMany(m.rootKind ?? "other", m.repoCount)} with spend in ${month}${m.ownerName ? ` · owner: ${m.ownerName}` : ""} · source: ${s.primaryConnector ?? "any"}${m.otherSources.length ? ` (also seen in ${m.otherSources.join(", ")}, not counted)` : ""}, per day. Net of discounts, by day. <a href="${contributorsHref(s.id, cal, m.view)}">Contributors</a></p>
+<p class="sub">${m.repoCount} ${kindMany(m.rootKind ?? "other", m.repoCount)} with spend in ${month}${m.ownerName ? ` · owner: ${m.ownerName}` : ""} · source: ${s.primaryConnector ?? "any"}${m.otherSources.length ? ` (also seen in ${m.otherSources.join(", ")}, not counted)` : ""}, per day. Net of discounts, by day. <a href="${contributorsHref(s.id, cal, m.view)}">Contributors</a> · <a href="#rec">Reconcile with another figure</a></p>
+${downloads("/export/service", k.url)}
 ${controlBar(cal, m.monthList, k.url, [...viewSegs(k.url, m.view), seg([{ label: `All ${rootMany}`, on: true }, ...m.roots.slice(0, 2).map((r) => ({ label: r.name, soon: true }))]), notYet("filters"), fresh])}
 <div class="row c4" id="kpi">
 ${tile(`${cal.partial ? `${p.title} (${p.range})` : `${month} (${p.range})`}${asOf}`, money(m.period.now), change(m.period.now, m.period.before, m.period.gap, `${p.vs} (${money(m.period.before)})`))}
@@ -497,7 +500,8 @@ ${m.roots.length ? html`<table class="nw fit"><tr><th>${cap(rootOne)}</th><th cl
 <div class="card" id="side">${second}
 <h2 style="margin-top:16px">What Slack showed</h2><p class="sub">The newest alert on this service, as it reads in the channel.</p>${slack}</div>
 </div>
-${m.splits.map((x) => splitCard(x, s.name, s.primaryConnector, p.title, p.range, lastMonth))}`;
+${m.splits.map((x) => splitCard(x, s.name, s.primaryConnector, p.title, p.range, lastMonth))}
+${reconcileCard(m, k, bridge, recError)}`;
 }
 
 /**
@@ -797,4 +801,86 @@ export function claudeCodeView(s: ClaudeCodeSection, range: string, admin: boole
 ${over}
 ${s.models.length ? html`<div class="scroll"><table>${head}${rows}</table></div>` : html`<p class="empty">No Claude Code usage reported for ${range}.</p>`}
 </div>`;
+}
+
+// ---- month-end: exports, unbilled accruals, reconcile ----
+
+/**
+ * "Download .xlsx · CSV": the page's export, with the page's own query (month, span, grain, basis, sorts), so it is
+ * what the page shows. Outside the control bar: the script swaps the page only for the bar's links (client.ts).
+ */
+function downloads(path: string, url: URL, search: string = url.search): Html {
+  const csv = `${path}${search ? `${search}&` : "?"}format=csv`;
+  return html`<p class="dl"><a href="${path}${search}">Download .xlsx</a> · <a href="${csv}">CSV</a> <small class="muted">what this page shows, every row, with its period and Accrued/Cash mode</small></p>`;
+}
+
+/** Dollars with cents: finance reads month-end to the cent. */
+const usd = (n: number) => `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const dayYear = (d: string) => `${fmtDay(d)}, ${d.slice(0, 4)}`;
+const monthYear = (m: string) => `${monthName(m)} ${m.slice(0, 4)}`;
+
+const BASIS_TAG: Record<AccrualBasis, { cls: string; word: string; hover: string }> = {
+  provider: { cls: "a", word: "provider-reported", hover: "The vendor's own dollars, read from its API" },
+  estimate: { cls: "b", word: "estimate", hover: "Priced by highwater from the vendor's usage (list prices): true it up to the vendor's invoice" },
+  card: { cls: "c", word: "card charges", hover: "Counted from its card charges: its spend is cash already, nothing to accrue" },
+  invoice: { cls: "c", word: "invoices", hover: "Counted from its invoices: its spend is cash already, nothing to accrue" },
+};
+
+/** /month-end: the unbilled accruals of a closed month, biggest first, for finance (every signed-in user). */
+export function monthEndView(me: MonthEnd, k: ViewClock): Html {
+  const month = monthYear(me.month);
+  const picker = me.closed.length
+    ? html`<p class="sub">Month-end: ${me.closed.slice(0, 13).map((m, i) => html`${i ? " · " : ""}${m === me.month ? html`<b aria-current="true">${monthYear(m)}</b>` : html`<a href="/month-end?close=${monthParam(m)}">${monthYear(m)}</a>`}`)}</p>`
+    : "";
+  const rows = me.rows.map((r) => {
+    const tag = BASIS_TAG[r.basis];
+    const cash = r.basis === "card" || r.basis === "invoice";
+    const paid = cash ? html`<small class="muted">its charges are its spend</small>` : r.charges.length ? html`${r.charges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${c.of != null ? ` (part of ${usd(c.of)})` : ""}</small>`)}` : html`<small class="muted">none yet${r.postsUntil ? `; can post until ${dayYear(r.postsUntil)}` : ""}</small>`;
+    return html`<tr data-service="${r.id}" data-usage="${r.usage.toFixed(2)}" data-charged="${r.charged.toFixed(2)}" data-accrue="${r.accrue.toFixed(2)}" data-credit="${r.credit.toFixed(2)}" data-basis="${r.basis}"${r.ambiguous ? html` data-ambiguous="1"` : ""}><td class="k"><a href="/service?id=${encodeURIComponent(r.id)}&amp;month=${monthParam(me.month)}#rec">${r.name}</a>${r.note ? html`<br><small class="note" title="${r.note}">${r.note}</small>` : ""}</td><td><span class="tag ${tag.cls}" title="${tag.hover}">${tag.word}</span></td><td class="n">${usd(r.usage)}</td><td class="n">${usd(r.charged)}</td><td>${paid}</td><td class="n"><b>${usd(r.accrue)}</b></td><td class="n">${r.credit ? usd(r.credit) : html`<span class="muted">—</span>`}</td></tr>`;
+  });
+  const t = me.totals;
+  const table = me.rows.length
+    ? html`<div class="scroll"><table class="me"><tr><th>Service</th><th>Basis</th><th class="n">Usage in ${monthName(me.month)}</th><th class="n">Charged so far</th><th>Charges that pay it</th><th class="n">To accrue</th><th class="n" title="Charged more than the month's usage: a prepayment, an overpayment or a double charge. Never netted against To accrue.">Prepaid / credits</th></tr>${rows}<tr class="tot" data-total-usage="${t.usage.toFixed(2)}" data-total-charged="${t.charged.toFixed(2)}" data-total-accrue="${t.accrue.toFixed(2)}" data-total-credit="${t.credit.toFixed(2)}"><td class="k"><b>Total</b></td><td></td><td class="n"><b>${usd(t.usage)}</b></td><td class="n"><b>${usd(t.charged)}</b></td><td></td><td class="n"><b>${usd(t.accrue)}</b></td><td class="n"><b>${usd(t.credit)}</b></td></tr></table></div>`
+    : html`<p class="empty">No usage or charges for ${month}.</p>`;
+  return html`<h1>Unbilled accruals, ${month}</h1>
+<p class="sub">For month-end close: each service's usage in ${month} (accrued, the day it happened), minus the card charges and invoices that pay it, ${html`<b>as of ${dayYear(me.asOf)}</b>`}, including those charged after ${dayYear(me.end)}. What is left is the amount to accrue; a month charged more than its usage is a credit, shown apart and never netted. Each charge settles the oldest unpaid balance first, by dollars, up to three months back (a monthly bill in arrears). An estimated month is settled by the charge that pays it. Biggest first.</p>
+${picker}
+<div class="card" id="accruals"><h2>To accrue at ${dayYear(me.end)}: ${usd(t.accrue)}${t.credit ? html` <small class="muted">· prepaid / credits ${usd(t.credit)}, apart</small>` : ""}</h2>
+<p class="sub"><span class="tag a">provider-reported</span> the vendor's own dollars · <span class="tag b">estimate</span> priced by highwater from usage: true it up to the invoice · <span class="tag c">card charges</span> counted from the charges, nothing to accrue. A note under a service says when its billing period does not follow calendar months. Open a service to reconcile its number with another one.</p>
+${downloads("/export/month-end", k.url, `?close=${monthParam(me.month)}`)}
+${table}</div>`;
+}
+
+/**
+ * A service page's reconcile helper: a GET form (the figure from the books and its months) and, once filled in, the
+ * bridge from highwater's usage to that figure, line by line (month-end.ts reconcile).
+ */
+function reconcileCard(m: ServiceV2, k: ViewClock, b: Bridge | null, error: string | null): Html {
+  const q = k.url.searchParams;
+  const year = m.cal.today.slice(0, 4);
+  const lastClosed = monthParam(m.cal.partial ? m.cal.m1 : m.cal.m0);
+  const keep = ["month", "span", "grain", "basis"].filter((p) => q.has(p)).map((p) => html`<input type="hidden" name="${p}" value="${q.get(p) ?? ""}">`);
+  const form = html`<form class="rec" method="get" action="/service"><input type="hidden" name="id" value="${m.service.id}">${keep}
+<label>Your figure (US$) <input name="rec_amount" inputmode="decimal" required value="${q.get("rec_amount") ?? ""}" placeholder="1,234.56 or (1,234.56)"></label>
+<label>From month <input name="rec_from" type="month" required value="${q.get("rec_from") ?? `${year}-01`}"></label>
+<label>To month <input name="rec_to" type="month" required value="${q.get("rec_to") ?? lastClosed}"></label>
+<button type="submit">Reconcile</button></form>`;
+  const asked = q.has("rec_amount") || q.has("rec_from") || q.has("rec_to");
+  const body = b
+    ? html`<table class="bridge">${b.lines.map(
+        (l) =>
+          html`<tr data-line="${l.key}" data-amount="${l.amount.toFixed(2)}"${l.total ? html` class="tot"` : ""}><td class="k">${l.total ? html`<b>${l.label}</b>` : l.label}${l.detail ? html`<br><small class="muted">${l.detail}</small>` : ""}</td><td class="n">${l.total ? html`<b>${usd(l.amount)}</b>` : usd(l.amount)}</td></tr>`,
+      )}${b.excluded ? html`<tr data-line="excluded-memo" data-amount="${b.excluded.toFixed(2)}"><td class="k muted">Memo: usage an exclusion rule kept out of ${b.service.name} (in neither number)</td><td class="n muted">${usd(b.excluded)}</td></tr>` : ""}</table>
+<p class="${b.ties ? "ok" : "warn"}">${b.ties ? html`<b>Ties to your figure</b> to the cent.` : html`<b>${usd(b.lines[b.lines.length - 1].amount)} unexplained.</b> No line above accounts for it: a charge highwater does not see, a different period or basis on the books, or something not counted here.`}</p>
+<details class="tv"><summary>By usage month (${b.months.length})</summary><table><tr><th>Month</th><th class="n">Usage</th><th class="n">Charged in the period</th><th>How it enters</th></tr>${b.months.map(
+        (x) =>
+          html`<tr><td>${monthYear(x.month)}</td><td class="n">${usd(x.usage)}</td><td class="n">${x.kind === "cash" ? "—" : usd(x.paid)}</td><td><small>${x.kind === "billed" ? `billed ${x.paidDays.map(fmtDay).join(", ")}` : x.kind === "after" ? (x.paidAfter.length ? `paid after the period (${x.paidAfter.map(fmtDay).join(", ")})` : "billed after the period (not charged yet)") : x.kind === "none" ? "no charge found" : "counted from its charges"}</small></td></tr>`,
+      )}</table></details>`
+    : asked
+      ? html`<p class="warn" role="alert" data-rec-error="${error ?? "incomplete"}"><b>Cannot reconcile:</b> ${error ?? "enter an amount (like 1234.56) and a from and to month."}</p>`
+      : "";
+  return html`<div class="card" id="rec"><h2>Reconcile with another figure</h2>
+<p class="sub">Enter a number from the books for ${m.service.name} (a QuickBooks year to date, a card statement) and its months. highwater walks from its usage to its cash (the charges posted in those months: timing, then billed against usage) and from there to your figure. Whatever is left is unexplained. The same rule as Unbilled accruals: each charge settles the oldest unpaid balance first. At most ${MAX_RECONCILE_MONTHS} months.</p>
+${form}
+${body}</div>`;
 }

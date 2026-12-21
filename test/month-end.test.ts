@@ -15,6 +15,7 @@ import { EDGE_YAML, edgeConfig, seedEdge } from "./month-end-edge-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { CARD_PLACEHOLDER, forViewer, type Export } from "../src/dashboard/export.ts";
 import { matchPayments, type Paid } from "../src/dashboard/v2/month-end.ts";
+import { csv } from "../src/dashboard/xlsx.ts";
 import type { FactRow, ServiceRow } from "../src/db.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
 
@@ -92,6 +93,15 @@ describe("export privacy guard (forViewer)", () => {
  * matchPayments on its own. Over HTTP a charge dated after today cannot reach it: the v2 context reads every vendor day
  * onto the local calendar no later than today (local-day.ts localDayOf). So the as-of rule is proven here, directly.
  */
+describe("CSV formula guard (xlsx.ts csv)", () => {
+  it("ME12: a text cell a spreadsheet would read as a formula is prefixed with ', leading spaces or control characters too", () => {
+    const cells = ["=1+1", " =1+1", "\n=1+1", "\t=1+1", " \r\n +1", "\u0000@SUM(A1)", "  -2+3", "plain", "a = b", "Card fees"];
+    const out = csv({ name: "x", rows: [cells] }).trimEnd().split(",");
+    const want = ["'=1+1", "' =1+1", "'\n=1+1", "'\t=1+1", "' \r\n +1", "'\u0000@SUM(A1)", "'  -2+3", "plain", "a = b", "Card fees"].map((t) => `"${t}"`);
+    assert.deepEqual(out, want);
+  });
+});
+
 describe("payment matching (matchPayments)", () => {
   const svc: ServiceRow = { id: "vendor", name: "Vendor", category: "ci", primaryConnector: "depot", owner: null, costType: "metered" };
   const fact = (day: string, net: number): FactRow => ({ service: "vendor", connector: "depot", day, kind: "usage", basis: "usage", list: net, net, contributor: 1 });

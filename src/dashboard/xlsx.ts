@@ -84,16 +84,22 @@ export function xlsx(sheets: XSheet[], bold: number[][] = []): Uint8Array {
 }
 
 /**
+ * A text a spreadsheet can read as a formula: =, +, - or @ first, after any leading whitespace or control characters
+ * (a spreadsheet may trim them), or a tab or return first.
+ */
+const FORMULA_START = /^(?:[\t\r]|[\s\u0000-\u001f\u007f]*[=+\-@])/;
+
+/**
  * One sheet as CSV (RFC 4180: every text field quoted, quotes doubled). Money and numbers are plain numbers with two
- * decimals for money. A text field that a spreadsheet would read as a formula (=, +, -, @, tab, return first) is
- * prefixed with ' so opening the file never runs one.
+ * decimals for money. A text field that a spreadsheet would read as a formula (FORMULA_START) is prefixed with ' so
+ * opening the file never runs one.
  */
 export function csv(s: XSheet): string {
   const field = (c: XCell): string => {
     if (c == null) return "";
     if (typeof c === "number") return Number.isFinite(c) ? String(c) : "";
     if (typeof c === "object") return Number.isFinite(c.money) ? c.money.toFixed(2) : "";
-    const t = /^[=+\-@\t\r]/.test(c) ? `'${c}` : c;
+    const t = FORMULA_START.test(c) ? `'${c}` : c;
     return `"${t.replace(/"/g, '""')}"`;
   };
   return `${s.rows.map((r) => r.map(field).join(",")).join("\r\n")}\r\n`;

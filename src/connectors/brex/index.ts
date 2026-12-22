@@ -319,6 +319,8 @@ export interface BrexReceipt {
 /** A card expense as read for a receipt (GET /v1/expenses with expand[]=payment and receipts.download_uris). */
 export interface BrexReceiptExpense extends BrexExpense {
   card_transaction_reference_id?: string | null;
+  /** The expense's page in the Brex dashboard (Expenses API ExpandableExpense.dashboard_url). */
+  dashboard_url?: string | null;
   receipts?: { id?: unknown; download_uris?: unknown }[] | null;
 }
 
@@ -366,10 +368,22 @@ export const receiptsOf = (expenses: readonly BrexReceiptExpense[]): BrexReceipt
  * minutes, so the caller fetches one at once and never keeps or logs it. null: no expense matched.
  */
 export async function transactionReceipts(token: string, t: BrexTransaction, fetchImpl: FetchLike, log?: LogFn): Promise<{ how: ReceiptMatch; expenses: number; receipts: BrexReceipt[] } | null> {
+  const day = postedDay(t);
+  if (!day) return null;
+  const m = matchExpense(t, await cardExpensesPosted(token, day, ["receipts.download_uris"], fetchImpl, log));
+  return m ? { how: m.how, expenses: m.expenses.length, receipts: receiptsOf(m.expenses) } : null;
+}
+
+/** A stored transaction's posted day, when it and its id are safe to send to Brex; else null. */
+function postedDay(t: BrexTransaction): string | null {
   const day = t.posted_at_date?.slice(0, 10);
-  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !BREX_ID.test(t.id)) return null;
+  return day && /^\d{4}-\d{2}-\d{2}$/.test(day) && BREX_ID.test(t.id) ? day : null;
+}
+
+/** The CARD expenses whose payment posted on `day` (GET /v1/expenses, expenses.card.readonly; read-only), with payment and merchant expanded, and `expand` too. */
+async function cardExpensesPosted(token: string, day: string, expand: string[], fetchImpl: FetchLike, log?: LogFn): Promise<BrexReceiptExpense[]> {
   const client = vendorClient({ source: SOURCE, base: API, headers: bearer(token), fetchImpl, log, maxPages: MAX_PAGES });
-  const expenses = await client.pages<BrexReceiptExpense, string>("/v1/expenses", async (cursor) => {
+  return client.pages<BrexReceiptExpense, string>("/v1/expenses", async (cursor) => {
     const q = new URLSearchParams([
       ["limit", "100"],
       ["expense_type[]", "CARD"],
@@ -377,14 +391,47 @@ export async function transactionReceipts(token: string, t: BrexTransaction, fet
       ["payment_posted_at_end", `${day}T23:59:59.999`],
       ["expand[]", "payment"],
       ["expand[]", "merchant"],
-      ["expand[]", "receipts.download_uris"],
+      ...expand.map((e) => ["expand[]", e]),
       ...(cursor ? [["cursor", cursor]] : []),
     ]);
     const res = await client.get(`/v1/expenses?${q}`, { path: "/v1/expenses" });
     return { items: listField<BrexReceiptExpense>(res, "items", SOURCE, "/v1/expenses"), next: fieldCursor(res, "next_cursor") };
   });
-  const m = matchExpense(t, expenses);
-  return m ? { how: m.how, expenses: m.expenses.length, receipts: receiptsOf(m.expenses) } : null;
+}
+
+/** Whether a link is one to Brex's own dashboard: https on brex.com or a subdomain of it. */
+export function isBrexDashboardUrl(u: unknown): u is string {
+  if (typeof u !== "string") return false;
+  try {
+    const url = new URL(u);
+    return url.protocol === "https:" && (url.hostname === "brex.com" || url.hostname.endsWith(".brex.com"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Each stored card transaction's page in the Brex dashboard: the `dashboard_url` Brex gives its expense (Expenses API,
+ * "URL to view the expense in the Brex dashboard"), the expense found as for receipts (matchExpense: same posted day, card
+ * and amount, or an exact reference id). One read per posted day. A transaction gets a link only when its match has
+ * exactly one Brex dashboard link (isBrexDashboardUrl): none, or two that differ, gives none (never a wrong charge's page).
+ * A day that cannot be read throws; the caller decides.
+ */
+export async function transactionDashboardUrls(token: string, txs: readonly BrexTransaction[], fetchImpl: FetchLike, log?: LogFn): Promise<Map<string, string>> {
+  const byDay = new Map<string, BrexTransaction[]>();
+  for (const t of txs) {
+    const day = postedDay(t);
+    if (day) byDay.set(day, [...(byDay.get(day) ?? []), t]);
+  }
+  const out = new Map<string, string>();
+  for (const [day, list] of byDay) {
+    const expenses = await cardExpensesPosted(token, day, [], fetchImpl, log);
+    for (const t of list) {
+      const urls = new Set((matchExpense(t, expenses)?.expenses ?? []).map((e) => e.dashboard_url).filter(isBrexDashboardUrl));
+      if (urls.size === 1) out.set(t.id, [...urls][0]);
+    }
+  }
+  return out;
 }
 
 /** Stored Brex records -> the normalized ledger. Only declined expenses are declines. */

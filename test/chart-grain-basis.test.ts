@@ -16,7 +16,7 @@ import { dayRange, money } from "../src/dashboard/v2/html.ts";
 import { calendar, chartBuckets, periodFor } from "../src/dashboard/v2/model.ts";
 import { connect, migrate, syncRegistry, upsertFacts, type Db } from "../src/db.ts";
 import { localDayOf, localToday } from "../src/local-day.ts";
-import { addDays, daysInMonth, isoDay } from "../src/time.ts";
+import { addDays, daysInMonth, fmtDay, isoDay } from "../src/time.ts";
 import { CI_CHARGE, DASH_YAML, seedDashboard, type Seeded } from "./dashboard-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { app, cookieHeader, cookiesOf, fakeIssuer, get, login, SESSION, type FakeIssuer } from "./web-helpers.ts";
@@ -133,9 +133,25 @@ describe("cash and accrued, monthly grain, and the links (?basis=, ?grain=)", { 
 
   const primary = new Map(config.services.map((x) => [x.id, x.primary_connector]));
   const inDays = (from: string, to: string) => (x: Seeded["facts"][number]) => local(x.fact.date) >= from && local(x.fact.date) <= to;
-  const accrued = (from: string, to: string) => seeded.facts.filter((x) => primary.get(x.fact.service) === x.connector).filter(inDays(from, to)).reduce((t, x) => t + x.fact.net, 0);
-  const cash = (from: string, to: string) => seeded.facts.filter((x) => x.fact.basis === "charge" || x.fact.basis === "invoice").filter(inDays(from, to)).reduce((t, x) => t + x.fact.net, 0);
-  const sum = (rows: { total: number }[]) => rows.reduce((t, r) => t + r.total, 0);
+  type Fact = Seeded["facts"][number];
+  const isAccrued = (x: Fact) => primary.get(x.fact.service) === x.connector;
+  const isCash = (x: Fact) => x.fact.basis === "charge" || x.fact.basis === "invoice";
+  const accrued = (from: string, to: string) => seeded.facts.filter(isAccrued).filter(inDays(from, to)).reduce((t, x) => t + x.fact.net, 0);
+  const cash = (from: string, to: string) => seeded.facts.filter(isCash).filter(inDays(from, to)).reduce((t, x) => t + x.fact.net, 0);
+  // Each daily row shows its local day's total as money() does (whole dollars from $100), so the rows' sum drifts from
+  // the exact month total by the rounding of every row. Compare each row with its local day, rounded the same way.
+  const shownDays = (pick: (x: Fact) => boolean, from: string, to: string) => {
+    const days = new Map<string, number>();
+    for (const x of seeded.facts.filter(pick).filter(inDays(from, to))) {
+      const d = fmtDay(local(x.fact.date));
+      days.set(d, (days.get(d) ?? 0) + x.fact.net);
+    }
+    return new Map([...days].map(([d, n]) => [d, dollars(money(n))]));
+  };
+  const sameDays = (rows: { label: string; total: number }[], days: Map<string, number>, what: string) => {
+    for (const d of days.keys()) assert.ok(rows.some((r) => r.label === d), `${what}: a row for ${d}`);
+    for (const r of rows) near(r.total, days.get(r.label) ?? 0, `${what} ${r.label}`);
+  };
 
   it("G2: cash is the charges on their posted days (payment-only ones too); accrued is the counted spend; no payment data is named", async () => {
     for (const m of [m1, m0]) {
@@ -144,8 +160,8 @@ describe("cash and accrued, monthly grain, and the links (?basis=, ?grain=)", { 
       const acc = await s.page(`/?basis=accrued${q}`);
       const csh = await s.page(`/?basis=cash${q}`);
       assert.equal(csh.status, 200);
-      near(sum(chartRows(acc.body)), accrued(m, to), `${monthName(m)} accrued`);
-      near(sum(chartRows(csh.body)), cash(m, to), `${monthName(m)} cash`);
+      sameDays(chartRows(acc.body), shownDays(isAccrued, m, to), `${monthName(m)} accrued`);
+      sameDays(chartRows(csh.body), shownDays(isCash, m, to), `${monthName(m)} cash`);
       assert.ok(cash(m, to) !== accrued(m, to), "the fixture month tells them apart");
       assert.match(csh.body, /Cash \(as charged\)<\/b>: what was actually charged and when/, "the subtitle says what cash is");
       assert.match(acc.body, /<b>Accrued<\/b>: spend on the day it happened/, "and what accrued is");

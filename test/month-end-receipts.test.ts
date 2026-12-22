@@ -73,6 +73,9 @@ describe("receipts over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fal
   const realFetch = globalThis.fetch;
   const brexCalls: string[] = [];
   const PDF = "%PDF-1.4 synthetic receipt";
+  /** The presigned link's signature: what would show if a link ever reached a log. */
+  const LINK_SIGNATURE = "X-Sig-synthetic-r1";
+  const LINK = `https://files.example.com/r1?${LINK_SIGNATURE}`;
 
   before(async () => {
     refuseUnlessTestDatabase(URL_!);
@@ -91,9 +94,9 @@ describe("receipts over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fal
       const u = String(input instanceof Request ? input.url : input);
       if (u.startsWith("https://api.brex.com/")) {
         brexCalls.push(u);
-        return new Response(JSON.stringify({ items: [expense("e_saas", { receipts: [{ id: "r1", download_uris: ["https://files.example.com/r1"] }] })], next_cursor: null }), { status: 200, headers: { "content-type": "application/json" } });
+        return new Response(JSON.stringify({ items: [expense("e_saas", { receipts: [{ id: "r1", download_uris: [LINK] }] })], next_cursor: null }), { status: 200, headers: { "content-type": "application/json" } });
       }
-      if (u === "https://files.example.com/r1") return new Response(PDF, { status: 200, headers: { "content-type": "application/pdf" } });
+      if (u === LINK) return new Response(PDF, { status: 200, headers: { "content-type": "application/pdf" } });
       return realFetch(input, init);
     }) as typeof fetch;
     process.env.BREX_TOKEN = "test-token-not-real";
@@ -151,6 +154,6 @@ describe("receipts over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fal
     assert.ok(call.searchParams.getAll("expand[]").includes("receipts.download_uris"));
     const logged = a.logs.filter((l) => l.event === "web_file" && l.path === "/receipt");
     assert.ok(logged.some((l) => l.outcome === "served" && l.id === "saas-11"));
-    assert.ok(!JSON.stringify(a.logs).includes("files.example.com") && !JSON.stringify(a.logs).includes("Grace Hopper"), "no link or name in any log");
+    assert.ok(!JSON.stringify(a.logs).includes(LINK_SIGNATURE) && !JSON.stringify(a.logs).includes("Grace Hopper"), "no link or name in any log");
   });
 });

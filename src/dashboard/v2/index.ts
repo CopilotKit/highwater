@@ -221,10 +221,10 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     const guess = asked && /^\d{4}-(0[1-9]|1[0-2])$/.test(asked) ? `${asked}-01` : `${today.slice(0, 7)}-01`;
     const { c, rows } = await load(url, now, addMonths(guess, -MATCH_HISTORY_MONTHS));
     const month = closeMonthOf(c, asked);
-    const [charges, always] = await Promise.all([admin ? readReceiptCharges(c) : Promise.resolve([]), readAlwaysAccrue(db)]);
-    const me = monthEndAccruals(c, month, admin ? charges : null, always);
-    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, below: me.below.length, always: always.size, threshold: me.threshold, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue, below_accrue: me.belowTotals.accrue, ...(admin ? { receipt_links: receiptIds(me).size } : {}) });
-    return { me, charges, rows: rows + charges.length + always.size };
+    const [charges, always, prepaid] = await Promise.all([admin ? readReceiptCharges(c) : Promise.resolve([]), readAlwaysAccrue(db), readPrepaidCredits(db)]);
+    const me = monthEndAccruals(c, month, admin ? charges : null, always, undefined, prepaid);
+    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, below: me.below.length, always: always.size, prepaid: prepaid.size, threshold: me.threshold, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue, below_accrue: me.belowTotals.accrue, ...(admin ? { receipt_links: receiptIds(me).size } : {}) });
+    return { me, charges, rows: rows + charges.length + always.size + prepaid.size };
   };
 
   /** A plain-text answer of the receipt route (why there is no receipt), logged with its outcome. */
@@ -340,8 +340,8 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     }),
 
     // Every signed-in user (finance included): the unbilled accruals of a closed month (?close=YYYY-MM, default the last one).
-    // For an admin, each Brex charge also gets a receipt link (/receipt), and each row the "Always accrue" switch (only
-    // with the review login that stores it).
+    // For an admin, each Brex charge also gets a receipt link (/receipt), and each row the "Always accrue" and "Prepaid"
+    // switches (only with the review login that stores them).
     "/month-end": serve("/month-end", async (url, now, viewer) => {
       const { me, rows } = await loadMonthEnd(url, now, viewer.admin);
       return { status: 200, title: "Unbilled accruals", nav: "month-end", body: monthEndView(me, { now, timeZone, url }, viewer.admin && o.reviews), rows };
@@ -419,6 +419,18 @@ class Refused extends Error {
 }
 
 export type AlwaysAccrueHandler = (req: IncomingMessage, res: ServerResponse, user: WebUser) => Promise<void>;
+export type ServiceMarkHandler = AlwaysAccrueHandler;
+
+type MarkOptions = { config: SpendConfig; db: Db; reviewDb: Db; log: (m: Record<string, unknown>) => void };
+
+/** An admin's per-service mark on the month-end page: where it is posted, the table that holds it (one row per marked service), and the body's on/off key (also the log events' prefix is `table`). */
+interface ServiceMark {
+  path: string;
+  table: "always_accrue" | "prepaid_credits";
+  key: "always" | "prepaid";
+}
+
+const ALWAYS_ACCRUE: ServiceMark = { path: ALWAYS_ACCRUE_PATH, table: "always_accrue", key: "always" };
 
 /**
  * POST /api/month-end/always-accrue {"service":"<id>","always":true|false}: an admin marks a service "always accrue" (its
@@ -429,7 +441,32 @@ export type AlwaysAccrueHandler = (req: IncomingMessage, res: ServerResponse, us
  * one, and a cross-site script cannot without a CORS preflight, which is never answered); a bad body 400; an unknown
  * service 404. Logged as `always_accrue_set` (service, always, who) or `always_accrue_refused` (status and why).
  */
-export function alwaysAccrueEndpoint(o: { config: SpendConfig; db: Db; reviewDb: Db; log: (m: Record<string, unknown>) => void }): AlwaysAccrueHandler {
+export function alwaysAccrueEndpoint(o: MarkOptions): AlwaysAccrueHandler {
+  return serviceMarkEndpoint(o, ALWAYS_ACCRUE);
+}
+
+// ---- "prepaid credits": an admin's per-service mark on the month-end page ----
+
+/** The services marked "prepaid credits" (prepaid_credits, migration 015). */
+export async function readPrepaidCredits(db: Db): Promise<Set<string>> {
+  const r = await db.query<{ service_id: string }>("select service_id from prepaid_credits");
+  return new Set(r.rows.map((x) => x.service_id));
+}
+
+/** The address of the prepaid toggle. */
+export const PREPAID_CREDITS_PATH = "/api/month-end/prepaid";
+
+/**
+ * POST /api/month-end/prepaid {"service":"<id>","prepaid":true|false}: an admin marks a service "prepaid credits" (its
+ * card charges and invoices are credit purchases: month-end.ts prepaidLedger shows bought, used and balance, and they no
+ * longer count as the month's spend or accrual) or clears the mark. Stored in prepaid_credits (who and when), refused
+ * exactly as the always-accrue toggle (alwaysAccrueEndpoint). Logged as `prepaid_credits_set` or `prepaid_credits_refused`.
+ */
+export function prepaidCreditsEndpoint(o: MarkOptions): ServiceMarkHandler {
+  return serviceMarkEndpoint(o, { path: PREPAID_CREDITS_PATH, table: "prepaid_credits", key: "prepaid" });
+}
+
+function serviceMarkEndpoint(o: MarkOptions, mark: ServiceMark): ServiceMarkHandler {
   const { log } = o;
   const origin = o.config.web.public_url ? new URL(o.config.web.public_url).origin : null;
   return async (req, res, user) => {
@@ -441,7 +478,7 @@ export function alwaysAccrueEndpoint(o: { config: SpendConfig; db: Db; reviewDb:
     let service: string | null = null;
     try {
       if (!user.admin) {
-        log({ event: "web_not_found", path: ALWAYS_ACCRUE_PATH, reason: "admin_only", admin: false });
+        log({ event: "web_not_found", path: mark.path, reason: "admin_only", admin: false });
         return send(404, { ok: false, error: "not found" });
       }
       if (method !== "POST") throw new Refused(405, "method", "only POST");
@@ -462,20 +499,22 @@ export function alwaysAccrueEndpoint(o: { config: SpendConfig; db: Db; reviewDb:
       }
       const b = v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
       if (typeof b?.service !== "string" || !SERVICE_ID.test(b.service)) throw new Refused(400, "bad_service", "service must be a service id");
-      if (typeof b.always !== "boolean") throw new Refused(400, "bad_always", "always must be true or false");
+      const on = b[mark.key];
+      if (typeof on !== "boolean") throw new Refused(400, `bad_${mark.key}`, `${mark.key} must be true or false`);
       service = b.service;
       if (!(await o.db.query("select 1 from service where id = $1", [service])).rows.length) throw new Refused(404, "no_service", "no service has this id");
-      if (b.always) await o.reviewDb.query("insert into always_accrue (service_id, set_by) values ($1, $2) on conflict (service_id) do update set set_by = excluded.set_by, set_at = now()", [service, user.email]);
-      else await o.reviewDb.query("delete from always_accrue where service_id = $1", [service]);
-      log({ event: "always_accrue_set", service, always: b.always, by: user.email, ms: Date.now() - t0 });
-      return send(200, { ok: true, service, always: b.always });
+      // mark.table is one of two constants (ServiceMark), never request input.
+      if (on) await o.reviewDb.query(`insert into ${mark.table} (service_id, set_by) values ($1, $2) on conflict (service_id) do update set set_by = excluded.set_by, set_at = now()`, [service, user.email]);
+      else await o.reviewDb.query(`delete from ${mark.table} where service_id = $1`, [service]);
+      log({ event: `${mark.table}_set`, service, [mark.key]: on, by: user.email, ms: Date.now() - t0 });
+      return send(200, { ok: true, service, [mark.key]: on });
     } catch (e) {
       if (e instanceof Refused) {
-        log({ event: "always_accrue_refused", ...(service ? { service } : {}), method, status: e.status, reason: e.why, by: user.email });
+        log({ event: `${mark.table}_refused`, ...(service ? { service } : {}), method, status: e.status, reason: e.why, by: user.email });
         return send(e.status, { ok: false, error: e.message }, e.status === 405 ? { Allow: "POST" } : {});
       }
       const { code, stack } = errorDetail(e);
-      log({ event: "always_accrue_failed", ...(service ? { service } : {}), error: safeError(e), ...(code != null ? { code } : {}), ...(stack != null ? { stack } : {}), ms: Date.now() - t0 });
+      log({ event: `${mark.table}_failed`, ...(service ? { service } : {}), error: safeError(e), ...(code != null ? { code } : {}), ...(stack != null ? { stack } : {}), ms: Date.now() - t0 });
       if (!res.headersSent) send(503, { ok: false, error: "the mark could not be stored; try again" });
     }
   };

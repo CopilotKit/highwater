@@ -7,7 +7,7 @@ import { lastRuns, type Db } from "./db.ts";
 import { dashboardPages, movedPath, type Page } from "./dashboard/index.ts";
 import { REVIEW_PATH, reviewEndpoint } from "./dashboard/review.ts";
 import { mayOpen } from "./dashboard/serve.ts";
-import { ALWAYS_ACCRUE_PATH, alwaysAccrueEndpoint } from "./dashboard/v2/index.ts";
+import { ALWAYS_ACCRUE_PATH, alwaysAccrueEndpoint, PREPAID_CREDITS_PATH, prepaidCreditsEndpoint } from "./dashboard/v2/index.ts";
 import { sourceFreshness } from "./freshness.ts";
 import { PRODUCT } from "./name.ts";
 import { errorDetail, safeError } from "./errors.ts";
@@ -96,6 +96,8 @@ export function startWeb(o: WebOptions): Server {
   const reviewCharge = auth && o.reviewDb ? reviewEndpoint({ config, db: o.reviewDb, log }) : null;
   // The month-end "always accrue" toggle: stored through the same review login, so it exists only with it.
   const alwaysAccrue = auth && o.reviewDb ? alwaysAccrueEndpoint({ config, db, reviewDb: o.reviewDb, log }) : null;
+  // The month-end "prepaid credits" toggle: the same login, the same rules.
+  const prepaidCredits = auth && o.reviewDb ? prepaidCreditsEndpoint({ config, db, reviewDb: o.reviewDb, log }) : null;
   const pages: Record<string, Page> = dashboardPages({ config, db, log, reviews: reviewCharge != null, ...(o.now ? { now: o.now } : {}) });
   const notFound = (res: ServerResponse) => res.writeHead(404, { "Content-Type": "text/plain" }).end(`${PRODUCT}\n`);
 
@@ -156,6 +158,7 @@ export function startWeb(o: WebOptions): Server {
     const review = reviewCharge ? REVIEW_PATH.exec(url.pathname) : null;
     if (reviewCharge && review) return reviewCharge(req, res, user, review[1]);
     if (alwaysAccrue && url.pathname === ALWAYS_ACCRUE_PATH) return alwaysAccrue(req, res, user);
+    if (prepaidCredits && url.pathname === PREPAID_CREDITS_PATH) return prepaidCredits(req, res, user);
     const page = Object.hasOwn(pages, url.pathname) ? pages[url.pathname] : undefined;
     // An admin-only page is the same 404 as an unknown path to anyone else (dashboard/serve.ts adminOnly).
     if (!page || !mayOpen(page, user)) {

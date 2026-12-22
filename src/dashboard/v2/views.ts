@@ -832,7 +832,8 @@ const receiptHref = (month: string, id: string) => `/receipt?close=${monthParam(
 /**
  * /month-end: the unbilled accruals of a closed month, biggest first, for finance (every signed-in user). Amounts under
  * the accrual threshold are listed apart, collapsed, below the table and out of the total; `toggle` (an admin, with the
- * review login) draws each row's "Always accrue" switch (client.ts alwaysAccrue).
+ * review login) draws each row's "Always accrue" and "Prepaid" switches (client.ts alwaysAccrue). A service marked
+ * Prepaid shows bought, used and balance in its Prepaid / credits cell instead of spend (month-end.ts prepaidLedger).
  */
 export function monthEndView(me: MonthEnd, k: ViewClock, toggle = false): Html {
   const month = monthYear(me.month);
@@ -848,15 +849,25 @@ export function monthEndView(me: MonthEnd, k: ViewClock, toggle = false): Html {
     const cardList = r.cardCharges?.length
       ? html`<details class="rcpts"><summary><small>${r.cardCharges.length} Brex charge${r.cardCharges.length === 1 ? "" : "s"}${adminTag}</small></summary>${r.cardCharges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${links([c.id])}</small>`)}</details>`
       : "";
-    const paid = cash ? html`<small class="muted">its charges are its spend</small>${cardList}` : r.charges.length ? html`${r.charges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${c.of != null ? ` (part of ${usd(c.of)})` : ""}${links(c.ids)}</small>`)}` : html`<small class="muted">none yet${r.postsUntil ? `; can post until ${dayYear(r.postsUntil)}` : ""}</small>`;
+    const paid = r.prepaid ? html`<small class="muted">its charges buy credits (Prepaid / credits)</small>${cardList}` : cash ? html`<small class="muted">its charges are its spend</small>${cardList}` : r.charges.length ? html`${r.charges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${c.of != null ? ` (part of ${usd(c.of)})` : ""}${links(c.ids)}</small>`)}` : html`<small class="muted">none yet${r.postsUntil ? `; can post until ${dayYear(r.postsUntil)}` : ""}</small>`;
     const mark = toggle
       ? html`<td><button type="button" class="aa" data-always-service="${r.id}" data-always="${r.always ? "1" : "0"}" aria-pressed="${r.always ? "true" : "false"}" title="${r.always ? `Counted in the total whatever its amount. Click to clear.` : `Count it in the total even under ${limit}.`}">${r.always ? "Always accrue ✓" : "Always accrue"}</button></td>`
       : r.always
         ? html`<td><small class="muted">always accrue</small></td>`
         : html`<td></td>`;
-    return html`<tr data-service="${r.id}" data-usage="${r.usage.toFixed(2)}" data-charged="${r.charged.toFixed(2)}" data-accrue="${r.accrue.toFixed(2)}" data-credit="${r.credit.toFixed(2)}" data-basis="${r.basis}" data-always="${r.always ? "1" : "0"}"${r.ambiguous ? html` data-ambiguous="1"` : ""}><td class="k"><a href="/service?id=${encodeURIComponent(r.id)}&amp;month=${monthParam(me.month)}#rec">${r.name}</a>${r.note ? html`<br><small class="note" title="${r.note}">${r.note}</small>` : ""}</td><td><span class="tag ${tag.cls}" title="${tag.hover}">${tag.word}</span></td><td class="n">${usd(r.usage)}</td><td class="n">${usd(r.charged)}</td><td>${paid}</td><td class="n"><b>${usd(r.accrue)}</b></td><td class="n">${r.credit ? usd(r.credit) : html`<span class="muted">—</span>`}</td>${mark}</tr>`;
+    // Prepaid credits: bought, used and the balance carried forward (month-end.ts prepaidLedger); else the month's credit.
+    const l = r.prepaid;
+    const ledger = l
+      ? html`<div class="pp-ledger" data-bought="${l.bought.toFixed(2)}" data-used="${l.used == null ? "" : l.used.toFixed(2)}" data-balance="${l.balance.toFixed(2)}"><small>bought ${usd(l.bought)}</small><br><small>${l.used == null ? html`used: <i>not reported by vendor</i>` : `used ${usd(l.used)}`}</small><br><small><b>${l.used == null ? "balance (purchases only)" : "balance"} ${usd(l.balance)}</b></small></div>`
+      : r.credit
+        ? usd(r.credit)
+        : html`<span class="muted">—</span>`;
+    const pp = toggle
+      ? html`<br><button type="button" class="pp" data-prepaid-service="${r.id}" data-prepaid="${l ? "1" : "0"}" aria-pressed="${l ? "true" : "false"}" title="${l ? "Its charges buy prepaid credits. Click to count them as spend again." : "Its charges buy prepaid credits: show bought, used and balance instead of spend."}">${l ? "Prepaid ✓" : "Prepaid"}</button>`
+      : "";
+    return html`<tr data-service="${r.id}" data-usage="${r.usage.toFixed(2)}" data-charged="${r.charged.toFixed(2)}" data-accrue="${r.accrue.toFixed(2)}" data-credit="${r.credit.toFixed(2)}" data-basis="${r.basis}" data-always="${r.always ? "1" : "0"}" data-prepaid="${l ? "1" : "0"}"${r.ambiguous ? html` data-ambiguous="1"` : ""}><td class="k"><a href="/service?id=${encodeURIComponent(r.id)}&amp;month=${monthParam(me.month)}#rec">${r.name}</a>${r.note ? html`<br><small class="note" title="${r.note}">${r.note}</small>` : ""}</td><td><span class="tag ${tag.cls}" title="${tag.hover}">${tag.word}</span></td><td class="n">${usd(r.usage)}</td><td class="n">${usd(r.charged)}</td><td>${paid}</td><td class="n"><b>${usd(r.accrue)}</b></td><td class="n">${ledger}${pp}</td>${mark}</tr>`;
   };
-  const head = html`<tr><th>Service</th><th>Basis</th><th class="n">Usage in ${monthName(me.month)}</th><th class="n">Charged so far</th><th>Charges that pay it</th><th class="n">To accrue</th><th class="n" title="Charged more than the month's usage: a prepayment, an overpayment or a double charge. Never netted against To accrue.">Prepaid / credits</th><th title="Marked by an admin: counted in the total whatever its amount">Always accrue</th></tr>`;
+  const head = html`<tr><th>Service</th><th>Basis</th><th class="n">Usage in ${monthName(me.month)}</th><th class="n">Charged so far</th><th>Charges that pay it</th><th class="n">To accrue</th><th class="n" title="Charged more than the month's usage: a prepayment, an overpayment or a double charge. Never netted against To accrue. For a service an admin marked Prepaid: credits bought and used in the month, and the balance carried forward.">Prepaid / credits</th><th title="Marked by an admin: counted in the total whatever its amount">Always accrue</th></tr>`;
   const t = me.totals;
   const table = me.rows.length
     ? html`<div class="scroll"><table class="me"><thead>${head}</thead><tbody>${me.rows.map(row)}<tr class="tot" data-total-usage="${t.usage.toFixed(2)}" data-total-charged="${t.charged.toFixed(2)}" data-total-accrue="${t.accrue.toFixed(2)}" data-total-credit="${t.credit.toFixed(2)}"><td class="k"><b>Total</b></td><td></td><td class="n"><b>${usd(t.usage)}</b></td><td class="n"><b>${usd(t.charged)}</b></td><td></td><td class="n"><b>${usd(t.accrue)}</b></td><td class="n"><b>${usd(t.credit)}</b></td><td></td></tr></tbody></table></div>`
@@ -869,7 +880,7 @@ export function monthEndView(me: MonthEnd, k: ViewClock, toggle = false): Html {
 <p class="sub">For month-end close: each service's usage in ${month} (accrued, the day it happened), minus the card charges and invoices that pay it, ${html`<b>as of ${dayYear(me.asOf)}</b>`}, including those charged after ${dayYear(me.end)}. What is left is the amount to accrue; a month charged more than its usage is a credit, shown apart and never netted. Each charge settles the oldest unpaid balance first, by dollars, up to three months back (a monthly bill in arrears). An estimated month is settled by the charge that pays it. Biggest first.</p>
 ${picker}
 <div class="card" id="accruals"><h2>To accrue at ${dayYear(me.end)}: ${usd(t.accrue)}${t.credit ? html` <small class="muted">· prepaid / credits ${usd(t.credit)}, apart</small>` : ""}</h2>
-<p class="sub" data-threshold="${me.threshold}">Accruals under ${limit} are listed below the table and left out of the total, unless an admin marks the service "Always accrue".</p>
+<p class="sub" data-threshold="${me.threshold}">Accruals under ${limit} are listed below the table and left out of the total, unless an admin marks the service "Always accrue". A service an admin marks "Prepaid" buys credits: its charges show as bought, used and balance under Prepaid / credits, not as spend.</p>
 <p class="sub"><span class="tag a">provider-reported</span> the vendor's own dollars · <span class="tag b">estimate</span> priced by highwater from usage: true it up to the invoice · <span class="tag c">card charges</span> counted from the charges, nothing to accrue. A note under a service says when its billing period does not follow calendar months. Open a service to reconcile its number with another one.</p>
 ${downloads("/export/month-end", k.url, `?close=${monthParam(me.month)}`)}
 ${table}${below}</div>`;

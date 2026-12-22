@@ -14,7 +14,7 @@ import { ME_NOW, ME_YAML, meConfig, PRIVATE_STRINGS, seedMonthEnd } from "./mont
 import { EDGE_YAML, edgeConfig, seedEdge } from "./month-end-edge-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { CARD_PLACEHOLDER, forViewer, type Export } from "../src/dashboard/export.ts";
-import { ACCRUAL_THRESHOLD, belowThreshold, matchPayments, type Paid } from "../src/dashboard/v2/month-end.ts";
+import { ACCRUAL_THRESHOLD, belowThreshold, matchPayments, prepaidLedger, type Paid } from "../src/dashboard/v2/month-end.ts";
 import { csv } from "../src/dashboard/xlsx.ts";
 import type { FactRow, ServiceRow } from "../src/db.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
@@ -195,6 +195,28 @@ describe("accrual threshold (belowThreshold)", () => {
   });
 });
 
+describe("prepaid credits (prepaidLedger)", () => {
+  const m = (xs: [string, number][]) => new Map(xs);
+  it("P1: balance = purchases minus vendor-reported used, carried month to month", () => {
+    const bought = m([["2026-09-01", 5000], ["2026-11-01", 2000]]);
+    const used = m([["2026-09-01", 1200], ["2026-10-01", 1800], ["2026-11-01", 2100]]);
+    assert.deepEqual(prepaidLedger(bought, used, "2026-09-01"), { bought: 5000, used: 1200, opening: 0, balance: 3800, since: "2026-09-01" });
+    assert.deepEqual(prepaidLedger(bought, used, "2026-10-01"), { bought: 0, used: 1800, opening: 3800, balance: 2000, since: "2026-09-01" });
+    assert.deepEqual(prepaidLedger(bought, used, "2026-11-01"), { bought: 2000, used: 2100, opening: 2000, balance: 1900, since: "2026-09-01" });
+    // A later month is never counted; a month with nothing keeps the balance.
+    assert.equal(prepaidLedger(bought, used, "2026-08-01").balance, 0);
+    assert.equal(prepaidLedger(bought, m([...used, ["2026-12-01", 999]]), "2026-11-01").balance, 1900);
+    // Cents stay exact.
+    assert.equal(prepaidLedger(m([["2026-01-01", 0.1], ["2026-02-01", 0.2]]), m([["2026-02-01", 0.3]]), "2026-02-01").balance, 0);
+  });
+  it("P2: a vendor that reports no usage: used is null, never estimated, and the balance is purchases only", () => {
+    const bought = m([["2026-10-01", 10000], ["2026-12-01", 5000]]);
+    assert.deepEqual(prepaidLedger(bought, null, "2026-10-01"), { bought: 10000, used: null, opening: 0, balance: 10000, since: "2026-10-01" });
+    assert.deepEqual(prepaidLedger(bought, null, "2026-11-01"), { bought: 0, used: null, opening: 10000, balance: 10000, since: "2026-10-01" });
+    assert.deepEqual(prepaidLedger(bought, null, "2026-12-01"), { bought: 5000, used: null, opening: 10000, balance: 15000, since: "2026-10-01" });
+  });
+});
+
 describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
   let issuer: FakeIssuer;
   let a: Awaited<ReturnType<typeof app>>;
@@ -336,6 +358,43 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     }
     assert.match((await page(FINANCE, "/month-end")).body, /data-total-accrue="33830.06"/, "cleared: back below the threshold");
     assert.equal((await post(ADMIN, { service: "no-such", always: true })).status, 404);
+  });
+
+  it("ME15: Prepaid: an admin's mark turns a service's charges into credits bought (balance carried), and it persists; a non-admin is refused", async () => {
+    const post = (who: string, body: unknown, origin = a.publicUrl) =>
+      fetch(`${a.url}/api/month-end/prepaid`, { method: "POST", redirect: "manual", headers: { cookie: cookies[who], origin, "content-type": "application/json" }, body: JSON.stringify(body) });
+    // A non-admin (finance) is refused like an unknown path, and nothing is stored; no switch on their page.
+    assert.equal((await post(FINANCE, { service: "saas", prepaid: true })).status, 404);
+    assert.equal((await db.query("select count(*)::int as n from prepaid_credits")).rows[0].n, 0);
+    assert.ok(!(await page(FINANCE, "/month-end")).body.includes('class="pp"'), "no Prepaid switch for a non-admin");
+    assert.equal((await post(ADMIN, { service: "saas", prepaid: true }, "https://evil.example")).status, 403, "cross-site refused");
+    assert.equal((await post(ADMIN, { service: "saas", prepaid: "yes" })).status, 400);
+    assert.match((await page(ADMIN, "/month-end")).body, /<button type="button" class="pp" data-prepaid-service="saas" data-prepaid="0"/, "the admin's switch");
+    assert.equal((await post(ADMIN, { service: "saas", prepaid: true })).status, 200);
+    try {
+      // Example SaaS (card-paid, no usage API): Nov's 300.00 card charge is bought, not spend; used is not reported;
+      // the balance carries October's 300.00 too (purchases only).
+      const p = await page(FINANCE, "/month-end");
+      const sa = rowOf(p.body, "saas");
+      assert.deepEqual([sa.usage, sa.charged, sa.accrue, sa.prepaid], ["0.00", "0.00", "0.00", "1"]);
+      assert.match(p.body, /<div class="pp-ledger" data-bought="300.00" data-used="" data-balance="600.00">[\s\S]*?not reported by vendor[\s\S]*?balance \(purchases only\) \$600\.00/);
+      assert.match(p.body, /data-total-usage="35029.05"/, "its 300.00 is no longer the month's spend");
+      const rows = readXlsx((await get(FINANCE, "/export/month-end")).bytes).sheets[0];
+      // By column letter: an empty cell is not written, so a row's cells are not positional.
+      const col = (ref: string) => ref.replace(/\d+$/, "");
+      const head = rows.find((r) => r[0]?.v === "Service") ?? [];
+      const sx = rows.find((r) => r[0]?.v === "Example SaaS") ?? [];
+      const at = (label: string) => {
+        const h = head.find((c) => c.v.startsWith(label));
+        return sx.find((c) => h && col(c.ref) === col(h.ref))?.v;
+      };
+      assert.deepEqual([at("Prepaid credits"), Number(at("Credits bought")), at("Credits used"), Number(at("Credit balance"))], ["Yes", 300, "not reported by vendor", 600]);
+      assert.ok(rows.find((r) => r[0]?.v === "GitHub Actions"), "every row kept");
+      assert.deepEqual((await db.query("select service_id, set_by from prepaid_credits")).rows, [{ service_id: "saas", set_by: ADMIN }]);
+    } finally {
+      assert.equal((await post(ADMIN, { service: "saas", prepaid: false })).status, 200);
+    }
+    assert.equal(rowOf((await page(FINANCE, "/month-end")).body, "saas").charged, "300.00", "cleared: its charges are its spend again");
   });
 
   it("ME9: a method other than GET or HEAD is refused with 405, never cached", async () => {

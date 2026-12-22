@@ -36,8 +36,15 @@ const ACCRUED_TABLES = "Accrued: spend on the day it happened, net of discounts,
 
 const BASIS_TEXT: Record<AccrualBasis, string> = { provider: "Provider-reported", estimate: "Estimate (true up to the invoice)", card: "Card charges (cash)", invoice: "Invoices (cash)" };
 
-export function monthEndExport(me: MonthEnd, now: Date, timeZone: string): Export {
+/**
+ * The month-end export. `base`: the dashboard's public URL (web.public_url; "" makes the links relative). An admin's
+ * export (its MonthEnd carries charge ids, month-end.ts) has an admin-only Receipts column: the dashboard's receipt URLs,
+ * which open only for a signed-in admin, never a Brex link or a receipt. forViewer drops it for anyone else.
+ */
+export function monthEndExport(me: MonthEnd, now: Date, timeZone: string, base = ""): Export {
   const month = `${monthName(me.month)} ${me.month.slice(0, 4)}`;
+  const receiptUrl = (id: string) => `${base}/receipt?close=${me.month.slice(0, 7)}&id=${encodeURIComponent(id)}`;
+  const receipts = (r: MonthEnd["rows"][number]) => [...r.charges.flatMap((c) => c.ids ?? []), ...(r.cardCharges ?? []).map((c) => c.id)].map(receiptUrl).join("\n");
   const columns: ExportColumn[] = [
     { key: "name", label: "Service" },
     { key: "basis", label: "Basis" },
@@ -48,8 +55,10 @@ export function monthEndExport(me: MonthEnd, now: Date, timeZone: string): Expor
     { key: "charges", label: "Charges that pay it (posted day and amount)" },
     { key: "until", label: "Charges for it can post until" },
     { key: "note", label: "Note" },
+    { key: "receipts", label: "Brex receipts (open signed in as an admin)", admin: true },
   ];
   const rows: ExportRow[] = me.rows.map((r) => ({
+    receipts: receipts(r),
     name: r.name,
     basis: BASIS_TEXT[r.basis],
     usage: r.usage,

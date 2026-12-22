@@ -155,6 +155,61 @@ export function downloadServer(o: { log: (m: Record<string, unknown>) => void; c
     };
 }
 
+/** A file passed through from a vendor (a Brex receipt), or a plain-text answer saying why there is none. */
+export interface ServedFile {
+  status: number;
+  type: string;
+  body: Uint8Array | string;
+  /** Shown in the browser (a receipt), or saved; a plain-text answer has none. */
+  disposition?: { kind: "inline" | "attachment"; file: string };
+  /** Logged with the answer (ids and counts only: never a link, a name or a byte of the file). */
+  detail?: Record<string, unknown>;
+}
+
+/**
+ * A vendor file behind the login, passed through and never stored (a Brex receipt: its links expire, so it is fetched
+ * on each click): GET and HEAD only, no-store, nosniff, no referrer; anything but an inline PDF or image is sandboxed.
+ * The viewer is the session's user (its admin flag from the session). Logged as `web_file` (path, query, admin, status,
+ * bytes, ms and the render's detail); a failure is logged as `web_file_failed` and answered 503.
+ */
+export function fileServer(o: { log: (m: Record<string, unknown>) => void; clock: () => Date }) {
+  return (path: string, render: (url: URL, now: Date, viewer: WebUser) => Promise<ServedFile>): Page =>
+    async (req, res, user) => {
+      const t0 = Date.now();
+      const method = req.method ?? "GET";
+      if (method !== "GET" && method !== "HEAD") {
+        o.log({ event: "web_file", path, method, status: 405, ms: Date.now() - t0 });
+        res.writeHead(405, { "Content-Type": "text/plain", Allow: "GET, HEAD", "Cache-Control": "no-store" }).end("method not allowed\n");
+        return;
+      }
+      const query = URL.parse(req.url ?? path, "http://local")?.search;
+      let f: ServedFile;
+      try {
+        f = await render(new URL(req.url ?? path, "http://local"), o.clock(), user);
+      } catch (e) {
+        const { code } = errorDetail(e);
+        o.log({ event: "web_file_failed", path, ...(query ? { query } : {}), admin: user.admin, ms: Date.now() - t0, error: safeError(e), ...(code != null ? { code } : {}) });
+        res.writeHead(503, { "Content-Type": "text/plain", "Cache-Control": "no-store" }).end("the file could not be read: try again in a minute\n");
+        return;
+      }
+      const bytes = typeof f.body === "string" ? Buffer.byteLength(f.body) : f.body.byteLength;
+      res
+        .writeHead(f.status, {
+          "Content-Type": f.type,
+          "Content-Length": bytes,
+          ...(f.disposition ? { "Content-Disposition": `${f.disposition.kind}; filename="${f.disposition.file.replace(/[^A-Za-z0-9._-]+/g, "-")}"` } : {}),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          // Inline is only ever a PDF or an image (the render decides), which the browser's own viewer shows: a CSP
+          // sandbox there stops Chrome's PDF viewer. Everything else (a saved file, a text answer) runs nothing.
+          ...(f.disposition?.kind === "inline" ? {} : { "Content-Security-Policy": "default-src 'none'; sandbox" }),
+          "Referrer-Policy": "no-referrer",
+        })
+        .end(method === "HEAD" ? undefined : f.body);
+      o.log({ event: "web_file", path, ...(query ? { query } : {}), admin: user.admin, status: f.status, ms: Date.now() - t0, bytes, ...(f.detail ?? {}) });
+    };
+}
+
 /** Sent by the page's script on the fetches it swaps in place (lower case: how node names request headers). */
 const SWAP_HEADER = "x-highwater-swap";
 

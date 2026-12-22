@@ -5,6 +5,7 @@ Each release has a section here. The release workflow uses the section as the Gi
 ## 0.11.14 (2026-12-21)
 
 - **Month-end: the month picker and the column headers stay in view.** When you scroll the accruals table, the "Month-end: November 2026 · October 2026 · …" row and the table's header row (Service, Basis, Usage, Charged so far, Charges that pay it, To accrue, Prepaid / credits) stay pinned under the top bar. On a screen narrower than 1024px, the table still scrolls sideways inside its card, and only the month picker stays pinned.
+- **Month-end: a Brex receipt link per card charge, for admins.** Each Brex charge in "Charges that pay it" (and each Brex charge of a card-paid row) has a receipt link that opens that charge's receipt from Brex, fetched when you click it. The .xlsx and CSV get an admin-only "Brex receipts" column with the same links. The link only opens for an admin who is signed in, and only for a charge that the month's page shows. Brex gives no id that links a card charge to its expense, so highwater matches the expense by its posted day, card and amount. The web service needs `BREX_TOKEN` (the collector's read-only token). Without it, the link answers 503 and says why.
 - **A chart test no longer depends on the time of day.** The cash and accrued chart test (G2) compares each daily row with its local day, rounded as shown. Before, it failed in the evening Pacific, when the UTC date is already the next day.
 
 ## 0.11.13 (2026-12-21)

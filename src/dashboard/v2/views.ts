@@ -826,6 +826,9 @@ const BASIS_TAG: Record<AccrualBasis, { cls: string; word: string; hover: string
   invoice: { cls: "c", word: "invoices", hover: "Counted from its invoices: its spend is cash already, nothing to accrue" },
 };
 
+/** The admin-only receipt route for a Brex charge shown on the month-end page of `month`. */
+const receiptHref = (month: string, id: string) => `/receipt?close=${monthParam(month)}&id=${encodeURIComponent(id)}`;
+
 /** /month-end: the unbilled accruals of a closed month, biggest first, for finance (every signed-in user). */
 export function monthEndView(me: MonthEnd, k: ViewClock): Html {
   const month = monthYear(me.month);
@@ -835,7 +838,12 @@ export function monthEndView(me: MonthEnd, k: ViewClock): Html {
   const rows = me.rows.map((r) => {
     const tag = BASIS_TAG[r.basis];
     const cash = r.basis === "card" || r.basis === "invoice";
-    const paid = cash ? html`<small class="muted">its charges are its spend</small>` : r.charges.length ? html`${r.charges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${c.of != null ? ` (part of ${usd(c.of)})` : ""}</small>`)}` : html`<small class="muted">none yet${r.postsUntil ? `; can post until ${dayYear(r.postsUntil)}` : ""}</small>`;
+    // Admin only (the ids are there for an admin only, month-end.ts): a receipt link per Brex charge, fetched on the click.
+    const links = (ids: string[] | undefined) => (ids?.length ? html` ${ids.map((id, i) => html`${i ? " " : ""}<a class="rcpt" href="${receiptHref(me.month, id)}" target="_blank" rel="noopener noreferrer">receipt${ids.length > 1 ? ` ${i + 1}` : ""}</a>`)}` : "");
+    const cardList = r.cardCharges?.length
+      ? html`<details class="rcpts"><summary><small>${r.cardCharges.length} Brex charge${r.cardCharges.length === 1 ? "" : "s"}${adminTag}</small></summary>${r.cardCharges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${links([c.id])}</small>`)}</details>`
+      : "";
+    const paid = cash ? html`<small class="muted">its charges are its spend</small>${cardList}` : r.charges.length ? html`${r.charges.map((c, i) => html`${i ? html`<br>` : ""}<small>${fmtDay(c.day)} ${usd(c.amount)}${c.of != null ? ` (part of ${usd(c.of)})` : ""}${links(c.ids)}</small>`)}` : html`<small class="muted">none yet${r.postsUntil ? `; can post until ${dayYear(r.postsUntil)}` : ""}</small>`;
     return html`<tr data-service="${r.id}" data-usage="${r.usage.toFixed(2)}" data-charged="${r.charged.toFixed(2)}" data-accrue="${r.accrue.toFixed(2)}" data-credit="${r.credit.toFixed(2)}" data-basis="${r.basis}"${r.ambiguous ? html` data-ambiguous="1"` : ""}><td class="k"><a href="/service?id=${encodeURIComponent(r.id)}&amp;month=${monthParam(me.month)}#rec">${r.name}</a>${r.note ? html`<br><small class="note" title="${r.note}">${r.note}</small>` : ""}</td><td><span class="tag ${tag.cls}" title="${tag.hover}">${tag.word}</span></td><td class="n">${usd(r.usage)}</td><td class="n">${usd(r.charged)}</td><td>${paid}</td><td class="n"><b>${usd(r.accrue)}</b></td><td class="n">${r.credit ? usd(r.credit) : html`<span class="muted">—</span>`}</td></tr>`;
   });
   const t = me.totals;

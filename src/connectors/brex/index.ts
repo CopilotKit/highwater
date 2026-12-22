@@ -4,6 +4,7 @@ import { bearer, fieldCursor, vendorClient } from "../client.ts";
 import { parseCents } from "../money.ts";
 import { entityRecords, payloads } from "../raw.ts";
 import type { CollectContext, Connector, FetchOutput, RawRecord } from "../types.ts";
+import type { FetchLike, LogFn } from "../../types.ts";
 import { cardInfo as ledgerCardInfo, spendSource, spendSourceOptions, toCards as ledgerCards, toLedgerFacts, type CardInfo, type LedgerCard, type LedgerCharge, type LedgerFacts, type LedgerRead, type LedgerUser, type SpendSourceOptions } from "../spend-source/index.ts";
 import { historyCap } from "../history.ts";
 import { addDays, daysBetween, isoDay } from "../../time.ts";
@@ -50,6 +51,8 @@ export interface BrexTransaction {
   type?: string;
   merchant?: { raw_descriptor?: string; mcc?: string; country?: string } | null;
   usd_equivalent_amount?: Money | null;
+  /** The card operation's reference (receipt matching, matchExpense). */
+  card_transaction_operation_reference_id?: string | null;
 }
 
 /** Card from GET /v2/cards. */
@@ -302,6 +305,86 @@ const DECLINE_REASONS: Record<string, string> = {
 export function declineReason(code: string | null | undefined): string | null {
   if (!code || code === "OTHER") return null;
   return DECLINE_REASONS[code] ?? code.toLowerCase().replace(/_/g, " ");
+}
+
+/** A Brex id as the API spells them (letters, digits, "_" and "-"): anything else is never sent in a path. */
+const BREX_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** One receipt of a Brex expense: its id and its download links (they expire after 15 minutes: never stored or logged). */
+export interface BrexReceipt {
+  id: string;
+  uris: string[];
+}
+
+/** A card expense as read for a receipt (GET /v1/expenses with expand[]=payment and receipts.download_uris). */
+export interface BrexReceiptExpense extends BrexExpense {
+  card_transaction_reference_id?: string | null;
+  receipts?: { id?: unknown; download_uris?: unknown }[] | null;
+}
+
+/**
+ * How a stored card transaction was matched to its Brex expense. Brex gives no id that links them today: the settled
+ * transaction (GET /v2/transactions/card/primary) carries no `expense_id`, and a settled card expense's
+ * `card_transaction_reference_id` is null (read Dec 21 2026). So:
+ * - "reference": the expense's card_transaction_reference_id is the transaction's id or operation reference id (exact;
+ *   used first, should Brex fill it).
+ * - "card_amount": same posted day (the list's payment_posted_at filter), same card and same amount.
+ * - "amount_merchant": same posted day, same amount and same merchant descriptor (no card on the expense).
+ */
+export type ReceiptMatch = "reference" | "card_amount" | "amount_merchant";
+
+/** An amount as "cents CUR", for matching only. */
+const moneyKey = (m: Money | null | undefined) => (m?.amount == null ? null : `${m.amount} ${brexCurrency(m)}`);
+
+/** The expenses (posted the transaction's day) that are this card transaction, best rule first; none: no match. */
+export function matchExpense(t: BrexTransaction, expenses: readonly BrexReceiptExpense[]): { how: ReceiptMatch; expenses: BrexReceiptExpense[] } | null {
+  const refs = [t.id, t.card_transaction_operation_reference_id].filter((x): x is string => !!x);
+  const exact = expenses.filter((e) => e.card_transaction_reference_id && refs.includes(e.card_transaction_reference_id));
+  if (exact.length) return { how: "reference", expenses: exact };
+  const mine = new Set([moneyKey(t.amount), moneyKey(t.usd_equivalent_amount)].filter((x): x is string => x != null));
+  const sameAmount = expenses.filter((e) => [e.purchased_amount, e.billing_amount, e.original_amount, e.usd_equivalent_amount].some((m) => mine.has(moneyKey(m) ?? "")));
+  const card = t.card_id ? sameAmount.filter((e) => e.payment?.paymentInstrument?.id === t.card_id) : [];
+  if (card.length) return { how: "card_amount", expenses: card };
+  const descriptor = t.merchant?.raw_descriptor?.trim().toLowerCase();
+  const merchant = descriptor ? sameAmount.filter((e) => e.merchant?.raw_descriptor?.trim().toLowerCase() === descriptor) : [];
+  return merchant.length ? { how: "amount_merchant", expenses: merchant } : null;
+}
+
+/** The receipts of matched expenses that came with a download link. */
+export const receiptsOf = (expenses: readonly BrexReceiptExpense[]): BrexReceipt[] =>
+  expenses.flatMap((e) =>
+    (e.receipts ?? []).flatMap((r) => {
+      const uris = Array.isArray(r?.download_uris) ? r.download_uris.filter((u): u is string => typeof u === "string" && u.startsWith("https://")) : [];
+      return typeof r?.id === "string" && uris.length ? [{ id: r.id, uris }] : [];
+    }),
+  );
+
+/**
+ * The receipts of one stored Brex card transaction, read when someone asks for them (the dashboard's admin-only receipt
+ * link): the CARD expenses whose payment posted on the transaction's posted day (GET /v1/expenses, expenses.card.readonly,
+ * expand[]=payment, merchant and receipts.download_uris; read-only), matched by matchExpense. The links expire after 15
+ * minutes, so the caller fetches one at once and never keeps or logs it. null: no expense matched.
+ */
+export async function transactionReceipts(token: string, t: BrexTransaction, fetchImpl: FetchLike, log?: LogFn): Promise<{ how: ReceiptMatch; expenses: number; receipts: BrexReceipt[] } | null> {
+  const day = t.posted_at_date?.slice(0, 10);
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !BREX_ID.test(t.id)) return null;
+  const client = vendorClient({ source: SOURCE, base: API, headers: bearer(token), fetchImpl, log, maxPages: MAX_PAGES });
+  const expenses = await client.pages<BrexReceiptExpense, string>("/v1/expenses", async (cursor) => {
+    const q = new URLSearchParams([
+      ["limit", "100"],
+      ["expense_type[]", "CARD"],
+      ["payment_posted_at_start", `${day}T00:00:00`],
+      ["payment_posted_at_end", `${day}T23:59:59.999`],
+      ["expand[]", "payment"],
+      ["expand[]", "merchant"],
+      ["expand[]", "receipts.download_uris"],
+      ...(cursor ? [["cursor", cursor]] : []),
+    ]);
+    const res = await client.get(`/v1/expenses?${q}`, { path: "/v1/expenses" });
+    return { items: listField<BrexReceiptExpense>(res, "items", SOURCE, "/v1/expenses"), next: fieldCursor(res, "next_cursor") };
+  });
+  const m = matchExpense(t, expenses);
+  return m ? { how: m.how, expenses: m.expenses.length, receipts: receiptsOf(m.expenses) } : null;
 }
 
 /** Stored Brex records -> the normalized ledger. Only declined expenses are declines. */

@@ -1,18 +1,23 @@
 import { configuredReviewIdsOf, reviewedIdsOf } from "../../connectors/spend-source/index.ts";
-import type { SpendConfig } from "../../config/index.ts";
+import { connectorSecrets, type SpendConfig } from "../../config/index.ts";
+import { BREX_KINDS, transactionReceipts, type BrexTransaction } from "../../connectors/brex/index.ts";
 import { CLAUDE_CODE_TYPE, type ClaudeCodeOptions } from "../../connectors/claude-code/index.ts";
-import type { Db } from "../../db.ts";
+import { loadCardCharges, type Db } from "../../db.ts";
+import { defaultFetch } from "../../http.ts";
+import { localDays } from "../../local-day.ts";
+import { rawRecord } from "../../raw-store.ts";
+import type { FetchLike } from "../../types.ts";
 import { sourceFreshness } from "../../freshness.ts";
 import { arrearsConnectors } from "../../spend/uncovered.ts";
 import { addDays, addMonths, DAY_MS, isoDay } from "../../time.ts";
 import { forViewer, sheetsOf, type Export } from "../export.ts";
 import { csv, xlsx } from "../xlsx.ts";
 import { monthEndExport, overviewExport, serviceExport } from "./exports.ts";
-import { boundReconcile, closeMonthOf, MATCH_HISTORY_MONTHS, monthEndAccruals, parseReconcile, reconcile, type Bridge, type MonthEnd, type ReconcileAsk } from "./month-end.ts";
+import { boundReconcile, closeMonthOf, MATCH_HISTORY_MONTHS, monthEndAccruals, parseReconcile, receiptIds, reconcile, type Bridge, type CardChargeRef, type MonthEnd, type ReconcileAsk } from "./month-end.ts";
 import { html, type Html } from "../html.ts";
 import { RECENT_DAYS } from "../model.ts";
 import { readAlerts, readCardPeople, readCards, readReported, readCoverage, readExcluded, readPaymentEvents, readPersonal, readReviewedCount, readRuns, readServiceProfiles, readSpend } from "../queries.ts";
-import { adminOnly, assetServer, downloadServer, pageServer, type Page, type Rendered } from "../serve.ts";
+import { adminOnly, assetServer, downloadServer, fileServer, pageServer, type Page, type Rendered, type ServedFile } from "../serve.ts";
 import { cardPeopleSection, type CardPeopleSection } from "./card-people.ts";
 import { billedFor, claudeCodeSection } from "./claude-code.ts";
 import { CLIENT_JS, CLIENT_SRC } from "./client.ts";
@@ -30,7 +35,25 @@ export interface V2Options {
   clock: () => Date;
   /** Admins can mark a personal-looking charge as company (dashboard/review.ts): each row gets an [X]. */
   reviews: boolean;
+  /** Where the Brex token is read for a receipt (the env var the brex connector's auth names). Default process.env. */
+  env?: Record<string, string | undefined>;
+  /** Brex API calls for a receipt. Tests pass a fake. */
+  fetchImpl?: FetchLike;
+  /** The receipt file itself (a presigned link Brex gives). Tests pass a fake. */
+  fileFetch?: FileFetch;
 }
+
+/** Fetches a presigned file link: its status, type and bytes. */
+export type FileFetch = (url: string, headers?: Record<string, string>) => Promise<{ ok: boolean; status: number; headers: { get(name: string): string | null }; arrayBuffer(): Promise<ArrayBuffer> }>;
+
+const defaultFileFetch: FileFetch = (url, headers) => fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+
+/** The receipt types shown in the browser, and their file extension; any other type is saved (an attachment). */
+const RECEIPT_TYPES: Record<string, string> = { "application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+/** The largest receipt passed through. */
+const RECEIPT_MAX_BYTES = 25 * 1024 * 1024;
+/** A Brex transaction id as the receipt route takes it. */
+const TXN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 const TABS: AlertTab[] = ["open", "acknowledged", "closed"];
 
@@ -167,21 +190,93 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     return { bridge: reconcile(c, id, ask.from, ask.to, ask.amount), error: null };
   };
 
-  /** The month-end page's month (?close=YYYY-MM, default the last closed month) and its accruals, read from that month on. */
-  const loadMonthEnd = async (url: URL, now: Date): Promise<{ me: MonthEnd; rows: number }> => {
+  /** The Brex connectors: their card charges get receipt links (month-end), read with their own token. */
+  const brexSources = config.connectors.filter((k) => k.type === "brex");
+  const env = o.env ?? process.env;
+  const fetchImpl = o.fetchImpl ?? defaultFetch;
+  const fileFetch = o.fileFetch ?? defaultFileFetch;
+  /**
+   * The stored Brex card charges of the page's services, their days on the local calendar: read for an admin only (a
+   * member's month-end never reads a charge id). Only the id, service, day and amount are kept: never a name or a card.
+   */
+  const readReceiptCharges = async (c: Ctx): Promise<CardChargeRef[]> => {
+    if (!brexSources.length) return [];
+    const ids = new Set(brexSources.map((k) => k.id));
+    const local = localDays(timeZone, c.today);
+    const rows = await loadCardCharges(db, c.read.services.map((s) => s.id));
+    return rows.filter((r) => ids.has(r.connector)).map((r) => ({ id: r.externalId, connector: r.connector, service: r.service, day: local(r.day), amount: Number(r.amount) }));
+  };
+
+  /**
+   * The month-end page's month (?close=YYYY-MM, default the last closed month) and its accruals, read from that month on.
+   * For an admin, with the Brex card charges that get receipt links (logged as a count only).
+   */
+  const loadMonthEnd = async (url: URL, now: Date, admin: boolean): Promise<{ me: MonthEnd; charges: CardChargeRef[]; rows: number }> => {
     const asked = url.searchParams.get("close");
     // A first read to know today's local date and the months with data; then from the month asked, if older than the window.
     const today = isoDay(now);
     const guess = asked && /^\d{4}-(0[1-9]|1[0-2])$/.test(asked) ? `${asked}-01` : `${today.slice(0, 7)}-01`;
     const { c, rows } = await load(url, now, addMonths(guess, -MATCH_HISTORY_MONTHS));
     const month = closeMonthOf(c, asked);
-    const me = monthEndAccruals(c, month);
-    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue });
-    return { me, rows };
+    const charges = admin ? await readReceiptCharges(c) : [];
+    const me = monthEndAccruals(c, month, admin ? charges : null);
+    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue, ...(admin ? { receipt_links: receiptIds(me).size } : {}) });
+    return { me, charges, rows: rows + charges.length };
+  };
+
+  /** A plain-text answer of the receipt route (why there is no receipt), logged with its outcome. */
+  const answer = (status: number, text: string, detail: Record<string, unknown>): ServedFile => ({ status, type: "text/plain; charset=utf-8", body: `${text}\n`, detail });
+
+  /**
+   * GET /receipt?close=YYYY-MM&id=<Brex transaction id>[&n=2]: the Brex receipt of a card charge the month-end page of
+   * that month links, fetched from Brex on the click and passed through, never stored. The id must be one the page shows
+   * (no open proxy to Brex). Its Brex expense is found from the stored transaction (raw store) by brex transactionReceipts:
+   * Brex gives no id that links a settled card transaction to its expense, so it is the expense posted the same day on
+   * the same card for the same amount (an exact reference id first, should Brex fill it). The download link (15
+   * minutes) is fetched at once and never logged or sent on. Logged as `web_file` with ids, counts and the outcome only.
+   */
+  const receipt = async (url: URL, now: Date, admin: boolean): Promise<ServedFile> => {
+    if (!admin) return answer(403, "admins only", { outcome: "not_admin" });
+    const id = url.searchParams.get("id") ?? "";
+    if (!TXN_ID.test(id)) return answer(400, "not a Brex transaction id", { outcome: "bad_id" });
+    const { me, charges } = await loadMonthEnd(url, now, true);
+    const charge = receiptIds(me).has(id) ? charges.find((x) => x.id === id) : undefined;
+    if (!charge) return answer(404, "not a card charge on this month-end page", { id, month: monthParam(me.month), outcome: "not_on_page" });
+    const k = brexSources.find((x) => x.id === charge.connector);
+    const token = k ? connectorSecrets(k, env).token_env : undefined;
+    if (!k || !token) return answer(503, `the web service has no Brex token (${k?.auth.token_env ?? "BREX_TOKEN"}), so it cannot read receipts`, { id, outcome: "no_token" });
+    const txn = (await rawRecord(db, k.id, BREX_KINDS.transaction, id))?.payload as BrexTransaction | undefined;
+    if (!txn || txn.id !== id) return answer(404, "highwater has no stored Brex transaction for this charge", { id, outcome: "no_transaction" });
+    const found = await transactionReceipts(token, txn, fetchImpl, log);
+    if (!found) return answer(404, "no Brex expense matches this charge (same posted day, card and amount), so there is no receipt to show", { id, outcome: "no_expense" });
+    const { receipts } = found;
+    const expense = `${found.expenses} expense(s) by ${found.how}`;
+    if (!receipts.length) return answer(404, "no receipt in Brex for this charge: none was uploaded or matched in Brex", { id, expense, receipts: 0, outcome: "no_receipt" });
+    if (receipts.length > 1 && !url.searchParams.has("n")) {
+      const href = (i: number) => `/receipt?close=${monthParam(me.month)}&amp;id=${encodeURIComponent(id)}&amp;n=${i}`;
+      const list = receipts.map((_, i) => `<li><a href="${href(i + 1)}">Receipt ${i + 1}</a></li>`).join("");
+      return { status: 200, type: "text/html; charset=utf-8", body: `<!doctype html><meta charset="utf-8"><title>Receipts</title><p>This charge has ${receipts.length} receipts in Brex:</p><ul>${list}</ul>`, detail: { id, expense, receipts: receipts.length, outcome: "listed" } };
+    }
+    const n = Number(url.searchParams.get("n") ?? "1");
+    if (!Number.isInteger(n) || n < 1 || n > receipts.length) return answer(404, `this charge has ${receipts.length} receipt(s)`, { id, expense, receipts: receipts.length, outcome: "no_such_receipt" });
+    // A link is presigned; one on Brex's own file host that still asks for a login gets the Brex token, and no other host ever does.
+    const link = receipts[n - 1].uris[0];
+    const first = await fileFetch(link);
+    const got = !first.ok && (first.status === 401 || first.status === 403) && new URL(link).hostname.endsWith(".brex.com") ? await fileFetch(link, { Authorization: `Bearer ${token}` }) : first;
+    if (!got.ok) return answer(502, `Brex's receipt link answered ${got.status}: open it again in a minute`, { id, expense, receipts: receipts.length, n, status: got.status, outcome: "link_failed" });
+    const size = Number(got.headers.get("content-length") ?? "0");
+    if (size > RECEIPT_MAX_BYTES) return answer(502, "the receipt is too large to pass through", { id, expense, n, bytes: size, outcome: "too_large" });
+    const body = new Uint8Array(await got.arrayBuffer());
+    if (body.byteLength > RECEIPT_MAX_BYTES) return answer(502, "the receipt is too large to pass through", { id, expense, n, bytes: body.byteLength, outcome: "too_large" });
+    const type = (got.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const ext = RECEIPT_TYPES[type];
+    const file = `receipt-${monthParam(me.month)}-${id}${receipts.length > 1 ? `-${n}` : ""}.${ext ?? "bin"}`;
+    return { status: 200, type: ext ? type : "application/octet-stream", body, disposition: { kind: ext ? "inline" : "attachment", file }, detail: { id, expense, receipts: receipts.length, n, outcome: "served" } };
   };
 
   /** A page's export, cut for the viewer (export.ts forViewer: an admin's flag from the session) and written as .xlsx, or CSV (?format=csv: the first table). */
   const download = downloadServer({ log, clock });
+  const files = fileServer({ log, clock });
   const exporter = (path: string, make: (url: URL, now: Date, admin: boolean) => Promise<{ e: Export; rows: number } | null>): Page =>
     download(path, async (url, now, viewer) => {
       const made = await make(url, now, viewer.admin);
@@ -242,10 +337,14 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     }),
 
     // Every signed-in user (finance included): the unbilled accruals of a closed month (?close=YYYY-MM, default the last one).
-    "/month-end": serve("/month-end", async (url, now) => {
-      const { me, rows } = await loadMonthEnd(url, now);
+    // For an admin, each Brex charge also gets a receipt link (/receipt).
+    "/month-end": serve("/month-end", async (url, now, viewer) => {
+      const { me, rows } = await loadMonthEnd(url, now, viewer.admin);
       return { status: 200, title: "Unbilled accruals", nav: "month-end", body: monthEndView(me, { now, timeZone, url }), rows };
     }),
+
+    // Admin only (a 404 to anyone else, web.ts; a 403 from the render if it were ever reached): a Brex charge's receipt.
+    "/receipt": adminOnly(files("/receipt", (url, now, viewer) => receipt(url, now, viewer.admin))),
 
     // Download .xlsx (or ?format=csv): what the page with the same query shows. Admin-only parts only for an admin (export.ts forViewer).
     "/export/overview": exporter("/export/overview", async (url, now, admin) => {
@@ -265,9 +364,10 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       const people = admin && source && showsCardPeople(m.service) ? await readCardPeopleCard(c, m.service, source) : null;
       return { e: serviceExport(m, bridge, url, now, timeZone, people?.section ?? null), rows: rows + (people?.rows ?? 0) };
     }),
-    "/export/month-end": exporter("/export/month-end", async (url, now) => {
-      const { me, rows } = await loadMonthEnd(url, now);
-      return { e: monthEndExport(me, now, timeZone), rows };
+    // An admin's also carries the receipt links (an admin-only column: the dashboard's URLs, which open only for a signed-in admin).
+    "/export/month-end": exporter("/export/month-end", async (url, now, admin) => {
+      const { me, rows } = await loadMonthEnd(url, now, admin);
+      return { e: monthEndExport(me, now, timeZone, config.web.public_url ?? ""), rows };
     }),
 
     "/contributors": serve("/contributors", async (url, now) => {

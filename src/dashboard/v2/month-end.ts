@@ -28,6 +28,19 @@ export interface Payment {
   amount: number;
   /** The whole charge, when only part of it went to this month (a charge split across months). */
   of?: number;
+  /** Admin only: the Brex card transaction ids posted that day for the service (each has a receipt link). */
+  ids?: string[];
+}
+
+/** One stored Brex card charge (card_charge), its day on the local calendar: what a receipt link points at. Admin only. */
+export interface CardChargeRef {
+  /** The Brex card transaction id (card_charge.external_id). */
+  id: string;
+  /** The Brex connector that stored it (its raw store and token). */
+  connector: string;
+  service: string;
+  day: string;
+  amount: number;
 }
 
 export interface AccrualRow {
@@ -49,6 +62,8 @@ export interface AccrualRow {
   note: string | null;
   /** A charge for it could also have paid another month with unpaid usage (matchPayments): its note says which. */
   ambiguous: boolean;
+  /** Admin only, a card-paid row: its Brex card charges posted in the month (each has a receipt link). */
+  cardCharges?: CardChargeRef[];
 }
 
 export interface MonthEnd {
@@ -231,20 +246,28 @@ export function closeMonthOf(c: Ctx, asked: string | null): string {
  * The unbilled accruals of `month` (its first day) as of today: per service, the month's usage, the charges that pay it
  * posted so far (matchPayments), and what is left to accrue. Rows with neither usage nor charges are left out. Sorted by
  * the amount to accrue, biggest first, so the big-ticket items are on top.
+ *
+ * `cardCharges` (admin only: null for anyone else, so their page carries no charge id): the stored Brex card charges,
+ * days on the local calendar. Each payment then names the Brex transactions posted that day for its service, and a
+ * card-paid row lists its Brex charges posted in the month: what the receipt links point at (receiptIds).
  */
-export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
+export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly CardChargeRef[] | null = null): MonthEnd {
   const end = monthEnd(month);
   const facts = c.read.facts;
   const rows: AccrualRow[] = [];
+  const bySvc = new Map<string, CardChargeRef[]>();
+  for (const x of cardCharges ?? []) bySvc.set(x.service, [...(bySvc.get(x.service) ?? []), x]);
   for (const svc of c.read.services) {
     const p = paidOf(c.config, svc, facts);
     const usage = usageOf(facts, svc, month, end);
+    const mine = bySvc.get(svc.id) ?? [];
     if (p.cash) {
-      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false });
+      const inMonth = mine.filter((x) => x.day >= month && x.day <= end);
+      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, ...(cardCharges ? { cardCharges: inMonth } : {}) });
       continue;
     }
     const matched = matchPayments(p, facts, c.today);
-    const charges = matched.byMonth.get(month) ?? [];
+    const charges = (matched.byMonth.get(month) ?? []).map((x) => (cardCharges ? { ...x, ids: mine.filter((y) => y.day === x.day).map((y) => y.id) } : x));
     const charged = sum(charges.map((x) => x.amount));
     if (usage === 0 && charged === 0) continue;
     const never = p.payments.size === 0;
@@ -276,6 +299,11 @@ export function monthEndAccruals(c: Ctx, month: string): MonthEnd {
     totals: { usage: sum(rows.map((r) => r.usage)), charged: sum(rows.map((r) => r.charged)), accrue: sum(rows.map((r) => r.accrue)), credit: sum(rows.map((r) => r.credit)) },
     closed: closedMonths(c),
   };
+}
+
+/** Every Brex transaction id a month-end page links a receipt for: the one list the receipt route accepts (no open proxy). */
+export function receiptIds(me: MonthEnd): Set<string> {
+  return new Set(me.rows.flatMap((r) => [...r.charges.flatMap((x) => x.ids ?? []), ...(r.cardCharges ?? []).map((x) => x.id)]));
 }
 
 // ---- reconcile: highwater's number to a figure from the books ----

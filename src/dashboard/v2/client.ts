@@ -426,7 +426,53 @@ export function markCompany(): void {
   });
 }
 
+/**
+* The "Always accrue" switch on each month-end row (views.ts monthEndView; admins only, with the review login): a click
+* sets or clears the mark (POST /api/month-end/always-accrue, dashboard/v2/index.ts alwaysAccrueEndpoint), then the page
+* loads again, so the row sits where the server's total puts it. On failure the reason is shown by the switch (role="alert").
+* Logged to the console as `highwater always_accrue {service, always, ms}` or `highwater always_accrue_failed {service, status, error}`.
+*
+* Self-contained like monthSwitch: its source text is the script.
+*/
+export function alwaysAccrue(): void {
+  const log = (event: string, detail: Record<string, unknown>) => console.info(`highwater ${event}`, JSON.stringify(detail));
+  async function flip(b: HTMLButtonElement): Promise<void> {
+    const service = b.dataset.alwaysService ?? "";
+    const always = b.dataset.always !== "1";
+    b.parentElement?.querySelector(".aa-err")?.remove();
+    b.setAttribute("aria-busy", "true");
+    b.disabled = true;
+    const t0 = performance.now();
+    let status = 0;
+    try {
+      const res = await fetch("/api/month-end/always-accrue", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ service, always }) });
+      status = res.status;
+      const body: unknown = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : `HTTP ${res.status}`);
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      b.removeAttribute("aria-busy");
+      b.disabled = false;
+      const msg = document.createElement("span");
+      msg.className = "aa-err";
+      msg.setAttribute("role", "alert");
+      msg.textContent = ` Not changed: ${error}`;
+      b.parentElement?.append(msg);
+      log("always_accrue_failed", { service, status, error });
+      return;
+    }
+    log("always_accrue", { service, always, ms: Math.round(performance.now() - t0) });
+    location.reload();
+  }
+  document.addEventListener("click", (e) => {
+    const b = e.target instanceof Element ? e.target.closest<HTMLButtonElement>("button.aa[data-always-service]") : null;
+    if (!b || b.getAttribute("aria-busy") === "true") return;
+    e.preventDefault();
+    void flip(b);
+  });
+}
+
 /** The script's text, served at CLIENT_SRC: the tooltip first, so its arrow keys win over the month keys. */
-export const CLIENT_JS = `"use strict";(${barTips.toString()})();(${monthSwitch.toString()})();(${markCompany.toString()})();\n`;
+export const CLIENT_JS = `"use strict";(${barTips.toString()})();(${monthSwitch.toString()})();(${markCompany.toString()})();(${alwaysAccrue.toString()})();\n`;
 /** Where the page loads it: versioned by its content, so a deploy is never served a stale copy. */
 export const CLIENT_SRC = `/assets/v2.js?v=${createHash("sha256").update(CLIENT_JS).digest("hex").slice(0, 12)}`;

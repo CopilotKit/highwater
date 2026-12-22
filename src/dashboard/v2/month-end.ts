@@ -64,7 +64,17 @@ export interface AccrualRow {
   ambiguous: boolean;
   /** Admin only, a card-paid row: its Brex card charges posted in the month (each has a receipt link). */
   cardCharges?: CardChargeRef[];
+  /** An admin marked the service "always accrue" (table always_accrue): it counts in the total whatever its amount. */
+  always: boolean;
+  /** Counted in the headline: nothing to accrue, at or over the threshold, or always accrue. */
+  aboveThreshold: boolean;
 }
+
+/**
+ * CopilotKit's accrual materiality threshold, in dollars: an amount to accrue under it is listed apart (below the table)
+ * and left out of the headline total, unless an admin marked its service "always accrue".
+ */
+export const ACCRUAL_THRESHOLD = 1000;
 
 export interface MonthEnd {
   /** The month closed (its first day) and its last day. */
@@ -72,13 +82,22 @@ export interface MonthEnd {
   end: string;
   /** The day "charged so far" runs to: today. */
   asOf: string;
-  /** Biggest amount to accrue first. */
+  /** The materiality threshold applied (ACCRUAL_THRESHOLD). */
+  threshold: number;
+  /** The rows counted in the total, biggest amount to accrue first. */
   rows: AccrualRow[];
-  /** `accrue`: the positive amounts only (the headline); `credit`: the prepaid or overpaid amounts, apart. */
+  /** The rows whose amount to accrue is above 0 and under the threshold (not always accrue): shown apart, not in the total. */
+  below: AccrualRow[];
+  /** Over `rows`. `accrue`: the positive amounts only (the headline); `credit`: the prepaid or overpaid amounts, apart. */
   totals: { usage: number; charged: number; accrue: number; credit: number };
+  /** Over `below`: its subtotal. */
+  belowTotals: { usage: number; charged: number; accrue: number };
   /** The closed months a person can pick, newest first. */
   closed: string[];
 }
+
+/** Under the threshold and not always accrue: listed apart. A row with nothing to accrue (0) stays in the table. */
+export const belowThreshold = (r: { accrue: number; always: boolean }, threshold: number = ACCRUAL_THRESHOLD) => !r.always && r.accrue > 0 && r.accrue < threshold;
 
 const cents = (n: number) => Math.round(n * 100);
 export const round2 = (n: number) => cents(n) / 100;
@@ -245,13 +264,14 @@ export function closeMonthOf(c: Ctx, asked: string | null): string {
 /**
  * The unbilled accruals of `month` (its first day) as of today: per service, the month's usage, the charges that pay it
  * posted so far (matchPayments), and what is left to accrue. Rows with neither usage nor charges are left out. Sorted by
- * the amount to accrue, biggest first, so the big-ticket items are on top.
+ * the amount to accrue, biggest first, so the big-ticket items are on top. A row with an amount under `threshold` goes to
+ * `below`, out of the total, unless its service is in `always` (marked "always accrue" by an admin).
  *
  * `cardCharges` (admin only: null for anyone else, so their page carries no charge id): the stored Brex card charges,
  * days on the local calendar. Each payment then names the Brex transactions posted that day for its service, and a
  * card-paid row lists its Brex charges posted in the month: what the receipt links point at (receiptIds).
  */
-export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly CardChargeRef[] | null = null): MonthEnd {
+export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly CardChargeRef[] | null = null, always: ReadonlySet<string> = new Set(), threshold: number = ACCRUAL_THRESHOLD): MonthEnd {
   const end = monthEnd(month);
   const facts = c.read.facts;
   const rows: AccrualRow[] = [];
@@ -261,9 +281,10 @@ export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly Ca
     const p = paidOf(c.config, svc, facts);
     const usage = usageOf(facts, svc, month, end);
     const mine = bySvc.get(svc.id) ?? [];
+    const marked = always.has(svc.id);
     if (p.cash) {
       const inMonth = mine.filter((x) => x.day >= month && x.day <= end);
-      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, ...(cardCharges ? { cardCharges: inMonth } : {}) });
+      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, ...(cardCharges ? { cardCharges: inMonth } : {}), always: marked, aboveThreshold: true });
       continue;
     }
     const matched = matchPayments(p, facts, c.today);
@@ -276,6 +297,7 @@ export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly Ca
     const credit = left < 0 ? -left : 0;
     const prepaid = credit > 0 ? `Prepaid or overpaid: charged $${credit.toFixed(2)} more than the month's usage (a prepayment, an overpayment or a double charge). Shown as a credit, not netted against the accruals.` : null;
     const notes = [never ? "highwater sees no card charge or invoice for this service, so the whole month is shown as unbilled. Check how it is paid." : mappingNote(p), ambiguous, prepaid].filter((n): n is string => n != null);
+    const accrue = left > 0 ? left : 0;
     rows.push({
       id: svc.id,
       name: svc.name,
@@ -283,27 +305,34 @@ export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly Ca
       usage,
       charged,
       charges,
-      accrue: left > 0 ? left : 0,
+      accrue,
       credit,
       postsUntil: postsUntil(month, p.dueDays),
       note: notes.length ? notes.join(" ") : null,
       ambiguous: ambiguous != null,
+      always: marked,
+      aboveThreshold: !belowThreshold({ accrue, always: marked }, threshold),
     });
   }
   rows.sort((a, b) => b.accrue - a.accrue || b.credit - a.credit || b.usage - a.usage || a.name.localeCompare(b.name));
+  const counted = rows.filter((r) => r.aboveThreshold);
+  const below = rows.filter((r) => !r.aboveThreshold);
   return {
     month,
     end,
     asOf: c.today,
-    rows,
-    totals: { usage: sum(rows.map((r) => r.usage)), charged: sum(rows.map((r) => r.charged)), accrue: sum(rows.map((r) => r.accrue)), credit: sum(rows.map((r) => r.credit)) },
+    threshold,
+    rows: counted,
+    below,
+    totals: { usage: sum(counted.map((r) => r.usage)), charged: sum(counted.map((r) => r.charged)), accrue: sum(counted.map((r) => r.accrue)), credit: sum(counted.map((r) => r.credit)) },
+    belowTotals: { usage: sum(below.map((r) => r.usage)), charged: sum(below.map((r) => r.charged)), accrue: sum(below.map((r) => r.accrue)) },
     closed: closedMonths(c),
   };
 }
 
 /** Every Brex transaction id a month-end page links a receipt for: the one list the receipt route accepts (no open proxy). */
 export function receiptIds(me: MonthEnd): Set<string> {
-  return new Set(me.rows.flatMap((r) => [...r.charges.flatMap((x) => x.ids ?? []), ...(r.cardCharges ?? []).map((x) => x.id)]));
+  return new Set([...me.rows, ...me.below].flatMap((r) => [...r.charges.flatMap((x) => x.ids ?? []), ...(r.cardCharges ?? []).map((x) => x.id)]));
 }
 
 // ---- reconcile: highwater's number to a figure from the books ----

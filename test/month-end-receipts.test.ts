@@ -48,8 +48,11 @@ describe("the month-end export's Receipts column (admin only)", () => {
     end: "2026-11-30",
     asOf: "2026-12-21",
     closed: ["2026-11-01"],
+    threshold: 1000,
     totals: { usage: 300, charged: 300, accrue: 0, credit: 0 },
-    rows: [{ id: "saas", name: "Example SaaS", basis: "card", usage: 300, charged: 300, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, cardCharges: [{ id: "bitr_t1", connector: "brex", service: "saas", day: "2026-11-05", amount: 300 }] }],
+    rows: [{ id: "saas", name: "Example SaaS", basis: "card", usage: 300, charged: 300, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, cardCharges: [{ id: "bitr_t1", connector: "brex", service: "saas", day: "2026-11-05", amount: 300 }], always: false, aboveThreshold: true }],
+    below: [],
+    belowTotals: { usage: 0, charged: 0, accrue: 0 },
   };
   it("X1: an admin's export carries the dashboard's receipt URL per Brex charge; a non-admin's has no such column", () => {
     const e = monthEndExport(me, ME_NOW, "America/Los_Angeles", "https://spend.example.com");

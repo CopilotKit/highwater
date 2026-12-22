@@ -1,3 +1,6 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { WebUser } from "../../auth/index.ts";
+import { errorDetail, safeError } from "../../errors.ts";
 import { configuredReviewIdsOf, reviewedIdsOf } from "../../connectors/spend-source/index.ts";
 import { connectorSecrets, type SpendConfig } from "../../config/index.ts";
 import { BREX_KINDS, transactionReceipts, type BrexTransaction } from "../../connectors/brex/index.ts";
@@ -218,10 +221,10 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     const guess = asked && /^\d{4}-(0[1-9]|1[0-2])$/.test(asked) ? `${asked}-01` : `${today.slice(0, 7)}-01`;
     const { c, rows } = await load(url, now, addMonths(guess, -MATCH_HISTORY_MONTHS));
     const month = closeMonthOf(c, asked);
-    const charges = admin ? await readReceiptCharges(c) : [];
-    const me = monthEndAccruals(c, month, admin ? charges : null);
-    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue, ...(admin ? { receipt_links: receiptIds(me).size } : {}) });
-    return { me, charges, rows: rows + charges.length };
+    const [charges, always] = await Promise.all([admin ? readReceiptCharges(c) : Promise.resolve([]), readAlwaysAccrue(db)]);
+    const me = monthEndAccruals(c, month, admin ? charges : null, always);
+    log({ event: "web_month_end", ...(asked != null ? { asked } : {}), month: monthParam(month), rows: me.rows.length, below: me.below.length, always: always.size, threshold: me.threshold, usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue, below_accrue: me.belowTotals.accrue, ...(admin ? { receipt_links: receiptIds(me).size } : {}) });
+    return { me, charges, rows: rows + charges.length + always.size };
   };
 
   /** A plain-text answer of the receipt route (why there is no receipt), logged with its outcome. */
@@ -337,10 +340,11 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     }),
 
     // Every signed-in user (finance included): the unbilled accruals of a closed month (?close=YYYY-MM, default the last one).
-    // For an admin, each Brex charge also gets a receipt link (/receipt).
+    // For an admin, each Brex charge also gets a receipt link (/receipt), and each row the "Always accrue" switch (only
+    // with the review login that stores it).
     "/month-end": serve("/month-end", async (url, now, viewer) => {
       const { me, rows } = await loadMonthEnd(url, now, viewer.admin);
-      return { status: 200, title: "Unbilled accruals", nav: "month-end", body: monthEndView(me, { now, timeZone, url }), rows };
+      return { status: 200, title: "Unbilled accruals", nav: "month-end", body: monthEndView(me, { now, timeZone, url }, viewer.admin && o.reviews), rows };
     }),
 
     // Admin only (a 404 to anyone else, web.ts; a 403 from the render if it were ever reached): a Brex charge's receipt.
@@ -384,5 +388,95 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
       const tab = TABS.find((t) => t === asked) ?? "open";
       return { status: 200, title: "Alerts & payment health", nav: "alerts", body: alertsV2View(alertsV2(c, tab, viewer.admin), { now, timeZone, url }), rows };
     }),
+  };
+}
+
+// ---- "always accrue": an admin's per-service mark on the month-end page ----
+
+/** The services marked "always accrue" (always_accrue, migration 014). */
+export async function readAlwaysAccrue(db: Db): Promise<Set<string>> {
+  const r = await db.query<{ service_id: string }>("select service_id from always_accrue");
+  return new Set(r.rows.map((x) => x.service_id));
+}
+
+/** The address of the toggle. */
+export const ALWAYS_ACCRUE_PATH = "/api/month-end/always-accrue";
+
+/** A service id: letters, digits and _ . : - only. */
+const SERVICE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+/** The longest body read. {"service":"…","always":true} is well under it. */
+const MAX_ALWAYS_BODY = 1024;
+const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+
+class Refused extends Error {
+  readonly status: number;
+  readonly why: string;
+  constructor(status: number, why: string, message: string) {
+    super(message);
+    this.status = status;
+    this.why = why;
+  }
+}
+
+export type AlwaysAccrueHandler = (req: IncomingMessage, res: ServerResponse, user: WebUser) => Promise<void>;
+
+/**
+ * POST /api/month-end/always-accrue {"service":"<id>","always":true|false}: an admin marks a service "always accrue" (its
+ * amount counts in the month-end total even under ACCRUAL_THRESHOLD) or clears the mark. Stored in always_accrue (who
+ * and when) through the web's review login, like a charge review (dashboard/review.ts), and refused the same way:
+ * anyone but an admin 404 (the same as an unknown path); a method other than POST 405; an Origin that is not
+ * web.public_url's, or a request a browser marks cross-site, 403; a body that is not JSON 415 (a plain form cannot send
+ * one, and a cross-site script cannot without a CORS preflight, which is never answered); a bad body 400; an unknown
+ * service 404. Logged as `always_accrue_set` (service, always, who) or `always_accrue_refused` (status and why).
+ */
+export function alwaysAccrueEndpoint(o: { config: SpendConfig; db: Db; reviewDb: Db; log: (m: Record<string, unknown>) => void }): AlwaysAccrueHandler {
+  const { log } = o;
+  const origin = o.config.web.public_url ? new URL(o.config.web.public_url).origin : null;
+  return async (req, res, user) => {
+    const t0 = Date.now();
+    const method = req.method ?? "GET";
+    const send = (status: number, body: Record<string, unknown>, headers: Record<string, string> = {}): void => {
+      res.writeHead(status, { ...JSON_HEADERS, ...headers }).end(`${JSON.stringify(body)}\n`);
+    };
+    let service: string | null = null;
+    try {
+      if (!user.admin) {
+        log({ event: "web_not_found", path: ALWAYS_ACCRUE_PATH, reason: "admin_only", admin: false });
+        return send(404, { ok: false, error: "not found" });
+      }
+      if (method !== "POST") throw new Refused(405, "method", "only POST");
+      if (!origin || req.headers.origin !== origin) throw new Refused(403, "origin", "cross-site request refused");
+      const site = req.headers["sec-fetch-site"];
+      if (site != null && site !== "same-origin") throw new Refused(403, "sec_fetch_site", "cross-site request refused");
+      if (!/^application\/json(\s*;|$)/i.test(req.headers["content-type"] ?? "")) throw new Refused(415, "content_type", "send the body as application/json");
+      let body = "";
+      for await (const chunk of req) {
+        body += chunk;
+        if (body.length > MAX_ALWAYS_BODY) throw new Refused(413, "body_too_large", "the request body is too large");
+      }
+      let v: unknown;
+      try {
+        v = JSON.parse(body);
+      } catch {
+        throw new Refused(400, "bad_json", "the body is not JSON");
+      }
+      const b = v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+      if (typeof b?.service !== "string" || !SERVICE_ID.test(b.service)) throw new Refused(400, "bad_service", "service must be a service id");
+      if (typeof b.always !== "boolean") throw new Refused(400, "bad_always", "always must be true or false");
+      service = b.service;
+      if (!(await o.db.query("select 1 from service where id = $1", [service])).rows.length) throw new Refused(404, "no_service", "no service has this id");
+      if (b.always) await o.reviewDb.query("insert into always_accrue (service_id, set_by) values ($1, $2) on conflict (service_id) do update set set_by = excluded.set_by, set_at = now()", [service, user.email]);
+      else await o.reviewDb.query("delete from always_accrue where service_id = $1", [service]);
+      log({ event: "always_accrue_set", service, always: b.always, by: user.email, ms: Date.now() - t0 });
+      return send(200, { ok: true, service, always: b.always });
+    } catch (e) {
+      if (e instanceof Refused) {
+        log({ event: "always_accrue_refused", ...(service ? { service } : {}), method, status: e.status, reason: e.why, by: user.email });
+        return send(e.status, { ok: false, error: e.message }, e.status === 405 ? { Allow: "POST" } : {});
+      }
+      const { code, stack } = errorDetail(e);
+      log({ event: "always_accrue_failed", ...(service ? { service } : {}), error: safeError(e), ...(code != null ? { code } : {}), ...(stack != null ? { stack } : {}), ms: Date.now() - t0 });
+      if (!res.headersSent) send(503, { ok: false, error: "the mark could not be stored; try again" });
+    }
   };
 }

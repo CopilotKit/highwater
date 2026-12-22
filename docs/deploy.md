@@ -73,6 +73,8 @@ Use one login per role, so each service can do only what it needs:
   grant select, insert, update on flag_review to highwater_review;
   -- The month-end page's "Always accrue" switch (admins only).
   grant select, insert, update, delete on always_accrue to highwater_review;
+  -- The month-end page's "Prepaid" switch (admins only).
+  grant select, insert, update, delete on prepaid_credits to highwater_review;
   ```
 
 ## Finance reviewers' digest of personal-looking charges

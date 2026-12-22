@@ -431,21 +431,26 @@ export function markCompany(): void {
 * sets or clears the mark (POST /api/month-end/always-accrue, dashboard/v2/index.ts alwaysAccrueEndpoint), then the page
 * loads again, so the row sits where the server's total puts it. On failure the reason is shown by the switch (role="alert").
 * Logged to the console as `highwater always_accrue {service, always, ms}` or `highwater always_accrue_failed {service, status, error}`.
+* The "Prepaid" switch (button.pp) works the same way: POST /api/month-end/prepaid {service, prepaid}
+* (prepaidCreditsEndpoint), logged as `highwater prepaid_credits {service, prepaid, ms}` or `highwater prepaid_credits_failed`.
 *
 * Self-contained like monthSwitch: its source text is the script.
 */
 export function alwaysAccrue(): void {
   const log = (event: string, detail: Record<string, unknown>) => console.info(`highwater ${event}`, JSON.stringify(detail));
   async function flip(b: HTMLButtonElement): Promise<void> {
-    const service = b.dataset.alwaysService ?? "";
-    const always = b.dataset.always !== "1";
+    const pp = b.classList.contains("pp");
+    const service = (pp ? b.dataset.prepaidService : b.dataset.alwaysService) ?? "";
+    const on = (pp ? b.dataset.prepaid : b.dataset.always) !== "1";
+    const key = pp ? "prepaid" : "always";
+    const event = pp ? "prepaid_credits" : "always_accrue";
     b.parentElement?.querySelector(".aa-err")?.remove();
     b.setAttribute("aria-busy", "true");
     b.disabled = true;
     const t0 = performance.now();
     let status = 0;
     try {
-      const res = await fetch("/api/month-end/always-accrue", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ service, always }) });
+      const res = await fetch(pp ? "/api/month-end/prepaid" : "/api/month-end/always-accrue", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ service, [key]: on }) });
       status = res.status;
       const body: unknown = await res.json().catch(() => null);
       if (!res.ok) throw new Error(body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : `HTTP ${res.status}`);
@@ -458,14 +463,14 @@ export function alwaysAccrue(): void {
       msg.setAttribute("role", "alert");
       msg.textContent = ` Not changed: ${error}`;
       b.parentElement?.append(msg);
-      log("always_accrue_failed", { service, status, error });
+      log(`${event}_failed`, { service, status, error });
       return;
     }
-    log("always_accrue", { service, always, ms: Math.round(performance.now() - t0) });
+    log(event, { service, [key]: on, ms: Math.round(performance.now() - t0) });
     location.reload();
   }
   document.addEventListener("click", (e) => {
-    const b = e.target instanceof Element ? e.target.closest<HTMLButtonElement>("button.aa[data-always-service]") : null;
+    const b = e.target instanceof Element ? e.target.closest<HTMLButtonElement>("button.aa[data-always-service], button.pp[data-prepaid-service]") : null;
     if (!b || b.getAttribute("aria-busy") === "true") return;
     e.preventDefault();
     void flip(b);

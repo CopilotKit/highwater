@@ -68,6 +68,42 @@ export interface AccrualRow {
   always: boolean;
   /** Counted in the headline: nothing to accrue, at or over the threshold, or always accrue. */
   aboveThreshold: boolean;
+  /**
+   * An admin marked the service "prepaid credits" (table prepaid_credits): its card charges and invoices are credit
+   * purchases, so `charged`, `accrue` and `credit` are 0 and this ledger says what was bought, used and is left. null: not marked.
+   */
+  prepaid?: PrepaidLedger | null;
+}
+
+/**
+ * A prepaid-credit service's month (prepaidLedger): purchases, provider-reported usage, and the balance carried forward.
+ * The balance is cumulative purchases minus cumulative used, from the first month highwater has read (`since`).
+ */
+export interface PrepaidLedger {
+  /** Credit purchases posted in the month: its card charges or invoices. */
+  bought: number;
+  /** The vendor's own usage dollars in the month; null when the vendor reports none (a service counted from its charges). Never priced by highwater. */
+  used: number | null;
+  /** The balance carried into the month. */
+  opening: number;
+  /** Carried forward: opening + bought - used. When `used` is null it is the purchases only. */
+  balance: number;
+  /** The first month counted (the oldest month read): purchases before it are not in the balance. */
+  since: string;
+}
+
+/**
+ * The prepaid ledger of `month` from each month's purchases and used dollars (keyed by the month's first day). `used`
+ * null: the vendor reports no usage, so the balance is purchases only, never an estimated burn. Months after `month`
+ * are ignored. Pure.
+ */
+export function prepaidLedger(bought: ReadonlyMap<string, number>, used: ReadonlyMap<string, number> | null, month: string): PrepaidLedger {
+  const months = [...new Set([...bought.keys(), ...(used?.keys() ?? [])])].filter((m) => m <= month).sort();
+  let opening = 0;
+  for (const m of months) if (m < month) opening += cents(bought.get(m) ?? 0) - cents(used?.get(m) ?? 0);
+  const b = round2(bought.get(month) ?? 0);
+  const u = used ? round2(used.get(month) ?? 0) : null;
+  return { bought: b, used: u, opening: opening / 100, balance: (opening + cents(b) - cents(u ?? 0)) / 100, since: months[0] ?? month };
 }
 
 /**
@@ -261,17 +297,61 @@ export function closeMonthOf(c: Ctx, asked: string | null): string {
   return m > last ? last : m;
 }
 
+/** Dollars by month (its first day), from (day, dollars) pairs posted by `asOf`. */
+function byMonthOf(xs: Iterable<[string, number]>, asOf: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [day, n] of xs) if (day <= asOf) out.set(monthStart(day), round2((out.get(monthStart(day)) ?? 0) + n));
+  return out;
+}
+
+/**
+ * A prepaid-credit service's row (marked by an admin): its charges or invoices are purchases ("bought"), never the
+ * month's spend or an accrual. A vendor read directly reports its own usage dollars ("used", also the row's usage); a
+ * service counted from its charges reports none, so its usage is 0 and its balance is purchases only. null: nothing
+ * bought, used or left in the month.
+ */
+function prepaidRow(p: Paid, facts: FactRow[], month: string, asOf: string, always: boolean): AccrualRow | null {
+  const svc = p.svc;
+  const counted = facts.filter((f) => f.service === svc.id && !f.uncovered && countsTowardTotal(f, svc)).map((f): [string, number] => [f.day, f.net]);
+  const bought = byMonthOf(p.cash ? counted : p.payments, asOf);
+  // Only the vendor's own dollars draw the balance down: an estimate (priced by highwater) is never burn.
+  const used = p.basis === "provider" ? byMonthOf(counted, asOf) : null;
+  const ledger = prepaidLedger(bought, used, month);
+  if (ledger.bought === 0 && !ledger.used && ledger.balance === 0) return null;
+  const since = `${monthWordLong(ledger.since)} ${ledger.since.slice(0, 4)}`;
+  const note = used
+    ? `Prepaid credits: its provider-reported usage draws down credits bought with its card charges or invoices, which are not counted as spend or accrued. Balance since ${since}.`
+    : `Prepaid credits: its ${p.cash ? "card charges" : "card charges or invoices"} are credit purchases, not the month's spend. The vendor reports no usage dollars, so used is unknown and the balance is purchases only (since ${since}).`;
+  return {
+    id: svc.id,
+    name: svc.name,
+    basis: p.basis,
+    usage: ledger.used ?? 0,
+    charged: 0,
+    charges: [],
+    accrue: 0,
+    credit: 0,
+    postsUntil: null,
+    note,
+    ambiguous: false,
+    always,
+    aboveThreshold: true,
+    prepaid: ledger,
+  };
+}
+
 /**
  * The unbilled accruals of `month` (its first day) as of today: per service, the month's usage, the charges that pay it
  * posted so far (matchPayments), and what is left to accrue. Rows with neither usage nor charges are left out. Sorted by
  * the amount to accrue, biggest first, so the big-ticket items are on top. A row with an amount under `threshold` goes to
- * `below`, out of the total, unless its service is in `always` (marked "always accrue" by an admin).
+ * `below`, out of the total, unless its service is in `always` (marked "always accrue" by an admin). A service in
+ * `prepaidMarks` (marked "prepaid credits" by an admin) is a prepaid ledger instead (prepaidRow): nothing to accrue.
  *
  * `cardCharges` (admin only: null for anyone else, so their page carries no charge id): the stored Brex card charges,
  * days on the local calendar. Each payment then names the Brex transactions posted that day for its service, and a
  * card-paid row lists its Brex charges posted in the month: what the receipt links point at (receiptIds).
  */
-export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly CardChargeRef[] | null = null, always: ReadonlySet<string> = new Set(), threshold: number = ACCRUAL_THRESHOLD): MonthEnd {
+export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly CardChargeRef[] | null = null, always: ReadonlySet<string> = new Set(), threshold: number = ACCRUAL_THRESHOLD, prepaidMarks: ReadonlySet<string> = new Set()): MonthEnd {
   const end = monthEnd(month);
   const facts = c.read.facts;
   const rows: AccrualRow[] = [];
@@ -282,9 +362,15 @@ export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly Ca
     const usage = usageOf(facts, svc, month, end);
     const mine = bySvc.get(svc.id) ?? [];
     const marked = always.has(svc.id);
+    const inMonth = mine.filter((x) => x.day >= month && x.day <= end);
+    if (prepaidMarks.has(svc.id)) {
+      // Its Brex charges in the month (the credits bought) keep their receipt links, for an admin.
+      const row = prepaidRow(p, facts, month, c.today, marked);
+      if (row) rows.push(cardCharges ? { ...row, cardCharges: inMonth } : row);
+      continue;
+    }
     if (p.cash) {
-      const inMonth = mine.filter((x) => x.day >= month && x.day <= end);
-      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, ...(cardCharges ? { cardCharges: inMonth } : {}), always: marked, aboveThreshold: true });
+      if (usage !== 0) rows.push({ id: svc.id, name: svc.name, basis: p.basis, usage, charged: usage, charges: [], accrue: 0, credit: 0, postsUntil: null, note: null, ambiguous: false, ...(cardCharges ? { cardCharges: inMonth } : {}), always: marked, aboveThreshold: true, prepaid: null });
       continue;
     }
     const matched = matchPayments(p, facts, c.today);
@@ -312,6 +398,7 @@ export function monthEndAccruals(c: Ctx, month: string, cardCharges: readonly Ca
       ambiguous: ambiguous != null,
       always: marked,
       aboveThreshold: !belowThreshold({ accrue, always: marked }, threshold),
+      prepaid: null,
     });
   }
   rows.sort((a, b) => b.accrue - a.accrue || b.credit - a.credit || b.usage - a.usage || a.name.localeCompare(b.name));

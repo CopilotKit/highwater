@@ -14,7 +14,7 @@ import { ME_NOW, ME_YAML, meConfig, PRIVATE_STRINGS, seedMonthEnd } from "./mont
 import { EDGE_YAML, edgeConfig, seedEdge } from "./month-end-edge-seed.ts";
 import { refuseUnlessTestDatabase } from "./helpers.ts";
 import { CARD_PLACEHOLDER, forViewer, type Export } from "../src/dashboard/export.ts";
-import { matchPayments, type Paid } from "../src/dashboard/v2/month-end.ts";
+import { ACCRUAL_THRESHOLD, belowThreshold, matchPayments, type Paid } from "../src/dashboard/v2/month-end.ts";
 import { csv } from "../src/dashboard/xlsx.ts";
 import type { FactRow, ServiceRow } from "../src/db.ts";
 import { app, fakeIssuer, signIn, type FakeIssuer } from "./web-helpers.ts";
@@ -183,6 +183,18 @@ describe("payment matching (matchPayments)", () => {
   });
 });
 
+describe("accrual threshold (belowThreshold)", () => {
+  it("T1: under $1,000 and above 0 is listed apart unless always accrue; 0, $1,000 and over stay counted", () => {
+    assert.equal(ACCRUAL_THRESHOLD, 1000);
+    assert.equal(belowThreshold({ accrue: 21.88, always: false }), true);
+    assert.equal(belowThreshold({ accrue: 999.99, always: false }), true);
+    assert.equal(belowThreshold({ accrue: 1000, always: false }), false, "at the threshold: counted");
+    assert.equal(belowThreshold({ accrue: 33830.06, always: false }), false);
+    assert.equal(belowThreshold({ accrue: 0, always: false }), false, "nothing to accrue (a cash row, a credit): stays in the table");
+    assert.equal(belowThreshold({ accrue: 21.88, always: true }), false, "always accrue: counted whatever its amount");
+  });
+});
+
 describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
   let issuer: FakeIssuer;
   let a: Awaited<ReturnType<typeof app>>;
@@ -196,7 +208,8 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     await migrate(db, MIGRATIONS);
     await seedMonthEnd(db, meConfig());
     issuer = await fakeIssuer();
-    a = await app(issuer, { dbUrl: URL_!, yaml: ME_YAML, authorizedUsers: [ADMIN, FINANCE], authorizedAdmins: [ADMIN], now: () => ME_NOW });
+    // With the review login (the same test database), so an admin's "Always accrue" switch exists.
+    a = await app(issuer, { dbUrl: URL_!, yaml: ME_YAML, authorizedUsers: [ADMIN, FINANCE], authorizedAdmins: [ADMIN], now: () => ME_NOW, reviewDbUrl: URL_! });
     for (const who of [ADMIN, FINANCE]) cookies[who] = await signIn(a, issuer, who);
   });
   after(async () => {
@@ -236,9 +249,14 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     // A card-paid service: its charges are its spend, nothing to accrue.
     const sa = rowOf(p.body, "saas");
     assert.deepEqual([sa.usage, sa.charged, sa.accrue, sa.basis], ["300.00", "300.00", "0.00", "card"]);
-    // The biggest accrual first; totals.
-    assert.ok(p.body.indexOf('data-service="github-actions"') < p.body.indexOf('data-service="depot"') && p.body.indexOf('data-service="depot"') < p.body.indexOf('data-service="saas"'), "sorted by the amount to accrue");
-    assert.match(p.body, /data-total-usage="39910.34"[^>]*data-total-charged="6058.40"[^>]*data-total-accrue="33851.94"/);
+    // The biggest accrual first; Depot's 21.88 is under the $1,000 threshold: listed apart, after the table, collapsed,
+    // with its own subtotal, and out of the total (which is over the rows counted).
+    assert.ok(p.body.indexOf('data-service="github-actions"') < p.body.indexOf('data-service="saas"') && p.body.indexOf('data-service="saas"') < p.body.indexOf('data-service="depot"'), "sorted by the amount to accrue; Depot below the table");
+    assert.match(p.body, /data-total-usage="35329.05"[^>]*data-total-charged="1498.99"[^>]*data-total-accrue="33830.06"/);
+    assert.match(p.body, /To accrue at Nov 30, 2026: \$33,830\.06/);
+    assert.match(p.body, /<details class="below" id="below-threshold"><summary>Below the \$1,000 accrual threshold: 1 service, \$21\.88 to accrue, not in the total<\/summary>[\s\S]*<tr data-service="depot"[\s\S]*data-below-accrue="21.88"/, "collapsed (no open attribute), with its subtotal");
+    assert.match(p.body, /Accruals under \$1,000 are listed below the table and left out of the total/);
+    assert.ok(!p.body.includes('class="aa"'), "no Always accrue switch for a non-admin");
     // GitHub's card is charged mid-month: its period mapping is flagged.
     assert.match(p.body, /<tr data-service="github-actions"[\s\S]*?class="note"[^>]*>[^<]*mid-month/);
     // The month picker and the table's header row stay pinned while the long table scrolls (html.ts .mepick, table.me thead th).
@@ -277,7 +295,47 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     const nums = gh.filter((c) => c.t === "n").map((c) => Number(c.v));
     assert.deepEqual(nums, [35029.05, 1198.99, 33830.06], "usage, charged so far, to accrue: numeric cells");
     const total = rows.find((r) => r[0]?.v === "Total");
-    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [39910.34, 6058.4, 33851.94, 0], "usage, charged, to accrue, prepaid / credits");
+    assert.deepEqual(total?.filter((c) => c.t === "n").map((c) => Number(c.v)), [35329.05, 1498.99, 33830.06, 0], "usage, charged, to accrue, prepaid / credits: over the rows above the threshold");
+    // Every row is kept, with whether it is above the threshold and whether it is marked always accrue.
+    const head = rows.find((r) => r[0]?.v === "Service")?.map((c) => c.v) ?? [];
+    const col = (label: string) => head.findIndex((v) => v.startsWith(label));
+    assert.ok(col("Above threshold ($1,000)") > 0 && col("Always accrue") > 0, `columns: ${head.join(" | ")}`);
+    const cells = (name: string) => rows.find((r) => r[0]?.v === name)?.map((c) => c.v) ?? [];
+    assert.deepEqual([cells("GitHub Actions")[col("Above threshold")], cells("GitHub Actions")[col("Always accrue")]], ["Yes", "No"]);
+    assert.deepEqual([cells("Depot")[col("Above threshold")], cells("Depot")[col("Always accrue")]], ["No", "No"], "Depot (21.88) is in the export, below the threshold");
+    assert.ok(cells("Example SaaS").length, "every row");
+  });
+
+  it("ME14: Always accrue: an admin's mark keeps a row under $1,000 in the table and the total, and it persists; a non-admin is refused", async () => {
+    const post = (who: string, body: unknown) =>
+      fetch(`${a.url}/api/month-end/always-accrue`, { method: "POST", redirect: "manual", headers: { cookie: cookies[who], origin: a.publicUrl, "content-type": "application/json" }, body: JSON.stringify(body) });
+    // A non-admin (finance) is refused like an unknown path, and nothing is stored.
+    const no = await post(FINANCE, { service: "depot", always: true });
+    assert.equal(no.status, 404);
+    assert.equal((await db.query("select count(*)::int as n from always_accrue")).rows[0].n, 0);
+    // Cross-site (wrong Origin) is refused even for an admin.
+    const cross = await fetch(`${a.url}/api/month-end/always-accrue`, { method: "POST", headers: { cookie: cookies[ADMIN], origin: "https://evil.example", "content-type": "application/json" }, body: JSON.stringify({ service: "depot", always: true }) });
+    assert.equal(cross.status, 403);
+    const admin = await page(ADMIN, "/month-end");
+    assert.match(admin.body, /<button type="button" class="aa" data-always-service="depot" data-always="0"/, "the admin's switch");
+    const yes = await post(ADMIN, { service: "depot", always: true });
+    assert.equal(yes.status, 200);
+    try {
+      const p = await page(FINANCE, "/month-end");
+      assert.equal(rowOf(p.body, "depot").always, "1");
+      assert.match(p.body, /data-total-accrue="33851.94"/, "Depot's 21.88 counts in the total again");
+      assert.ok(!p.body.includes('id="below-threshold"'), "nothing left below the threshold");
+      const book = readXlsx((await get(FINANCE, "/export/month-end")).bytes);
+      const rows = book.sheets[0];
+      const head = rows.find((r) => r[0]?.v === "Service")?.map((c) => c.v) ?? [];
+      const dp = rows.find((r) => r[0]?.v === "Depot")?.map((c) => c.v) ?? [];
+      assert.deepEqual([dp[head.findIndex((v) => v.startsWith("Above threshold"))], dp[head.findIndex((v) => v === "Always accrue")]], ["Yes", "Yes"]);
+      assert.deepEqual((await db.query("select service_id, set_by from always_accrue")).rows, [{ service_id: "depot", set_by: ADMIN }]);
+    } finally {
+      assert.equal((await post(ADMIN, { service: "depot", always: false })).status, 200);
+    }
+    assert.match((await page(FINANCE, "/month-end")).body, /data-total-accrue="33830.06"/, "cleared: back below the threshold");
+    assert.equal((await post(ADMIN, { service: "no-such", always: true })).status, 404);
   });
 
   it("ME9: a method other than GET or HEAD is refused with 405, never cached", async () => {
@@ -442,12 +500,14 @@ describe("month-end edge cases over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL no
     const an = rowOf(p.body, "annual");
     assert.deepEqual([an.usage, an.charged, an.accrue, an.credit], ["1000.00", "12000.00", "0.00", "11000.00"]);
     assert.match(noteOf(p.body, "annual"), /Prepaid or overpaid/);
-    // To accrue is Late Co's 1,000.00, Retry Co's 100.00 and Slow Co's 100.00: the 11,000.00 credit does not wipe it out.
-    assert.match(p.body, /data-total-accrue="1200\.00" data-total-credit="11000\.00"/);
-    assert.match(p.body, /To accrue at Nov 30, 2026: \$1,200\.00/);
+    // To accrue is Late Co's 1,000.00 (Retry Co's and Slow Co's 100.00 each are under the $1,000 threshold, listed
+    // apart): the 11,000.00 credit does not wipe it out, and the threshold does not touch the credit.
+    assert.match(p.body, /data-total-accrue="1000\.00" data-total-credit="11000\.00"/);
+    assert.match(p.body, /To accrue at Nov 30, 2026: \$1,000\.00/);
+    assert.match(p.body, /data-below-accrue="200\.00"/);
     const book = readXlsx((await get(FINANCE, "/export/month-end?close=2026-11")).bytes);
     const total = book.sheets[0].find((r) => r[0]?.v === "Total") ?? [];
-    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2250, 12050, 1200, 11000], "usage, charged, to accrue, prepaid / credits (Card fees adds 50.00 of card charges)");
+    assert.deepEqual(total.filter((c) => c.t === "n").map((c) => Number(c.v)), [2050, 12050, 1000, 11000], "usage, charged, to accrue, prepaid / credits, over the rows counted (Card fees adds 50.00 of card charges)");
   });
 
   it("E8: charges settle dollars, oldest unpaid balance first: a retry finishes October's bill, not November's", async () => {

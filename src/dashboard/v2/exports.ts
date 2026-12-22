@@ -34,6 +34,9 @@ const changePct = (now: number, before: number, gap: string | null): number | nu
 
 const ACCRUED_TABLES = "Accrued: spend on the day it happened, net of discounts, as the page's tables count it";
 
+/** "$1,000": the threshold in words. */
+const usdWhole = (n: number) => `$${n.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+
 const BASIS_TEXT: Record<AccrualBasis, string> = { provider: "Provider-reported", estimate: "Estimate (true up to the invoice)", card: "Card charges (cash)", invoice: "Invoices (cash)" };
 
 /**
@@ -51,19 +54,24 @@ export function monthEndExport(me: MonthEnd, now: Date, timeZone: string, base =
     { key: "usage", label: `Usage in ${month}`, money: true },
     { key: "charged", label: `Charged so far (as of ${fmtDay(me.asOf)}, ${me.asOf.slice(0, 4)})`, money: true },
     { key: "accrue", label: "To accrue", money: true },
+    { key: "above", label: `Above threshold (${usdWhole(me.threshold)})` },
+    { key: "always", label: "Always accrue" },
     { key: "credit", label: "Prepaid / credits (not netted)", money: true },
     { key: "charges", label: "Charges that pay it (posted day and amount)" },
     { key: "until", label: "Charges for it can post until" },
     { key: "note", label: "Note" },
     { key: "receipts", label: "Brex receipts (open signed in as an admin)", admin: true },
   ];
-  const rows: ExportRow[] = me.rows.map((r) => ({
+  // Every row: those counted in the total first, then those under the threshold (listed apart on the page).
+  const rows: ExportRow[] = [...me.rows, ...me.below].map((r) => ({
     receipts: receipts(r),
     name: r.name,
     basis: BASIS_TEXT[r.basis],
     usage: r.usage,
     charged: r.charged,
     accrue: r.accrue,
+    above: r.aboveThreshold ? "Yes" : "No",
+    always: r.always ? "Yes" : "No",
     credit: r.credit || null,
     charges: r.basis === "card" || r.basis === "invoice" ? "its charges are its spend" : r.charges.map((c) => `${fmtDay(c.day)} ${c.amount.toFixed(2)}${c.of != null ? ` (part of ${c.of.toFixed(2)})` : ""}`).join("; ") || "none yet",
     until: r.postsUntil ? `${fmtDay(r.postsUntil)}, ${r.postsUntil.slice(0, 4)}` : "",
@@ -78,7 +86,10 @@ export function monthEndExport(me: MonthEnd, now: Date, timeZone: string, base =
         name: "Unbilled accruals",
         title: "Unbilled accruals",
         mode: `Accrued usage against the charges that pay it, posted through ${fmtDay(me.asOf)}, ${me.asOf.slice(0, 4)} (each charge settles the oldest unpaid month first)`,
-        notes: ["Basis: an estimate is priced by highwater from the vendor's usage: true it up to the vendor's invoice."],
+        notes: [
+          "Basis: an estimate is priced by highwater from the vendor's usage: true it up to the vendor's invoice.",
+          `Accruals under ${usdWhole(me.threshold)} (Above threshold: No) are left out of the total, unless marked Always accrue: ${me.below.length} ${me.below.length === 1 ? "service" : "services"}, ${me.belowTotals.accrue.toFixed(2)} to accrue.`,
+        ],
         columns,
         rows,
         total: { name: "Total", basis: "", usage: me.totals.usage, charged: me.totals.charged, accrue: me.totals.accrue, credit: me.totals.credit },

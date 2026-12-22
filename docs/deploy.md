@@ -71,6 +71,8 @@ Use one login per role, so each service can do only what it needs:
   grant select, update (disposition, reason, detail) on held_charge to highwater_review;
   -- The finance reviewers' digest buttons (outputs.personal_review): "Looks fine" and "Follow up".
   grant select, insert, update on flag_review to highwater_review;
+  -- The month-end page's "Always accrue" switch (admins only).
+  grant select, insert, update, delete on always_accrue to highwater_review;
   ```
 
 ## Finance reviewers' digest of personal-looking charges

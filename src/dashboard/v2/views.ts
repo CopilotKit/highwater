@@ -830,7 +830,7 @@ const BASIS_TAG: Record<AccrualBasis, { cls: string; word: string; hover: string
 export function monthEndView(me: MonthEnd, k: ViewClock): Html {
   const month = monthYear(me.month);
   const picker = me.closed.length
-    ? html`<p class="sub">Month-end: ${me.closed.slice(0, 13).map((m, i) => html`${i ? " · " : ""}${m === me.month ? html`<b aria-current="true">${monthYear(m)}</b>` : html`<a href="/month-end?close=${monthParam(m)}">${monthYear(m)}</a>`}`)}</p>`
+    ? html`<p class="sub mepick">Month-end: ${me.closed.slice(0, 13).map((m, i) => html`${i ? " · " : ""}${m === me.month ? html`<b aria-current="true">${monthYear(m)}</b>` : html`<a href="/month-end?close=${monthParam(m)}">${monthYear(m)}</a>`}`)}</p>`
     : "";
   const rows = me.rows.map((r) => {
     const tag = BASIS_TAG[r.basis];
@@ -840,7 +840,7 @@ export function monthEndView(me: MonthEnd, k: ViewClock): Html {
   });
   const t = me.totals;
   const table = me.rows.length
-    ? html`<div class="scroll"><table class="me"><tr><th>Service</th><th>Basis</th><th class="n">Usage in ${monthName(me.month)}</th><th class="n">Charged so far</th><th>Charges that pay it</th><th class="n">To accrue</th><th class="n" title="Charged more than the month's usage: a prepayment, an overpayment or a double charge. Never netted against To accrue.">Prepaid / credits</th></tr>${rows}<tr class="tot" data-total-usage="${t.usage.toFixed(2)}" data-total-charged="${t.charged.toFixed(2)}" data-total-accrue="${t.accrue.toFixed(2)}" data-total-credit="${t.credit.toFixed(2)}"><td class="k"><b>Total</b></td><td></td><td class="n"><b>${usd(t.usage)}</b></td><td class="n"><b>${usd(t.charged)}</b></td><td></td><td class="n"><b>${usd(t.accrue)}</b></td><td class="n"><b>${usd(t.credit)}</b></td></tr></table></div>`
+    ? html`<div class="scroll"><table class="me"><thead><tr><th>Service</th><th>Basis</th><th class="n">Usage in ${monthName(me.month)}</th><th class="n">Charged so far</th><th>Charges that pay it</th><th class="n">To accrue</th><th class="n" title="Charged more than the month's usage: a prepayment, an overpayment or a double charge. Never netted against To accrue.">Prepaid / credits</th></tr></thead><tbody>${rows}<tr class="tot" data-total-usage="${t.usage.toFixed(2)}" data-total-charged="${t.charged.toFixed(2)}" data-total-accrue="${t.accrue.toFixed(2)}" data-total-credit="${t.credit.toFixed(2)}"><td class="k"><b>Total</b></td><td></td><td class="n"><b>${usd(t.usage)}</b></td><td class="n"><b>${usd(t.charged)}</b></td><td></td><td class="n"><b>${usd(t.accrue)}</b></td><td class="n"><b>${usd(t.credit)}</b></td></tr></tbody></table></div>`
     : html`<p class="empty">No usage or charges for ${month}.</p>`;
   return html`<h1>Unbilled accruals, ${month}</h1>
 <p class="sub">For month-end close: each service's usage in ${month} (accrued, the day it happened), minus the card charges and invoices that pay it, ${html`<b>as of ${dayYear(me.asOf)}</b>`}, including those charged after ${dayYear(me.end)}. What is left is the amount to accrue; a month charged more than its usage is a credit, shown apart and never netted. Each charge settles the oldest unpaid balance first, by dollars, up to three months back (a monthly bill in arrears). An estimated month is settled by the charge that pays it. Biggest first.</p>

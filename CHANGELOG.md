@@ -2,6 +2,12 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.11.15 (2026-12-21)
+
+- **Month-end: a $1,000 accrual threshold.** A service whose amount to accrue for the month is above $0 and under $1,000 is left out of the "To accrue at …" total. It is listed in a collapsed section under the table, "Below the $1,000 accrual threshold", with its own subtotal. Nothing is deleted. A row with nothing to accrue (card-paid, or a credit) stays in the table, and Prepaid / credits is unchanged. The threshold is one constant (`ACCRUAL_THRESHOLD`, `src/dashboard/v2/month-end.ts`).
+- **Month-end: "Always accrue", set by admins.** An admin can mark a service with the per-row "Always accrue" switch, and a marked service stays in the table and the total whatever its amount. The mark is stored in the database (migration 014, table `always_accrue`: service, set by, set at), not in the config, so admins change it themselves. The switch posts to `POST /api/month-end/always-accrue`, admins only, and is refused like the charge review: a wrong origin, a cross-site request or a body that is not JSON. It writes through the review login: migration 014 grants `highwater_review` the table where that login exists (`docs/deploy.md`). Without the review login, there is no switch.
+- **Month-end export: every row, with two new columns.** "Above threshold ($1,000)" and "Always accrue" (Yes/No), with a note that gives the count and the subtotal below the threshold.
+
 ## 0.11.14 (2026-12-21)
 
 - **Month-end: the month picker and the column headers stay in view.** When you scroll the accruals table, the "Month-end: November 2026 · October 2026 · …" row and the table's header row (Service, Basis, Usage, Charged so far, Charges that pay it, To accrue, Prepaid / credits) stay pinned under the top bar. On a screen narrower than 1024px, the table still scrolls sideways inside its card, and only the month picker stays pinned.

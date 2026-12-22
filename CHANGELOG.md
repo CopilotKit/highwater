@@ -2,6 +2,11 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.11.16 (2026-12-21)
+
+- **Month-end: prepaid credits, bought, used and balance.** An admin can mark a service "Prepaid" with a per-row switch under Prepaid / credits. Its card charges and invoices then count as credit purchases, not as the month's spend or accrual. The cell shows the credits bought in the month, the credits used in the month and the balance carried forward (all purchases minus all used, from the first month highwater reads). "Used" is only the vendor's own usage dollars. A vendor that reports none (a card-paid service, or one highwater prices itself) shows "used: not reported by vendor" and a balance of purchases only, never an estimate. The mark is stored in the database (migration 015, table `prepaid_credits`: service, set by, set at), not in the config. The switch posts to `POST /api/month-end/prepaid`, admins only, and is refused like "Always accrue". Migration 015 grants the table to `highwater_review` and `highwater_ro` where they exist (`docs/deploy.md`).
+- **Month-end export: prepaid columns.** "Prepaid credits", "Credits bought", "Credits used (vendor-reported)" and "Credit balance", with every row kept.
+
 ## 0.11.15 (2026-12-21)
 
 - **Month-end: a $1,000 accrual threshold.** A service whose amount to accrue for the month is above $0 and under $1,000 is left out of the "To accrue at …" total. It is listed in a collapsed section under the table, "Below the $1,000 accrual threshold", with its own subtotal. Nothing is deleted. A row with nothing to accrue (card-paid, or a credit) stays in the table, and Prepaid / credits is unchanged. The threshold is one constant (`ACCRUAL_THRESHOLD`, `src/dashboard/v2/month-end.ts`).

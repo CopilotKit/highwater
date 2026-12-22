@@ -501,6 +501,18 @@ h1 { font-size:22px; margin:0 0 2px; letter-spacing:-.01em; } h2 { font-size:15p
 .ctl { position:sticky; top:var(--toph,53px); z-index:4; background:var(--plane); margin:6px -24px 10px; padding:0 24px; }
 .ctl .filters { margin:0; padding:8px 0; }
 .ctl.stuck { background:var(--plane); box-shadow:0 1px 0 var(--border), 0 8px 14px -12px var(--stuck-shadow); }
+/*
+ * Month-end: the month picker stays under the top bar (one line, scrolling sideways on a narrow screen, so its height is
+ * fixed at --mepickh), and the accruals table's header row stays under the picker. A sticky header needs no scrolling
+ * box around it, so on a wide screen the card and its .scroll stop being ones; a narrow screen keeps the table
+ * scrolling sideways inside its card, with the picker pinned but the header not.
+ */
+:root { --mepickh:32px; }
+.mepick { position:sticky; top:var(--toph,53px); z-index:4; background:var(--plane); height:var(--mepickh); line-height:20px; margin:0 -24px 12px; padding:6px 24px; white-space:nowrap; overflow-x:auto; }
+@media (min-width:1024px) {
+  #accruals, #accruals .scroll { overflow:visible; }
+  table.me thead th { position:sticky; top:calc(var(--toph,53px) + var(--mepickh)); z-index:3; background:var(--surface); border-bottom:0; box-shadow:inset 0 -1px 0 var(--grid); }
+}
 main[aria-busy="true"] > :not(.ctl) { opacity:.45; transition:opacity .15s; }
 main[aria-busy="true"] .ctl::after { content:""; position:absolute; left:24px; right:24px; bottom:0; height:2px; background:linear-gradient(90deg,transparent,var(--s1),transparent); background-size:40% 100%; background-repeat:no-repeat; animation:hwload 0.9s linear infinite; }
 @keyframes hwload { from { background-position:-40% 0; } to { background-position:140% 0; } }

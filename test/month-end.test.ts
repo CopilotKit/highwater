@@ -241,6 +241,11 @@ describe("month-end over HTTP", { skip: !URL_ ? "TEST_DATABASE_URL not set" : fa
     assert.match(p.body, /data-total-usage="39910.34"[^>]*data-total-charged="6058.40"[^>]*data-total-accrue="33851.94"/);
     // GitHub's card is charged mid-month: its period mapping is flagged.
     assert.match(p.body, /<tr data-service="github-actions"[\s\S]*?class="note"[^>]*>[^<]*mid-month/);
+    // The month picker and the table's header row stay pinned while the long table scrolls (html.ts .mepick, table.me thead th).
+    assert.match(p.body, /<p class="sub mepick">Month-end: /, "the month picker is the pinned row");
+    assert.match(p.body, /<table class="me"><thead><tr><th>Service<\/th>[\s\S]*?<\/tr><\/thead><tbody><tr data-service=/, "the header row is a thead, apart from the rows");
+    assert.match(p.body, /\.mepick \{ position:sticky; top:var\(--toph,53px\);/, "the picker sticks under the top bar");
+    assert.match(p.body, /table\.me thead th \{ position:sticky; top:calc\(var\(--toph,53px\) \+ var\(--mepickh\)\);/, "the header sticks under the picker");
   });
 
   it("ME2: the month-end page and a past month by ?close=", async () => {

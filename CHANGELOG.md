@@ -2,6 +2,11 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.11.14 (2026-12-21)
+
+- **Month-end: the month picker and the column headers stay in view.** When you scroll the accruals table, the "Month-end: November 2026 · October 2026 · …" row and the table's header row (Service, Basis, Usage, Charged so far, Charges that pay it, To accrue, Prepaid / credits) stay pinned under the top bar. On a screen narrower than 1024px, the table still scrolls sideways inside its card, and only the month picker stays pinned.
+- **A chart test no longer depends on the time of day.** The cash and accrued chart test (G2) compares each daily row with its local day, rounded as shown. Before, it failed in the evening Pacific, when the UTC date is already the next day.
+
 ## 0.11.13 (2026-12-21)
 
 - **The reviewers' private digest reaches them.** Slack answers `conversations.open` with only the channel id unless `return_im` is asked for, so the one-to-one check refused every real DM and no digest went out. highwater now asks for it.

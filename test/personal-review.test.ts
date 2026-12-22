@@ -33,6 +33,8 @@ const REVIEWER_ID = "U00000001";
 const OTHER_ID = "U00000002";
 const DM = "D00000001";
 const SECRET = "placeholder-signing-secret-0123456789";
+/** A synthetic Brex expense link (the Expenses API's dashboard_url). */
+const BREX_URL = "https://dashboard.brex.com/expenses/expense_synthetic01";
 
 const item = (over: Partial<FlagItem> = {}): FlagItem => ({ id: "t-cvs", day: "2026-12-20", merchant: MERCHANT, amount: 4.19, card: LAST4, cardLast4: LAST4, cardholder: HOLDER, detail: "drugstore (MCC 5912)", isNew: true, ...over });
 
@@ -55,6 +57,15 @@ describe("the reviewers' digest and the drafted follow-up", () => {
     assert.ok(blocks.includes('"text":"Looks fine"') && blocks.includes('"text":"Follow up"'), blocks);
     // The notification preview (text) names no one.
     for (const s of [MERCHANT, HOLDER, LAST4]) assert.ok(!m.text.includes(s), m.text);
+  });
+
+  it("M4: a charge with its Brex expense link has an 'Open in Brex' link to that exact expense; one without has none", () => {
+    const brexUrl = "https://dashboard.brex.com/expenses/expense_synthetic01";
+    const blocks = JSON.stringify(flagDigestMessages([item({ brexUrl })], null)[0].blocks);
+    assert.ok(blocks.includes(`<${brexUrl}|Open in Brex>`), blocks);
+    assert.ok(!JSON.stringify(flagDigestMessages([item()], null)[0].blocks).includes("Open in Brex"));
+    // A link that is not an https Brex link is never shown.
+    assert.doesNotMatch(JSON.stringify(flagDigestMessages([item({ brexUrl: "https://evil.example.com/x" })], null)[0].blocks), /evil|Open in Brex/);
   });
 
   it("M2: a long day splits into messages under Slack's 50-block limit", () => {
@@ -145,6 +156,13 @@ web: { public_url: "https://spend.example.com" }
     const ok = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
     if (u.pathname === "/v2/cards") return ok({ items: [{ id: "card-ada", card_name: "", last_four: LAST4, status: "ACTIVE", owner: { type: "USER", user_id: "cuuser_a" } }], next_cursor: null });
     if (u.pathname === "/v2/users") return ok({ items: [{ id: "cuuser_a", first_name: "Ada", last_name: "Lovelace" }], next_cursor: null });
+    // The flag digest's lookup (payment posted that day): t-cvs's expense, same card and amount, with its dashboard link.
+    if (u.pathname === "/v1/expenses" && u.searchParams.get("payment_posted_at_start")) {
+      const day = u.searchParams.get("payment_posted_at_start")!.slice(0, 10);
+      const cvs = txs.find((t) => t.id === "t-cvs")!;
+      const items = cvs.posted_at_date === day ? [{ id: "expense_synthetic01", updated_at: "2026-12-20T00:00:00Z", dashboard_url: BREX_URL, purchased_amount: cvs.amount, merchant: { raw_descriptor: MERCHANT }, payment: { paymentInstrument: { type: "CARD", id: "card-ada" } } }] : [];
+      return ok({ items, next_cursor: null });
+    }
     if (u.pathname === "/v1/expenses") return ok({ items: [], next_cursor: null });
     if (u.pathname === "/v2/transactions/card/primary") return ok({ items: txs, next_cursor: null });
     return { ok: false, status: 404, json: async () => ({}) };
@@ -183,6 +201,10 @@ web: { public_url: "https://spend.example.com" }
     const blocks = JSON.stringify(dms[0].blocks);
     for (const s of [MERCHANT, "CORNER BARBER", HOLDER, `••${LAST4}`]) assert.ok(blocks.includes(s), s);
     assert.ok(!blocks.includes("EXAMPLE HOSTING"), "a charge counted toward a service is not flagged");
+    // The charge Brex has an expense for links to it in Brex; the one it has none for gets no Brex link.
+    assert.ok(blocks.includes(`<${BREX_URL}|Open in Brex>`), blocks);
+    assert.equal(blocks.split("Open in Brex").length - 1, 1, blocks);
+    assert.equal(JSON.stringify(logs).split(BREX_URL).length, 1, "the log has the Brex link");
     const hooks = slack.calls.filter((c) => new URL(c.url).hostname === "hooks.slack.com");
     for (const c of hooks) for (const s of [HOLDER, "Ada", LAST4, MERCHANT, "CORNER BARBER"]) assert.ok(!c.body.includes(s), `a channel got ${s}`);
     const logged = JSON.stringify(logs);

@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.11.17 (2026-12-22)
+
+- **Reviewers' digest: Open in Brex.** Each Brex charge in the finance reviewers' DM of personal-looking charges now has an **Open in Brex** link to that charge's expense in the Brex dashboard, to paste to the cardholder and to add a memo or category in Brex later. The link is the Expenses API's `dashboard_url` of the expense matched to the stored transaction (same posted day, card and amount, as for receipts), read when the digest is sent with the Brex token's `expenses.card.readonly`. A charge Brex has no single expense for gets no link, and a failed read sends the digest without links (`flag_digest_brex_links`, counts only). The link goes to the reviewers' DMs only, never to a channel or the log.
+
 ## 0.11.16 (2026-12-21)
 
 - **Month-end: prepaid credits, bought, used and balance.** An admin can mark a service "Prepaid" with a per-row switch under Prepaid / credits. Its card charges and invoices then count as credit purchases, not as the month's spend or accrual. The cell shows the credits bought in the month, the credits used in the month and the balance carried forward (all purchases minus all used, from the first month highwater reads). "Used" is only the vendor's own usage dollars. A vendor that reports none (a card-paid service, or one highwater prices itself) shows "used: not reported by vendor" and a balance of purchases only, never an estimate. The mark is stored in the database (migration 015, table `prepaid_credits`: service, set by, set at), not in the config. The switch posts to `POST /api/month-end/prepaid`, admins only, and is refused like "Always accrue". Migration 015 grants the table to `highwater_review` and `highwater_ro` where they exist (`docs/deploy.md`).

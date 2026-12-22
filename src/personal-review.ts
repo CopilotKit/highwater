@@ -1,11 +1,13 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { SpendConfig } from "./config/index.ts";
+import { connectorSecrets, type SpendConfig } from "./config/index.ts";
+import { BREX_KINDS, isBrexDashboardUrl, transactionDashboardUrls, type BrexTransaction } from "./connectors/brex/index.ts";
 import { PERSONAL_REASON } from "./connectors/spend-source/classify.ts";
 import { configuredReviewIdsOf } from "./connectors/spend-source/index.ts";
 import { getMarker, putMarker, type Db, type PersonalCharge } from "./db.ts";
 import { errorDetail, safeError } from "./errors.ts";
 import { fetchWithRetry } from "./http.ts";
+import { rawRecord } from "./raw-store.ts";
 import { SlackApi } from "./outputs/slack-api.ts";
 import { slackEscape as esc } from "./outputs/sinks.ts";
 import { addDays, fmtDay, localParts, reachedLocal } from "./time.ts";
@@ -16,8 +18,8 @@ import type { FetchLike, LogFn } from "./types.ts";
  *
  * Each morning (outputs.digest.time, the first collect at or after it) the collector sends each reviewer a Slack DM
  * from the bot: the personal-looking charges posted in the last FLAG_WINDOW_DAYS that no reviewer has decided on,
- * each with its merchant, amount, day, cardholder, card, why it was flagged and a link to the dashboard, and two
- * buttons. It goes only on a day with a charge no digest listed before (flag_digest_item); a day without one sends
+ * each with its merchant, amount, day, cardholder, card, why it was flagged, a link to the dashboard and, for a Brex
+ * charge Brex has an expense for, a link to that expense in Brex (brexLinks), and two buttons. It goes only on a day with a charge no digest listed before (flag_digest_item); a day without one sends
  * nothing (`flag_digest_none`). Charges listed before and still undecided come again with the new ones.
  *
  * The buttons post to POST /slack/actions on the web (slackActionsEndpoint), signed with the app's signing secret.
@@ -46,9 +48,14 @@ const MAX_BODY = 64 * 1024;
 /** A card vendor's transaction id, as dashboard/review.ts takes it. */
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
-/** A personal-looking charge in the reviewers' digest: `isNew` when no digest listed it before. */
+/**
+ * A personal-looking charge in the reviewers' digest: `isNew` when no digest listed it before; `connector` the card
+ * source that holds it; `brexUrl` its page in the Brex dashboard, when Brex has one for it (brexLinks).
+ */
 export interface FlagItem extends PersonalCharge {
   isNew: boolean;
+  connector?: string;
+  brexUrl?: string | null;
 }
 
 const money = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -86,10 +93,12 @@ export function flagDigestMessages(items: FlagItem[], dashboard: string | null):
     const blocks: Block[] = [{ type: "section", text: { type: "mrkdwn", text: head } }];
     for (const c of part) {
       const link = dashboard ? ` · <${dashboard}/personal?month=${c.day.slice(0, 7)}|View on the dashboard>` : "";
+      // Its page in Brex, to paste to the cardholder and to add a memo or category there later.
+      const inBrex = isBrexDashboardUrl(c.brexUrl) && !/[<>|\s]/.test(c.brexUrl) ? ` · <${c.brexUrl}|Open in Brex>` : "";
       const lines = [
         `*${esc(c.merchant)}*  ${money(c.amount)} on ${fmtDay(c.day)}${c.isNew ? "" : "  _(still open)_"}`,
         `${esc(c.cardholder ?? "Cardholder unknown")} · card ${esc(cardText(c))}`,
-        `Why flagged: ${esc(c.detail ?? "personal-looking")}${link}`,
+        `Why flagged: ${esc(c.detail ?? "personal-looking")}${link}${inBrex}`,
       ];
       blocks.push({ type: "section", text: { type: "mrkdwn", text: lines.join("\n") } });
       blocks.push({
@@ -112,8 +121,8 @@ export function flagDigestMessages(items: FlagItem[], dashboard: string | null):
  * reviewed_charges name it: they win). Refunds are left out.
  */
 export async function loadFlagItems(db: Db, fromDay: string, toDay: string, configured: string[]): Promise<FlagItem[]> {
-  const r = await db.query<{ id: string; day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null; detail: string | null; is_new: boolean }>(
-    `select h.external_id as id, to_char(h.day, 'YYYY-MM-DD') as day, h.merchant, h.amount, h.card, h.card_last4, h.cardholder, h.detail,
+  const r = await db.query<{ id: string; connector: string; day: string; merchant: string; amount: string; card: string | null; card_last4: string | null; cardholder: string | null; detail: string | null; is_new: boolean }>(
+    `select h.external_id as id, h.connector, to_char(h.day, 'YYYY-MM-DD') as day, h.merchant, h.amount, h.card, h.card_last4, h.cardholder, h.detail,
        not exists (select 1 from flag_digest_item s where s.id = h.external_id) as is_new
      from held_charge h
      where h.disposition = 'excluded' and h.reason = $1 and h.day between $2 and $3 and h.amount > 0
@@ -122,7 +131,7 @@ export async function loadFlagItems(db: Db, fromDay: string, toDay: string, conf
      order by h.day, h.merchant, h.external_id`,
     [PERSONAL_REASON, fromDay, toDay, configured],
   );
-  return r.rows.map((x) => ({ id: x.id, day: x.day, merchant: x.merchant, amount: Number(x.amount), card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, detail: x.detail, isNew: x.is_new }));
+  return r.rows.map((x) => ({ id: x.id, connector: x.connector, day: x.day, merchant: x.merchant, amount: Number(x.amount), card: x.card, cardLast4: x.card_last4, cardholder: x.cardholder, detail: x.detail, isNew: x.is_new }));
 }
 
 /**
@@ -148,6 +157,37 @@ export interface FlagDigestOptions {
   log: LogFn;
   sleep?: (ms: number) => Promise<void>;
   dashboard: string | null;
+}
+
+/**
+ * Sets each Brex charge's `brexUrl`: its expense's page in the Brex dashboard (brex transactionDashboardUrls), found from
+ * the stored transaction (raw store) with that connector's token. Best effort: a source without a token, or a read that
+ * fails, leaves its charges without a link and the digest goes as before. Logged as `flag_digest_brex_links` with counts
+ * (and Brex's error for a failed read), never a link, a name or a merchant.
+ */
+async function brexLinks(o: FlagDigestOptions, items: FlagItem[]): Promise<void> {
+  const t0 = Date.now();
+  for (const k of o.config.connectors.filter((x) => x.type === "brex")) {
+    const mine = items.filter((i) => i.connector === k.id);
+    if (!mine.length) continue;
+    const token = connectorSecrets(k, o.env).token_env;
+    if (!token) {
+      o.log({ event: "flag_digest_brex_links", connector: k.id, items: mine.length, linked: 0, reason: `no Brex token (${k.auth.token_env ?? "token_env"})` });
+      continue;
+    }
+    try {
+      const txs: BrexTransaction[] = [];
+      for (const i of mine) {
+        const t = (await rawRecord(o.db, k.id, BREX_KINDS.transaction, i.id))?.payload as BrexTransaction | undefined;
+        if (t?.id === i.id) txs.push(t);
+      }
+      const urls = await transactionDashboardUrls(token, txs, o.fetchImpl, o.log);
+      for (const i of mine) i.brexUrl = urls.get(i.id) ?? null;
+      o.log({ event: "flag_digest_brex_links", connector: k.id, items: mine.length, stored: txs.length, linked: urls.size, ms: Date.now() - t0 });
+    } catch (e) {
+      o.log({ event: "flag_digest_brex_links", connector: k.id, items: mine.length, linked: 0, error: safeError(e), ms: Date.now() - t0 });
+    }
+  }
 }
 
 /**
@@ -182,6 +222,7 @@ export async function sendFlagDigest(o: FlagDigestOptions): Promise<{ failed: bo
     return { failed: true };
   }
   const api = new SlackApi(token, o.fetchImpl, log, o.sleep);
+  await brexLinks(o, items);
   const messages = flagDigestMessages(items, o.dashboard);
   let failed = 0;
   let reached = 0;

@@ -7,7 +7,7 @@ create table mcp_client (
   client_id text primary key,
   name text not null check (length(name) <= 64),  -- given by the client; shown escaped, as unverified
   redirect_uris text[] not null,
-  grant_types text[] not null default '{authorization_code,refresh_token}',  -- as registered; /oauth/token and /oauth/device_authorization refuse any other
+  grant_types text[] not null default '{authorization_code,refresh_token}',  -- as registered; /oauth/token and /oauth/device_authorization refuse any other, except refresh_token, which every grant's client may use
   registered_ip_hash text,
   created_at timestamptz not null,
   last_used_at timestamptz              -- set at token issue and refresh
@@ -69,8 +69,9 @@ create index mcp_token_grant on mcp_token (grant_id);
 
 create table mcp_audit (
   id bigserial primary key,
-  -- One tools/call (or 429): the app's uuid, shared by its first row and the follow-up row (delivered false) written when
-  -- the answer's release fails after the first row; the app always sets it (the default only covers hand-written rows).
+  -- One tools/call (or per-grant 429; the per-address and global 429s write no row): the app's uuid, shared by its
+  -- first row and the follow-up row (delivered false) written when the answer's release fails after the first row;
+  -- the app always sets it (the default only covers hand-written rows).
   call_id uuid not null default gen_random_uuid(),
   at timestamptz not null,
   grant_id bigint,

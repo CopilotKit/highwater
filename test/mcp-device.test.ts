@@ -206,8 +206,11 @@ describe("MCP device grant (real Postgres, real gate)", { skip: !DB ? "TEST_DATA
     const bHtml = await b.text();
     assert.equal(b.status, 400, bHtml);
     assert.match(bHtml, /no longer pending/);
+    // A's update commits first, but the two requests run on separate connections, so their log lines can land in either
+    // order. Which one won is checked on the row itself.
     const outcomes = t.base.logs.filter((l) => l.event === "mcp_consent").map((l) => l.outcome);
-    assert.deepEqual(outcomes, ["approved", "stale"]);
+    assert.deepEqual([...outcomes].sort(), ["approved", "stale"]);
+    assert.equal(await deviceState(t, d.userCode), "approved");
     const ok = await d.poll();
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
   });

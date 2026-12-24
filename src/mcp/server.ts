@@ -204,9 +204,12 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
     const got = audited ? e : asInternal(e);
     log({ event: "mcp_call", tool: got.tool, outcome: got.outcome, ...(got.code ? { code: got.code } : {}), rows: got.rows, admin: got.admin, ran: got.ran, delivered: got.delivered !== false, ms: Math.round(got.ms), grant_id: p.grantId, client_id: p.clientId, ...emailForLog(p.person), args: got.argNames, call_id: callId });
     if (got.ran && (p.admin || p.operate)) log({ event: "mcp_admin_call", tool: got.tool, grant_id: p.grantId, admin: p.admin, operate: p.operate, ...emailForLog(p.person) });
+    // A connection already destroyed (the client left while the row was written) can never carry the answer. Node 22
+    // still marks a write to it as finished (writableFinished true), so the release cannot be judged after the write.
+    const gone = res.destroyed;
     const wrote = (audited ? send : fixed)();
     if (!audited || !track) return;
-    const stage = wrote ?? (await released(res));
+    const stage = wrote ?? (gone ? "closed" : await released(res));
     if (!stage) return;
     const f = asInternal(got);
     log({ event: "mcp_undelivered", tool: f.tool, outcome: f.outcome, code: f.code, ran: f.ran, delivered: false, stage, grant_id: p.grantId, client_id: p.clientId, call_id: callId });

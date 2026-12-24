@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.12.1 (2026-12-24)
+
+- **An agent skill for the MCP server.** `skills/highwater/SKILL.md` tells Claude Code, Codex and other agents how to connect to any highwater MCP server (URL from the person or `HIGHWATER_MCP_URL`), which tool answers what, which scope each needs, how to read the dollars, and what each error and rate limit means. Claude Code installs it with `/plugin marketplace add CopilotKit/highwater`, then `/plugin install highwater@highwater`. No runtime change.
+
 ## 0.12.0 (2026-12-24)
 
 - **An MCP server for bots.** With `web.mcp.enabled: true`, the web service serves `/mcp` and its own OAuth server, so a bot can read spend for a signed-in, authorized person and only with that person's access. It needs `web.auth` and is off in local mode. 13 tools read spend, forecasts, budgets, alerts, card charges and freshness; admin-only tools and fields need the `highwater:admin` scope, and the operate tools (`request_collect`, `acknowledge_alert`, `action_status`) need `highwater:operate`. Both are offered only when `web.mcp.admin_scope_grantable` is true. People see and revoke their bots' grants on `/grants`; admins can revoke any grant or all of them. Routes, scopes, tools and the `web.mcp` settings: `docs/reference.md` "MCP".

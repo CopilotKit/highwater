@@ -1,0 +1,8 @@
+{
+  "name": "highwater",
+  "description": "Agent skill for a highwater MCP server: vendor spend, budgets, forecasts, alerts and data freshness.",
+  "author": { "name": "CopilotKit", "url": "https://github.com/CopilotKit" },
+  "homepage": "https://github.com/CopilotKit/highwater",
+  "repository": "https://github.com/CopilotKit/highwater",
+  "license": "Elastic-2.0"
+}

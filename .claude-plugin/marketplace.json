@@ -1,0 +1,12 @@
+{
+  "name": "highwater",
+  "owner": { "name": "CopilotKit", "url": "https://github.com/CopilotKit" },
+  "description": "The highwater agent skill, for any highwater deployment.",
+  "plugins": [
+    {
+      "name": "highwater",
+      "source": "./",
+      "description": "Agent skill for a highwater MCP server: vendor spend, budgets, forecasts, alerts and data freshness."
+    }
+  ]
+}

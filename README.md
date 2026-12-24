@@ -67,6 +67,13 @@ Every connector is read-only. The credentials each one needs and their minimum s
 
 Each member's Claude Code can push its own usage (cost and tokens, by person and model) to highwater over OpenTelemetry. The Claude Team service page then shows it by person and model (per-person rows for admins only), next to the billed Team extra usage. It is reported usage and never adds to spend totals. You need a hosted install that members can reach, an ingest key, a push database login, and five Claude Code env vars on each machine (or in managed settings). Setup for the server and each client: [docs/claude-code.md](docs/claude-code.md).
 
+## Use highwater from your agent
+
+With `web.mcp.enabled`, highwater serves an MCP server at `<public_url>/mcp` (OAuth 2.1, [docs/reference.md](docs/reference.md#mcp)). The skill in [skills/highwater/SKILL.md](skills/highwater/SKILL.md) tells an agent how to connect to it, which tool answers what, and how to read the dollars. It works with any deployment: set `HIGHWATER_MCP_URL` to your server's `/mcp` URL.
+
+- Claude Code: `/plugin marketplace add CopilotKit/highwater`, then `/plugin install highwater@highwater`.
+- Codex or another agent that reads `SKILL.md` skills: copy `skills/highwater/` into its skills folder.
+
 ## Adding a source: Connector and SpendSource
 
 Every source is one `Connector` (`src/connectors/types.ts`), registered in `src/connectors/registry.ts`. A connector supplies:

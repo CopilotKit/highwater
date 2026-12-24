@@ -22,7 +22,9 @@ export interface WebUser {
 }
 
 /**
- * The login gate in front of every web route except /livez and /healthz: the one auth middleware.
+ * The login gate: the one auth middleware. web.ts answers some routes before it: /livez, /healthz, push endpoints,
+ * Slack actions, the MCP's public routes (OAuth metadata and endpoints, and /mcp) and the 301s for moved pages.
+ * Every other route goes through it.
  * gate() answers /auth/* itself, challenges a request without a session, and answers 403 (the bare denial page) to a
  * signed-in user authorized_users does not list; it returns the user when the request may go on to the app, or null
  * when it already answered.
@@ -65,7 +67,7 @@ function notAllowedPage(res: ServerResponse, email: string, cookies: string[]): 
 }
 
 /** A refused address in the logs: its domain and a short hash (enough to tell people apart), never the address. */
-function emailForLog(email: string): { domain: string; email_hash: string } {
+export function emailForLog(email: string): { domain: string; email_hash: string } {
   const e = normalizeEmail(email);
   return { domain: e.slice(e.lastIndexOf("@") + 1), email_hash: createHash("sha256").update(e).digest("hex").slice(0, 16) };
 }

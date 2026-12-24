@@ -206,7 +206,20 @@ npm run highwater -- collect        # one run: read due sources, check, alert, d
 npm run highwater -- web            # the dashboard
 ```
 
-From a clone, run the CLI with `npm run highwater -- <command>` (or `node src/cli.ts <command>`; after `npm run build`, `node dist/highwater.mjs <command>`). Do not use `npx highwater`: the package is not published, so `npx` can fetch an unrelated package with the same name from the npm registry.
+From a clone, run the CLI with `npm run highwater -- <command>` (or `node src/cli.ts <command>`; after `npm run build`, `node dist/highwater.mjs <command>`). Do not use a bare `npx highwater`: it can fetch an unrelated package with the same name. Use the scoped name below.
+
+### Install from npm
+
+The package `@copilotkit/highwater` holds the same CLI as the Docker image, the migrations, the agent skill (`skills/highwater/SKILL.md`) and the docs it links to. You need Node.js 22.18 or later.
+
+```sh
+npx @copilotkit/highwater help
+npx @copilotkit/highwater config check   # with HIGHWATER_CONFIG pointing at your highwater.yaml
+npx @copilotkit/highwater collect
+npx @copilotkit/highwater web
+```
+
+Or install it once with `npm install -g @copilotkit/highwater` and run `highwater <command>`. An example config is in the package at `dist/highwater.example.yaml`.
 
 Run `collect` once an hour (cron, a Kubernetes CronJob, a scheduled container). It applies pending migrations first.
 

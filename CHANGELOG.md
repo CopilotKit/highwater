@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.12.2 (2026-12-24)
+
+- **On npm as `@copilotkit/highwater`.** `npx @copilotkit/highwater <command>` runs the same CLI as the Docker image (`help`, `migrate`, `collect`, `web`, ...). The package holds the bundle with its migrations, the agent skill in `skills/highwater/` and the docs the skill links to. The release workflow publishes it with npm trusted publishing (GitHub OIDC, no token). No runtime change.
+
 ## 0.12.1 (2026-12-24)
 
 - **An agent skill for the MCP server.** `skills/highwater/SKILL.md` tells Claude Code, Codex and other agents how to connect to any highwater MCP server (URL from the person or `HIGHWATER_MCP_URL`), which tool answers what, which scope each needs, how to read the dollars, and what each error and rate limit means. Claude Code installs it with `/plugin marketplace add CopilotKit/highwater`, then `/plugin install highwater@highwater`. No runtime change.

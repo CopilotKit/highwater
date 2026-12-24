@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
@@ -257,8 +258,15 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
   return 2;
 }
 
-// Run when executed directly (node src/cli.ts, or the dist/highwater.mjs bundle).
-const entry = process.argv[1] ? resolve(process.argv[1]) : "";
+// Run when executed directly (node src/cli.ts, or the dist/highwater.mjs bundle, also through the npm bin symlink).
+function entryPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+const entry = process.argv[1] ? entryPath(process.argv[1]) : "";
 if (entry === fileURLToPath(import.meta.url) || /highwater\.mjs$/.test(entry)) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),

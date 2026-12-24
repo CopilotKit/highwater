@@ -1,8 +1,12 @@
 {
   "name": "@copilotkit/highwater",
-  "version": "0.12.1",
-  "private": true,
+  "version": "0.12.2",
   "description": "Hourly spend collection, anomaly checks and alerts for every vendor an engineering org pays.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CopilotKit/highwater.git"
+  },
+  "homepage": "https://github.com/CopilotKit/highwater#readme",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -38,6 +42,12 @@
     "highwater": "dist/highwater.mjs"
   },
   "files": [
-    "dist"
-  ]
+    "dist",
+    "skills",
+    "docs/reference.md",
+    "docs/deploy.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

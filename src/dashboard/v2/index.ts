@@ -60,6 +60,45 @@ const TXN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 const TABS: AlertTab[] = ["open", "acknowledged", "closed"];
 
+/** What readAdminParts needs: the config (its reviewed charges), the read pool, the logger and whether reviews are on. */
+export interface AdminPartsOptions {
+  config: SpendConfig;
+  db: Db;
+  log: (m: Record<string, unknown>) => void;
+  /** Admins can mark a personal-looking charge as company (V2Options.reviews). */
+  reviews: boolean;
+  /** Who reads: the dashboard logs `web_personal`/`web_excluded`, the MCP `mcp_personal`/`mcp_excluded`. */
+  source: "web" | "mcp";
+}
+
+/**
+ * The admin-only reads for the period (model.ts AdminOverview): the Excluded row, per month of the period (vendor days;
+ * the current month through today's UTC bucket), and the personal-looking charges over the whole period (read with
+ * REFUND_WINDOW_DAYS before it and after it, up to today, and the charges reviewed as business, only to match refunds).
+ * Called for an admin only: for anyone else none of it is read. Logged as `<source>_personal` (the charges and refunds
+ * listed, never a refund counted as a charge) and `<source>_excluded` (counts and totals only), so a dashboard read
+ * logs `web_*` and an MCP read (mcp/admin-read.ts) `mcp_*`.
+ */
+export async function readAdminParts(o: AdminPartsOptions, c: Ctx, now: Date): Promise<{ reads: AdminReads; rows: number }> {
+  const { db, log } = o;
+  // The config's reviewed charges: business ones for the reviewed count; every one they name wins over a stored review.
+  const reviewedIds = reviewedIdsOf(o.config.connectors);
+  const configuredIds = configuredReviewIdsOf(o.config.connectors);
+  const { period } = c;
+  const to = c.cal.partial ? isoDay(now) : c.cal.end;
+  const [excluded, personal, reviewedCount] = await Promise.all([
+    Promise.all(period.months.map((m) => readExcluded(db, m, m === c.cal.m0 ? to : monthLast(m)))),
+    readPersonal(db, addDays(period.from, -REFUND_WINDOW_DAYS), minDay(addDays(to, REFUND_WINDOW_DAYS), isoDay(now)), configuredIds, reviewedIds),
+    readReviewedCount(db, reviewedIds, configuredIds, period.from, to),
+  ]);
+  const excludedRows = excluded.reduce((n, x) => n + x.reasons.reduce((t, r) => t + r.items.length, 0), 0);
+  const shown = { from: period.from, to };
+  const listed = personalByHolder(personal, shown);
+  log({ event: `${o.source}_personal`, from: period.from, to, span: period.span, charges: listed.reduce((n, g) => n + g.count, 0), refunds: listed.reduce((n, g) => n + g.refunds, 0), reviewed: reviewedCount, holders: listed.length });
+  log({ event: `${o.source}_excluded`, from: period.from, to, months: period.months.length, total: Math.round(excluded.reduce((t, x) => t + x.total, 0) * 100) / 100 });
+  return { reads: { excluded, personal, shown, reviewedCount, reviews: o.reviews, decided: configuredIds }, rows: excludedRows + personal.length };
+}
+
 /**
  * Dashboard v2, the approved prototype's layout, at the root: Overview (/), Service drill-down
  * (/service?id=), Contributors (/contributors?service=), Alerts and payment health (/alerts).
@@ -68,9 +107,6 @@ const TABS: AlertTab[] = ["open", "acknowledged", "closed"];
 export function v2Pages(o: V2Options): Record<string, Page> {
   const { config, db, log, clock } = o;
   const timeZone = config.org.time_zone;
-  // The config's reviewed charges: business ones for the reviewed count; every one they name wins over a stored review.
-  const reviewedIds = reviewedIdsOf(config.connectors);
-  const configuredIds = configuredReviewIdsOf(config.connectors);
   // Connectors charged in arrears: their card charges beyond the usage they pay (plan, seats) count (spend/uncovered.ts).
   const arrears = arrearsConnectors(config);
   const serve = pageServer<NavV2>({
@@ -113,28 +149,7 @@ const load = async (url: URL, now: Date, from?: string | null): Promise<{ c: Ctx
   if (askedView.length) log({ event: "web_view", path: url.pathname, asked: Object.fromEntries(askedView.map((p) => [p, url.searchParams.get(p)])), shown: view, from: c.period.from, to: c.period.to });
   return { c, rows: read.facts.length + alerts.length + events.length + cards.length + runs.size + coverage.size + profiles.size };
 };
-/**
- * The admin-only reads for the period (model.ts AdminOverview): the Excluded row, per month of the period (vendor days;
- * the current month through today's UTC bucket), and the personal-looking charges over the whole period (read with
- * REFUND_WINDOW_DAYS before it and after it, up to today, and the charges reviewed as business, only to match refunds).
- * Called for an admin only: for anyone else none of it is read. Logged as `web_personal` (the charges and refunds
- * listed, never a refund counted as a charge) and `web_excluded` (counts and totals only).
- */
-const readAdminParts = async (c: Ctx, now: Date): Promise<{ reads: AdminReads; rows: number }> => {
-  const { period } = c;
-  const to = c.cal.partial ? isoDay(now) : c.cal.end;
-  const [excluded, personal, reviewedCount] = await Promise.all([
-    Promise.all(period.months.map((m) => readExcluded(db, m, m === c.cal.m0 ? to : monthLast(m)))),
-    readPersonal(db, addDays(period.from, -REFUND_WINDOW_DAYS), minDay(addDays(to, REFUND_WINDOW_DAYS), isoDay(now)), configuredIds, reviewedIds),
-    readReviewedCount(db, reviewedIds, configuredIds, period.from, to),
-  ]);
-  const excludedRows = excluded.reduce((n, x) => n + x.reasons.reduce((t, r) => t + r.items.length, 0), 0);
-  const shown = { from: period.from, to };
-  const listed = personalByHolder(personal, shown);
-  log({ event: "web_personal", from: period.from, to, span: period.span, charges: listed.reduce((n, g) => n + g.count, 0), refunds: listed.reduce((n, g) => n + g.refunds, 0), reviewed: reviewedCount, holders: listed.length });
-  log({ event: "web_excluded", from: period.from, to, months: period.months.length, total: Math.round(excluded.reduce((t, x) => t + x.total, 0) * 100) / 100 });
-  return { reads: { excluded, personal, shown, reviewedCount, reviews: o.reviews, decided: configuredIds }, rows: excludedRows + personal.length };
-};
+const adminOpts: AdminPartsOptions = { config, db, log, reviews: o.reviews, source: "web" };
   /**
    * The Claude Team service page's Claude Code section (the enabled claude-code connector's `billed`): Claude Code's reported usage over the period,
    * by person only for an admin (for anyone else the email is never read), against the billed extra usage. Logged as
@@ -306,7 +321,7 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     "/": serve("/", async (url, now, viewer) => {
       const { c, rows } = await load(url, now);
       // The admin-only parts (the Excluded row, the personal-looking charges): read and drawn for an admin only.
-      const admin = viewer.admin ? await readAdminParts(c, now) : null;
+      const admin = viewer.admin ? await readAdminParts(adminOpts, c, now) : null;
       const m = overviewV2(c, admin?.reads ?? null);
       // What the month-end projection is made of: each service's share and how it was projected (the biggest first).
       if (m.kpi.projected) log({ event: "web_projection", month: monthParam(c.cal.m0), today: c.today, total: Math.round(m.kpi.projected.now), services: m.kpi.projectedBy.length, top: m.kpi.projectedBy.slice(0, 15).map((p) => ({ id: p.id, how: p.how, mtd: Math.round(p.mtd), projected: Math.round(p.value) })) });
@@ -318,7 +333,7 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     "/personal": adminOnly(
       serve("/personal", async (url, now) => {
         const { c, rows } = await load(url, now);
-        const admin = await readAdminParts(c, now);
+        const admin = await readAdminParts(adminOpts, c, now);
         return { status: 200, title: "Personal-looking charges", nav: "overview", body: personalV2View(adminOverview(c.period, admin.reads), c.period, { now, timeZone, url }), rows: rows + admin.rows };
       }),
     ),
@@ -353,7 +368,7 @@ const claudeCodeSource = config.connectors.find((k) => k.enabled && k.type === C
     // Download .xlsx (or ?format=csv): what the page with the same query shows. Admin-only parts only for an admin (export.ts forViewer).
     "/export/overview": exporter("/export/overview", async (url, now, admin) => {
       const { c, rows } = await load(url, now);
-      const parts = admin ? await readAdminParts(c, now) : null;
+      const parts = admin ? await readAdminParts(adminOpts, c, now) : null;
       return { e: overviewExport(overviewV2(c, parts?.reads ?? null), url, now, timeZone), rows: rows + (parts?.rows ?? 0) };
     }),
     "/export/service": exporter("/export/service", async (url, now, admin) => {

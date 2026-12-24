@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
 import { aiKeysDigestLines, heartbeatUrl, pingHeartbeat, runRunway, runStart } from "./app.ts";
 import { localModeOn, webLogin } from "./auth/local.ts";
-import { checkEnv, ConfigError, configPath, isLive, loadConfig, printable, pushConnectors, pushEnvProblem, pushSecrets, type SpendConfig } from "./config/index.ts";
+import { checkEnv, ConfigError, configPath, isLive, loadConfig, MCP_DATABASE_URL_ENV, printable, pushConnectors, pushEnvProblem, pushSecrets, webAuthSecrets, type SpendConfig } from "./config/index.ts";
 import { connect, migrate, migrationsDir, type Db } from "./db.ts";
 import { errorDetail } from "./errors.ts";
 import { defaultFetch } from "./http.ts";
@@ -24,6 +24,10 @@ import { pushDisabled, pushEndpoint } from "./receive.ts";
 import { startWeb } from "./web.ts";
 import { slackActionsEndpoint } from "./personal-review.ts";
 import { CLOUDFLARE_ENV, cloudflareLock } from "./cloudflare.ts";
+import { mcpHousekeeping } from "./mcp/collector.ts";
+import { mcpReadPool } from "./mcp/read.ts";
+import { toolsFor } from "./mcp/tools/index.ts";
+import type { McpWiring } from "./mcp/types.ts";
 
 export const jsonLog = (m: Record<string, unknown>) => console.log(JSON.stringify(m));
 
@@ -36,7 +40,8 @@ const USAGE = `${PRODUCT} <command>
                             one collector run: read due sources (only days that can still change), store what
                             they return in the raw store, derive facts, run checks, alert, digest, Notion.
                             --backfill-from also reads the days from then that the raw store lacks (never twice);
-                            --refetch-from re-reads stored days again, and needs --only (one source, on purpose)
+                            --refetch-from re-reads stored days again, and needs --only (one source, on purpose).
+                            Then MCP housekeeping: queued action requests, cleanup of old MCP rows, mcp_daily
   rederive [--source id] [--from YYYY-MM-DD]
                             rebuild facts and classifications from the raw store with the current rules; no vendor calls
   runway                    one run of the AI key runway monitor (keys, balances, budgets)
@@ -50,10 +55,12 @@ const USAGE = `${PRODUCT} <command>
                             only finds and counts the rows (reads Notion, writes nothing)
   web                       GET /livez (database reachable) and /healthz (data is fresh) on $PORT; every other
                             route needs a login (web.auth). Without web.auth: 127.0.0.1 only, health routes only.
-                            Push sources (e.g. claude-code: POST /otlp/v1/metrics) take their ingest key instead
+                            Push sources (e.g. claude-code: POST /otlp/v1/metrics) take their ingest key instead.
+                            web.mcp.enabled: also /mcp and its OAuth server, through the login in MCP_DATABASE_URL
 
 Environment: HIGHWATER_CONFIG (default ./config/highwater.yaml), the database URL variable the config
-names (default DATABASE_URL), HIGHWATER_LIVE=true / HIGHWATER_DRY_RUN=true, and the secrets the config names.`;
+names (default DATABASE_URL), MCP_DATABASE_URL (web, when web.mcp.enabled), HIGHWATER_LIVE=true /
+HIGHWATER_DRY_RUN=true, and the secrets the config names.`;
 
 function flag(args: string[], name: string): string | null {
   const i = args.indexOf(name);
@@ -113,7 +120,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       const refetchFrom = flag(args, "--refetch-from") ?? undefined;
       // Re-reading closed history costs vendor calls (Cost Explorer bills each one): only for sources named on purpose.
       if (refetchFrom && !only) throw new Error("collect --refetch-from needs --only <connector ids>: closed history is re-read only for named sources");
-      const summary = await collectOnce({
+      const collectOptions = {
         config,
         db,
         env,
@@ -129,7 +136,19 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
         refetch: refetchFrom && only ? only.split(",") : undefined,
         // The AI keys line of the daily digest: the runway monitors, read once when the digest is due.
         digestLines: () => aiKeysDigestLines({ config, env, kv: pgKv(db), now, fetchImpl: defaultFetch, log: jsonLog }),
-      });
+      };
+      const summary = await collectOnce(collectOptions);
+      // MCP housekeeping (action requests, cleanup, mcp_daily) after the hourly collect, in the same process so an
+      // extra collect never overlaps it. Its failure is logged and never changes the exit code: collect_done reports
+      // the hourly collect only.
+      // The extra collect for queued requests takes none of this run's --backfill-from / --refetch-from: re-reading
+      // closed history is paid, and only for the run a person started on purpose.
+      const { backfillFrom: _backfillFrom, refetchFrom: _refetchFrom, refetch: _refetch, ...requestOptions } = collectOptions;
+      try {
+        await mcpHousekeeping({ config, db, env, now, log: jsonLog, collect: (only) => collectOnce({ ...requestOptions, only, force: true }) });
+      } catch (e) {
+        jsonLog({ event: "mcp_housekeeping_failed", error: e instanceof Error ? e.message : "unknown error", ...errorDetail(e) });
+      }
       const heartbeat = await pingHeartbeat({ url: heartbeatUrl(config, env), good: summary.good, live, fetchImpl: defaultFetch, log: jsonLog });
       jsonLog({ event: "collect_done", live, heartbeat, ...summary });
       return summary.good ? 0 : 1;
@@ -223,7 +242,15 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     // The finance reviewers' digest buttons (POST /slack/actions): with reviewers configured, outside local mode. The
     // decision is stored through the review login; without it a click is answered and nothing is stored.
     const slackActions = config.outputs.personal_review.reviewers.length && !local ? slackActionsEndpoint({ config, db, reviewDb, env, fetchImpl: defaultFetch, log: jsonLog }) : null;
-    startWeb({ config, db, port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local, cloudflare, slackActions });
+    // The MCP (/mcp and its OAuth server) writes through its own login (highwater_mcp) and reads through a read-only
+    // pool with a statement timeout. Enabled, webLogin has already failed closed without MCP_DATABASE_URL or web.auth.
+    // Without a login gate, or in local mode, there is none: startWeb logs mcp_disabled with the reason.
+    const mcpUrl = env[MCP_DATABASE_URL_ENV]?.trim();
+    const mcp: McpWiring | null =
+      config.web.mcp.enabled && auth && !local && mcpUrl
+        ? { db: connect(mcpUrl, jsonLog), readDb: mcpReadPool(url, jsonLog), tools: toolsFor(config), sessionSecret: webAuthSecrets(config, env).sessionSecret }
+        : null;
+    startWeb({ config, db, port: Number(env.PORT ?? 8080), log: jsonLog, auth, pushes, reviewDb, local, cloudflare, slackActions, mcp });
     return new Promise<number>(() => undefined);
   }
   console.error(USAGE);

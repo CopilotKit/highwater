@@ -245,7 +245,36 @@ const webSchema = object({
   // (the dashboard's [X]). That login may only write charge_review and reclassify held_charge (docs/deploy.md). Unset,
   // or its env var empty: no [X] and no review endpoint; the web keeps its read-only login for everything else.
   review_database_url_env: optional(envName()),
+  // The MCP endpoint (/mcp) and its OAuth server. Off by default. Enabled, it needs web.auth (a grant is a signed-in
+  // person's) and the env var MCP_DATABASE_URL (the highwater_mcp login, docs/deploy.md).
+  mcp: object({
+    enabled: boolean(false),
+    // Access token lifetime.
+    token_minutes: number({ default: 60, min: 1, max: 24 * 60 }),
+    // Refresh token lifetime; each use rotates it; never past the grant's end.
+    refresh_days: number({ default: 7, min: 1, max: 90 }),
+    // Absolute grant lifetime from consent; then sign in again.
+    grant_max_days: number({ default: 7, min: 1, max: 90 }),
+    // A grant unused this long expires.
+    idle_grant_days: number({ default: 3, min: 1, max: 90 }),
+    // Requests with a valid token only.
+    global_requests_per_minute: number({ default: 600, min: 1 }),
+    // Failed authentications per client address (no, malformed or bad token); over it, the address gets 429 before any
+    // token lookup. A valid token never counts.
+    ip_auth_failures_per_minute: number({ default: 60, min: 1 }),
+    // Per grant.
+    requests_per_minute: number({ default: 60, min: 1 }),
+    // Per tool result.
+    max_rows: number({ default: 500, min: 1, max: 10_000 }),
+    // When true, a current admin can grant highwater:admin and highwater:operate.
+    admin_scope_grantable: boolean(false),
+    // HTTPS hosts a client may redirect to besides loopback (http://127.0.0.1:*, http://localhost:*), e.g. claude.ai.
+    redirect_hosts: list(string({ pattern: DOMAIN, hint: "a lowercase host name such as claude.ai" })),
+  }),
 });
+
+/** The env var with the MCP login's database URL (highwater_mcp). Required when web.mcp.enabled. */
+export const MCP_DATABASE_URL_ENV = "MCP_DATABASE_URL";
 
 /** collect.backfill_from: a real date (YYYY-MM-DD), or `max`. */
 const dateOrMax: Schema<string> = (v, path, issues) => (v === "max" ? "max" : isoDate()(v, path, issues));
@@ -298,7 +327,10 @@ export interface WebConfig {
   auth: WebAuthConfig | null;
   /** The env var with the review login ("Mark as company"), or null: no reviews. */
   review_database_url_env: string | null;
+  /** The MCP endpoint and its OAuth server (web.mcp), every default filled in. */
+  mcp: WebMcpConfig;
 }
+export type WebMcpConfig = Root["web"]["mcp"];
 
 /** A connector entry after validation. `options` is the connector's own block. */
 export interface ConnectorConfig {
@@ -553,7 +585,8 @@ function webIssues(w: Root["web"], issues: Issue[]): WebConfig {
   // The lists as matched: trimmed, lowercased, each email once.
   const emails = (l: string[]) => [...new Set(l.map(normalizeEmail))];
   if (w.review_database_url_env && !a) issues.push({ path: "web.review_database_url_env", message: "needs web.auth (a review is an admin's, signed in)" });
-  return { public_url: publicUrl, auth: a ? { ...a, authorized_users: emails(a.authorized_users), authorized_admins: emails(a.authorized_admins) } : null, review_database_url_env: w.review_database_url_env ?? null };
+  if (w.mcp.enabled && !a) issues.push({ path: "web.mcp.enabled", message: "needs web.auth (an MCP grant is a signed-in person's)" });
+  return { public_url: publicUrl, auth: a ? { ...a, authorized_users: emails(a.authorized_users), authorized_admins: emails(a.authorized_admins) } : null, review_database_url_env: w.review_database_url_env ?? null, mcp: w.mcp };
 }
 
 /**
@@ -641,8 +674,12 @@ const envStatus = (name: string, env: Record<string, string | undefined>) => `${
 /** Issues for the web command's login: its env vars set, and the session secret long enough. Values are never returned. */
 export function checkWebEnv(c: SpendConfig, env: Record<string, string | undefined>): Issue[] {
   const a = c.web.auth;
-  if (!a) return [];
   const out: Issue[] = [];
+  if (c.web.mcp.enabled) {
+    if (!a) out.push({ path: "web.mcp.enabled", message: "needs web.auth (an MCP grant is a signed-in person's)" });
+    if (!env[MCP_DATABASE_URL_ENV]?.trim()) out.push({ path: "web.mcp.enabled", message: `env var ${MCP_DATABASE_URL_ENV} is not set` });
+  }
+  if (!a) return out;
   for (const key of WEB_AUTH_ENV_KEYS) {
     if (!env[a[key]]?.trim()) out.push({ path: `web.auth.${key}`, message: `env var ${a[key]} is not set` });
   }
@@ -759,6 +796,7 @@ export function printable(c: SpendConfig, env: Record<string, string | undefined
         ...Object.fromEntries(WEB_AUTH_ENV_KEYS.map((k) => [k, envStatus(c.web.auth?.[k] ?? "", env)])),
       },
       review_database_url_env: c.web.review_database_url_env && envStatus(c.web.review_database_url_env, env),
+      mcp: { ...c.web.mcp, database_url_env: envStatus(MCP_DATABASE_URL_ENV, env) },
     },
   };
 }

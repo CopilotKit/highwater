@@ -117,19 +117,23 @@ npm run highwater -- runway                       # one run of the AI key runway
 npm run highwater -- alert 42 acknowledged --by alex   # record a person's decision: acknowledged, re-baselined or closed
 npm run highwater -- backtest --scope service:github-actions
 npm run highwater -- notion scrub-alerts [--apply]   # one time: rewrite pre-redaction Notion alert rows card-free (without --apply: count only)
-npm run highwater -- web                          # GET /livez and /healthz; every other route behind the login
+npm run highwater -- web                          # GET /livez and /healthz open; push, Slack and public MCP routes check their own credentials; the rest behind the login
 ```
+
+Until `alerts.live: true` (or `HIGHWATER_LIVE=true`), the run is a DRY-RUN: nothing is posted to Slack or written to Notion, and messages go to the log. A dry-run `collect` still stores spend data and alert state in Postgres. A dry-run `runway` reads its state from Postgres and writes none back. Both apply pending migrations first. Secrets come from the environment only; the config holds their names (see `.env.example`).
+
+Docker: `docker build -t highwater .` then run it with `HIGHWATER_CONFIG` pointing at a mounted config. The collector runs once and exits; schedule it hourly.
 
 ### Web login
 
-`npm run highwater -- web` fails closed. With no `web.auth` block it listens on 127.0.0.1 only and answers `/livez`, `/healthz` and the push endpoint of an enabled push source (`claude-code`: `POST /otlp/v1/metrics`); every other path is 404. With `web.auth`, `/livez` and `/healthz` stay open for health checks, push endpoints stay outside the login (each checks its own ingest key, `Authorization: Bearer`, in `src/receive.ts`), and every other route goes through one login gate (`src/auth/`):
+`npm run highwater -- web` fails closed. With no `web.auth` block it listens on 127.0.0.1 only and answers `/livez`, `/healthz`, the push endpoint of an enabled push source (`claude-code`: `POST /otlp/v1/metrics`) and, with `outputs.personal_review.reviewers` set, `POST /slack/actions`; every other path is 404. With `web.auth`, `/livez` and `/healthz` stay open for health checks, and these routes stay outside the login and check their own credential: push endpoints (each its own ingest key, `Authorization: Bearer`, in `src/receive.ts`), `POST /slack/actions` (Slack's request signature) and, with `web.mcp.enabled`, the public MCP routes listed in [MCP](#mcp) ("Routes outside the login gate"). An old dashboard address answers 301 to the page that replaced it, which is itself behind the login. Every other route goes through one login gate (`src/auth/`):
 
 - OpenID Connect authorization code flow with PKCE (S256), `state` and `nonce` (`/auth/login`, `/auth/callback`, `/auth/logout`). Provider today: `google`.
 - The ID token is verified with the provider's published keys (cached): signature, `iss`, `aud`, `exp`, `nonce`. Then `email_verified` must be `true` and the hosted-domain claim (`hd`) must be in `allowed_domains`. The email suffix alone is never trusted, so a personal account with an address at an allowed domain is refused.
 - SSO authenticates; `web.auth.authorized_users` authorizes. A signed-in account not on it gets no session and a bare 403 page (its email, nothing else) on every route; the lists are checked on every request, so removing someone ends their session at their next request. `web.auth.authorized_admins` (each also in `authorized_users`) see the admin-only parts; to anyone else those render nothing, and an admin-only route is the same 404 as an unknown path.
 - The session is an encrypted cookie (key from `session_secret_env`, at least 32 characters), HttpOnly, Secure, SameSite=Lax, host-only (`__Host-` prefix), expiring after `session_hours` (default 12). The domain rule is checked again on every request.
 - Redirect URI to register with the provider: `<web.public_url>/auth/callback`.
-- Logs: `auth_login_start`, `auth_login_ok` (email, hd), `auth_denied` (reason: `bad_state`, `bad_nonce`, `invalid_id_token`, `unverified_email`, `wrong_domain`, `token_exchange_failed`, `provider_error`), `auth_logout`, `auth_required`, `auth_session_rejected`. Tokens, codes and secrets are never logged.
+- Logs: `auth_login_start`, `auth_login_ok` (email, hd), `auth_denied` (reason: `bad_state`, `bad_nonce`, `invalid_id_token`, `unverified_email`, `wrong_domain`, `token_exchange_failed`, `provider_error`), `auth_logout`, `auth_required`, `auth_session_rejected`. With `web.mcp` on, the MCP's OAuth server adds `mcp_register`, `mcp_authorize`, `mcp_device_authorize`, `mcp_consent`, `mcp_token_issued`, `mcp_refresh`, `mcp_refresh_reuse`, `mcp_revoke` and `mcp_auth_failed` (reason: `no_token`, `unknown_token`, `expired`, `revoked`, `grant_expired`, `grant_idle`, `person_not_authorized`, `wrong_resource`, `wrong_client`, `bad_code`, `pkce_mismatch`). Tokens, codes and secrets are never logged.
 - If `web.auth` is set and its env vars are missing, `web` exits with a config error before it listens.
 
 ### Marking a charge as company
@@ -141,9 +145,52 @@ With `web.review_database_url_env` set (and its env var holding the review login
 - Cross-site requests are refused: the `Origin` header must be `web.public_url`'s (403), the body must be `application/json` (415), and the session cookie is SameSite=Lax.
 - Logs: `charge_reviewed` (id, verdict, reason, admin), `charge_review_refused` (status, reason), `charge_review_failed`.
 
-Until `alerts.live: true` (or `HIGHWATER_LIVE=true`), the run is a DRY-RUN: nothing is posted to Slack or written to Notion, and messages go to the log. A dry-run `collect` still stores spend data and alert state in Postgres. A dry-run `runway` reads its state from Postgres and writes none back. Both apply pending migrations first. Secrets come from the environment only; the config holds their names (see `.env.example`).
+### MCP
 
-Docker: `docker build -t highwater .` then run it with `HIGHWATER_CONFIG` pointing at a mounted config. The collector runs once and exits; schedule it hourly.
+With `web.mcp.enabled: true` (and `web.auth`, and `MCP_DATABASE_URL` holding the `highwater_mcp` login, [deploy.md](deploy.md)), the web service serves an MCP server for bots at `<web.public_url>/mcp` (Streamable HTTP, stateless). It is its own OAuth 2.1 authorization server: a bot's access belongs to a signed-in, authorized person, and follows that person's access. Off (the default), every route below is 404.
+
+Routes outside the login gate:
+
+| Route | What |
+|---|---|
+| `POST /mcp` | Tool calls, with `Authorization: Bearer <access token>`. No token or a bad one: 401 with `WWW-Authenticate` naming the metadata URL and `scope="highwater:read"` |
+| `GET /.well-known/oauth-protected-resource` (also `…/mcp`) | Protected resource metadata: `resource` is `<web.public_url>/mcp` |
+| `GET /.well-known/oauth-authorization-server` | Authorization server metadata |
+| `POST /oauth/register` | Dynamic client registration. Redirect URIs: loopback (`http://127.0.0.1:*`, `http://localhost:*`) or an HTTPS host in `web.mcp.redirect_hosts`. Rate-limited and capped per address |
+| `POST /oauth/token` | Authorization code (PKCE S256), refresh token (rotated on each use; a reused one revokes the grant) and device code grants |
+| `POST /oauth/revoke` | Revoke a token's grant. An unknown token still gets 200 |
+| `POST /oauth/device_authorization` | Device grant for a bot without a browser: returns a user code and `/oauth/device` |
+
+Routes behind the login gate:
+
+| Route | What |
+|---|---|
+| `GET`, `POST /oauth/authorize` | The consent screen (client name shown as unverified, its redirect host, each scope). No scripts, `frame-ancestors 'none'`, a signed nonce |
+| `GET`, `POST /oauth/device` | Enter a bot's user code, then the same consent screen |
+| `GET /grants`, `POST /grants/revoke` | Your own grants: app, scopes, created, last used, Revoke |
+| `POST /grants/admin/revoke`, `POST /grants/admin/revoke-all` | Admins: every grant, Revoke on each, and "Revoke all" (the stop that keeps the MCP on) |
+
+Scopes: `highwater:read` (every read tool, non-admin; the default), `highwater:admin` (admin-only fields and tools) and `highwater:operate` (the operate tools). Admin and operate are offered only when `web.mcp.admin_scope_grantable` is true, only to a current admin, never pre-checked. The admin and operate scopes are checked again on every call against today's `authorized_admins` (`admin_scope_grantable` is not: turning it off stops new admin grants, not existing ones). A grant ends `grant_max_days` after it is created (at code or device-code exchange, shortly after consent), after `idle_grant_days` unused, when its person leaves `authorized_users` (denied while they are off it), or when someone revokes it.
+
+Tools (results carry `as_of`, `fresh`, `truncated` and `basis: "accrued"`; at most `max_rows` rows; errors are a fixed code: `not_found`, `bad_input`, `rate_limited`, `stale_data`, `internal`, `denied_scope`):
+
+| Tool | Scope | What |
+|---|---|---|
+| `spend_summary` | read | The month's total and each service line, against last month |
+| `forecast` | read | The month-end projection, total and per service (this month only) |
+| `budget_status` | read | Services with a budget: spend, budget, projection, `will_go_over` |
+| `service_spend` | read | One service over a period (`span` or `from`): per-month totals, `provisional`, contributors |
+| `subscription_spend` | read (admin adds per-person Claude Code rows) | Seat line items and the Claude Code section |
+| `list_alerts` | read (admin adds the card and the unredacted text) | Spend alerts and "paying an account we can't see" alerts, by state |
+| `data_freshness` | read | Per connector: last good read, hours ago, newest day (never the error text) |
+| `card_transactions` | read (admin adds card, holder, held charges and a merchant filter) | Card charges to services in a date range |
+| `personal_charges` | admin | Personal-looking card charges by cardholder |
+| `excluded_spend` | admin | The Excluded row and its reasons |
+| `request_collect` | operate | Queue a forced read (one connector or all). The next hourly `collect` applies it |
+| `acknowledge_alert` | operate | Queue an acknowledge of an alert, recorded as `MCP grant <id>`. The next `collect` applies it |
+| `action_status` | operate | The state of a queued request: queued, running, done or failed |
+
+Admin results start with a notice and carry `_meta.highwater.sensitivity = "admin"`. Non-admin results never read admin-only data at all. Every call writes one `mcp_audit` row (free-text arguments only as a length and an HMAC) and one `mcp_call` log line, both with the call's `call_id`. Both record `ran` (the tool ran; an operate tool may have committed) and `delivered`. Their `rows` is always the number of rows the tool produced, even when the client did not get them (an error after the run, or a result over `max_rows`, which the client gets as `internal`). The row is written before the answer leaves, so `delivered` true means the answer was released to the connection, not that the client read it. When the tool ran but the client left first, the answer was cut off, or the fixed 500 went out instead, the outcome is `error` with `ran` true and `delivered` false. A refusal before the run, a tool's own refusal and a per-grant 429 have `ran` false and `delivered` true, unless the client left before the answer (then the outcome is `error` and `delivered` false). The per-address 429 comes before the token check; the global 429 comes after it, so a globally limited request still counts as grant use for idle expiry. Neither writes a row, by design (they are only logged): their `mcp_call` line has only `outcome`, `limit` (`ip` or `global`), `retry_after_s`, `ran` (false) and `delivered` (true). When the release fails after the row is written (the client leaves while the row is written, or the answer's write fails), the server appends a follow-up row for the same call: the same `call_id`, tool, arguments, `ran`, rows and grant, with outcome `error` and `delivered` false. It also logs one `mcp_undelivered` line with the `call_id` and the `stage` (`closed`: the connection closed before the response finished; `replay`, `fixed` or `send`: the held answer's, the fixed 500's or the 429's write failed). The table is append-only, so the first row is never changed: read a call as its rows by `call_id`, and the last row is what the client got. When the row itself cannot be written, the client gets the fixed 500 and only the `mcp_call` line (with `delivered` false) remains. Limits, in this order: `ip_auth_failures_per_minute` per client address (default 60) counts failed authentications only (any token `/mcp` refuses: none, a malformed one, an unknown, expired or revoked one, an idle or expired grant, or a person no longer authorized), with an IPv6 client counted by its /64; each token lookup takes one count before it starts and gives it back when the token checks out, so a burst of bad tokens cannot run more lookups than the limit and a valid token never counts; an address over it gets 429 before any token lookup (a request that arrives while lookups from its address are in flight waits for them instead); an off-boarded person's bot that keeps polling counts against a shared address; `global_requests_per_minute` for `/mcp`, requests with a valid token only, checked after the token check; `requests_per_minute` per grant; per-address limits on the OAuth endpoints. An address over its failure limit is refused for valid tokens too, until the count refills, because the token is not looked up. 429 carries `Retry-After`. The log events are under "Logs" in [deploy.md](deploy.md#logs).
 
 ## Develop
 

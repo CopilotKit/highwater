@@ -76,11 +76,20 @@ export interface ServiceProfile {
   paid: boolean;
 }
 
+/**
+ * The spend-source rule in SQL (spend/series.ts countsFor): a row from `connector` counts as its service's spend when it
+ * is not an excluded line item (its source does not end in EXCLUDED_SUFFIX, as isExcludedSource tests) and the service
+ * (`primary`, its primary_connector column) names no primary connector, or names that one. Both arguments are column
+ * references, never input; EXCLUDED_SUFFIX is a constant with no quote in it.
+ */
+export const fromSpendSource = (connector: string, primary: string): string =>
+  `(right(${connector}, ${EXCLUDED_SUFFIX.length}) <> '${EXCLUDED_SUFFIX}' and (${primary} is null or ${connector} = ${primary}))`;
+
 /** Each service's ServiceProfile, one row per service with stored spend: one aggregate over every fact. */
 export async function readServiceProfiles(db: Db): Promise<Map<string, ServiceProfile>> {
   const r = await db.query<{ service_id: string; total: number; paid: boolean }>(
     `select f.service_id,
-            coalesce(sum(abs(f.net_amount)) filter (where s.primary_connector is null or f.connector = s.primary_connector), 0)::float8 as total,
+            coalesce(sum(abs(f.net_amount)) filter (where ${fromSpendSource("f.connector", "s.primary_connector")}), 0)::float8 as total,
             coalesce(bool_or(f.basis = any($1) and right(f.connector, length($2)) <> $2), false) as paid
        from spend_fact f join service s on s.id = f.service_id
       group by f.service_id`,

@@ -20,8 +20,8 @@ export function cookie(name: string, value: string, o: { maxAgeSeconds: number; 
   return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor(o.maxAgeSeconds))}${o.secure ? "; Secure" : ""}`;
 }
 
-/** What a sealed cookie is for. A login cookie can never pass as a session, and the other way round; "denied" names a signed-in user authorized_users does not list (never a session). */
-export type Purpose = "login" | "session" | "denied";
+/** What a sealed cookie is for. A login cookie can never pass as a session, and the other way round; "denied" names a signed-in user authorized_users does not list (never a session); "consent" is an MCP consent or grants-page nonce (mcp/nonce.ts). */
+export type Purpose = "login" | "session" | "denied" | "consent";
 
 /**
  * Cookie values sealed with the session secret (JWE, dir + A256GCM via jose): the browser can neither read

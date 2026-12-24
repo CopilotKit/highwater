@@ -228,7 +228,10 @@ async function dailyCounts(o: HousekeepingOptions, db: pg.PoolClient, marker: st
   if (!claimed.rows.length) return undefined;
   const from = new Date(o.now.getTime() - DAILY_WINDOW_MS);
   const window = [from, o.now];
-  const perTool = await db.query<{ tool: string; n: string }>("select tool, count(*) as n from mcp_audit where at > $1 and at <= $2 group by tool order by tool", window);
+  // Count calls, not rows: a call whose release failed has a follow-up row (same call_id, tool and admin; outcome error,
+  // delivered false), so every count is distinct call_id. denied and rate_limited count the decision on the first row:
+  // the follow-up only says the answer did not reach the client, and its outcome (error) matches neither filter.
+  const perTool = await db.query<{ tool: string; n: string }>("select tool, count(distinct call_id) as n from mcp_audit where at > $1 and at <= $2 group by tool order by tool", window);
   const calls: Record<string, number> = {};
   for (const r of perTool.rows) {
     const k = TOOL_NAME.test(r.tool) ? r.tool : "other";
@@ -236,8 +239,9 @@ async function dailyCounts(o: HousekeepingOptions, db: pg.PoolClient, marker: st
   }
   const totals = (
     await db.query<{ denied: string; rate_limited: string; admin_calls: string }>(
-      `select count(*) filter (where outcome = 'denied_scope') as denied, count(*) filter (where outcome = 'rate_limited') as rate_limited,
-         count(*) filter (where admin) as admin_calls
+      `select count(distinct call_id) filter (where outcome = 'denied_scope') as denied,
+         count(distinct call_id) filter (where outcome = 'rate_limited') as rate_limited,
+         count(distinct call_id) filter (where admin) as admin_calls
        from mcp_audit where at > $1 and at <= $2`,
       window,
     )

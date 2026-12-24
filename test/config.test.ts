@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { aiMonitorConfig } from "../src/ai-config.ts";
-import { checkEnv, ConfigError, loadConfig, parseConfig, printable } from "../src/config/index.ts";
+import { checkEnv, checkWebEnv, ConfigError, loadConfig, parseConfig, printable } from "../src/config/index.ts";
 import { spendSourceCounts } from "../src/spend/series.ts";
 import { KvState, type KvLike } from "../src/state.ts";
 import { fixtureSpendConfig } from "./helpers.ts";
@@ -86,6 +87,63 @@ describe("config", () => {
     assert.deepEqual(a.owners.mentions.critical, ["alex", "sam"]);
     assert.equal(a.owners.keys.find((k) => k.keyId === "or_hash_ci")!.slackId, "U0CIOWNER");
     assert.equal(a.timeZone, "America/Los_Angeles");
+  });
+});
+
+describe("web.mcp config", () => {
+  const WEB = "web:\n  public_url: https://dash.example.com\n  auth:\n    allowed_domains: [example.com]\n";
+  const ENV = { GH_TOKEN: "x", OIDC_CLIENT_ID: "id", OIDC_CLIENT_SECRET: "secret", WEB_SESSION_SECRET: "s".repeat(32) };
+  const webMsgs = (text: string, env: Record<string, string | undefined>) => checkWebEnv(parseConfig(text), env).map((i) => `${i.path}: ${i.message}`);
+
+  it("parses a web.mcp block with every default filled in, and is off without one", () => {
+    const c = parseConfig(`${MIN}${WEB}  mcp: { enabled: true }\n`);
+    assert.deepEqual(c.web.mcp, {
+      enabled: true,
+      token_minutes: 60,
+      refresh_days: 7,
+      grant_max_days: 7,
+      idle_grant_days: 3,
+      global_requests_per_minute: 600,
+      ip_auth_failures_per_minute: 60,
+      requests_per_minute: 60,
+      max_rows: 500,
+      admin_scope_grantable: false,
+      redirect_hosts: [],
+    });
+    assert.equal(parseConfig(MIN).web.mcp.enabled, false);
+    assert.deepEqual(parseConfig(`${MIN}${WEB}  mcp: { redirect_hosts: [claude.ai] }\n`).web.mcp.redirect_hosts, ["claude.ai"]);
+  });
+
+  it("refuses unknown keys, bad numbers and hosts that are not bare domains", () => {
+    assert.ok(issues(`${MIN}${WEB}  mcp: { tokens: 3 }\n`).some((i) => i.startsWith("web.mcp.tokens: unknown key")));
+    assert.ok(issues(`${MIN}${WEB}  mcp: { max_rows: 0 }\n`).some((i) => i.startsWith("web.mcp.max_rows")));
+    assert.ok(issues(`${MIN}${WEB}  mcp: { redirect_hosts: ["https://claude.ai"] }\n`).some((i) => i.startsWith("web.mcp.redirect_hosts[0]")));
+  });
+
+  it("checkWebEnv: enabled needs web.auth and MCP_DATABASE_URL; off needs neither", () => {
+    assert.deepEqual(webMsgs(`${MIN}${WEB}  mcp: { enabled: true }\n`, ENV), ["web.mcp.enabled: env var MCP_DATABASE_URL is not set"]);
+    assert.deepEqual(webMsgs(`${MIN}${WEB}  mcp: { enabled: true }\n`, { ...ENV, MCP_DATABASE_URL: "postgres://mcp@db/x" }), []);
+    assert.deepEqual(webMsgs(`${MIN}${WEB}`, ENV), []);
+  });
+
+  it("config check (loadConfig on a YAML file) refuses web.mcp.enabled without web.auth", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hw-cfg-"));
+    try {
+      const file = join(dir, "highwater.yaml");
+      writeFileSync(file, `${MIN}web:\n  mcp: { enabled: true }\n`);
+      await assert.rejects(loadConfig(file), (e: unknown) => e instanceof ConfigError && e.issues.some((i) => i.path === "web.mcp.enabled" && /needs web\.auth/.test(i.message)));
+      writeFileSync(file, `${MIN}web:\n  mcp: { enabled: false }\n`);
+      assert.equal((await loadConfig(file)).web.mcp.enabled, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("printable shows the web.mcp block, with the env var's status only", () => {
+    const p = printable(parseConfig(`${MIN}${WEB}  mcp: { enabled: true }\n`), { MCP_DATABASE_URL: "postgres://mcp:pw@db/x" }) as { web: { mcp: Record<string, unknown> } };
+    assert.equal(p.web.mcp.enabled, true);
+    assert.equal(p.web.mcp.database_url_env, "MCP_DATABASE_URL (set)");
+    assert.ok(!JSON.stringify(p).includes("pw@db"));
   });
 });
 

@@ -145,3 +145,17 @@ outputs:
 #   # Optional: the env var with the review login (docs/deploy.md). With it, admins get an [X] ("Mark as company") on
 #   # each personal-looking charge. The config's reviewed_charges win over a click.
 #   # review_database_url_env: REVIEW_DATABASE_URL
+#   # Optional: the MCP endpoint (/mcp) and its OAuth server, for bots (docs/reference.md "MCP"). Off by default.
+#   # Enabled, it needs web.auth and the env var MCP_DATABASE_URL (the highwater_mcp login, docs/deploy.md).
+#   mcp:
+#     enabled: false
+#     token_minutes: 60               # access token lifetime
+#     refresh_days: 7                 # refresh token lifetime; each use rotates it; never past the grant's end
+#     grant_max_days: 7               # a grant ends this long after consent; then the person signs in again
+#     idle_grant_days: 3              # a grant unused this long ends
+#     global_requests_per_minute: 600 # requests with a valid token only
+#     ip_auth_failures_per_minute: 60 # failed authentications per client address; over it, 429 before any token lookup
+#     requests_per_minute: 60         # per grant
+#     max_rows: 500                   # per tool result
+#     admin_scope_grantable: false    # true: a current admin can grant highwater:admin and highwater:operate
+#     redirect_hosts: []              # HTTPS hosts a client may redirect to besides loopback, e.g. [claude.ai]

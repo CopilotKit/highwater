@@ -584,5 +584,7 @@ describe("the overview's personal-looking charges: refunds of reviewed charges, 
     const logged = a.logs.filter((l) => l.event === "web_personal").at(-1);
     assert.equal(logged?.charges, 1, "the log counts the charges listed (l1), not the refunds or the rows read");
     assert.equal(logged?.refunds, 1);
+    assert.ok(a.logs.some((l) => l.event === "web_excluded"), "a dashboard admin read still logs web_excluded");
+    assert.ok(!a.logs.some((l) => l.event === "mcp_personal" || l.event === "mcp_excluded"), "and never the MCP's events");
   });
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -59,6 +60,27 @@ export type McpCallResult = {
   structuredContent: Record<string, unknown>;
   isError?: boolean;
 };
+
+/**
+ * The key of the per-address failed-authentication bucket: an IPv4 address as it is; an IPv6 address by its /64 (one
+ * client's usual allocation, so rotating addresses inside it does not reset the limit). An IPv4-mapped IPv6 address
+ * is its IPv4 address.
+ */
+function ipBucket(ip: string): string {
+  const addr = ip.split("%")[0];
+  if (isIP(addr) !== 6) return ip;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(addr);
+  if (mapped) return mapped[1];
+  // A dotted IPv4 tail fills the last two groups (it never reaches the /64).
+  const groups = (s: string) => (s ? s.split(":") : []).flatMap((g) => (g.includes(".") ? ["0", "0"] : [g]));
+  const [head, tail] = addr.split("::");
+  const h = groups(head);
+  const full = tail === undefined ? h : [...h, ...Array<string>(8 - h.length - groups(tail).length).fill("0"), ...groups(tail)];
+  return `${full
+    .slice(0, 4)
+    .map((g) => parseInt(g, 16).toString(16))
+    .join(":")}::/64`;
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v != null && typeof v === "object" && !Array.isArray(v);
 
@@ -145,6 +167,53 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
   const global = rateLimiter(config.web.mcp.global_requests_per_minute, clockMs);
   const perIp = keyedLimiter(config.web.mcp.ip_auth_failures_per_minute, clockMs);
   const perGrant = keyedLimiter(config.web.mcp.requests_per_minute, clockMs);
+  /**
+   * A log line on the audited answer path: a sink that throws never stands between a claimed call and its row or its
+   * answer (the line is lost, the row and the answer are not).
+   */
+  const say = (fields: Record<string, unknown>) => {
+    try {
+      log(fields);
+    } catch {
+      // A log sink that throws: the audit and the answer go on.
+    }
+  };
+  /**
+   * Token lookups in flight per address. Each one holds a token taken from the address's failed-authentication bucket
+   * before it starts (given back when the token checks out), so however many requests arrive at once, at most that
+   * bucket's size of lookups run per address; a request that finds the bucket empty while lookups are in flight waits
+   * for one to settle (a refund may free a token) instead of being refused, so valid tokens are never throttled.
+   */
+  const lookups = new Map<string, { n: number; settled: Promise<void>; wake: () => void }>();
+  const settleable = () => {
+    let wake = () => {};
+    const settled = new Promise<void>((r) => (wake = r));
+    return { settled, wake };
+  };
+  async function reserveLookup(ip: string): Promise<{ ok: boolean; retryAfterS: number }> {
+    for (;;) {
+      const got = perIp(ip);
+      if (got.ok) {
+        const l = lookups.get(ip) ?? { n: 0, ...settleable() };
+        l.n++;
+        lookups.set(ip, l);
+        return got;
+      }
+      const l = lookups.get(ip);
+      if (!l) return got;
+      await l.settled;
+    }
+  }
+  function releaseLookup(ip: string, refund: boolean): void {
+    if (refund) perIp.refund(ip);
+    const l = lookups.get(ip);
+    if (!l) return;
+    l.n--;
+    const { wake } = l;
+    if (l.n === 0) lookups.delete(ip);
+    else Object.assign(l, settleable());
+    wake();
+  }
 
   const challenge = () => `Bearer resource_metadata="${config.web.public_url ?? ""}/.well-known/oauth-protected-resource", scope="highwater:read"`;
   /** Every fixed /mcp answer the server writes itself (fixedHead: never cached). */
@@ -199,11 +268,11 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
       await insertAudit(wiring.db, row(e));
     } catch (err) {
       audited = false;
-      log({ event: "mcp_audit_failed", tool: e.tool, outcome: e.outcome, grant_id: p.grantId, ...errorFields(err) });
+      say({ event: "mcp_audit_failed", tool: e.tool, outcome: e.outcome, grant_id: p.grantId, call_id: callId, ...errorFields(err) });
     }
     const got = audited ? e : asInternal(e);
-    log({ event: "mcp_call", tool: got.tool, outcome: got.outcome, ...(got.code ? { code: got.code } : {}), rows: got.rows, admin: got.admin, ran: got.ran, delivered: got.delivered !== false, ms: Math.round(got.ms), grant_id: p.grantId, client_id: p.clientId, ...emailForLog(p.person), args: got.argNames, call_id: callId });
-    if (got.ran && (p.admin || p.operate)) log({ event: "mcp_admin_call", tool: got.tool, grant_id: p.grantId, admin: p.admin, operate: p.operate, ...emailForLog(p.person) });
+    say({ event: "mcp_call", tool: got.tool, outcome: got.outcome, ...(got.code ? { code: got.code } : {}), rows: got.rows, admin: got.admin, ran: got.ran, delivered: got.delivered !== false, ms: Math.round(got.ms), grant_id: p.grantId, client_id: p.clientId, ...emailForLog(p.person), args: got.argNames, call_id: callId });
+    if (got.ran && (p.admin || p.operate)) say({ event: "mcp_admin_call", tool: got.tool, grant_id: p.grantId, admin: p.admin, operate: p.operate, ...emailForLog(p.person) });
     // A connection already destroyed (the client left while the row was written) can never carry the answer. Node 22
     // still marks a write to it as finished (writableFinished true), so the release cannot be judged after the write.
     const gone = res.destroyed;
@@ -212,11 +281,11 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
     const stage = wrote ?? (gone ? "closed" : await released(res));
     if (!stage) return;
     const f = asInternal(got);
-    log({ event: "mcp_undelivered", tool: f.tool, outcome: f.outcome, code: f.code, ran: f.ran, delivered: false, stage, grant_id: p.grantId, client_id: p.clientId, call_id: callId });
+    say({ event: "mcp_undelivered", tool: f.tool, outcome: f.outcome, code: f.code, ran: f.ran, delivered: false, stage, grant_id: p.grantId, client_id: p.clientId, call_id: callId });
     try {
       await insertAudit(wiring.db, row(f));
     } catch (err) {
-      log({ event: "mcp_audit_failed", tool: f.tool, outcome: f.outcome, grant_id: p.grantId, stage: "follow_up", ...errorFields(err) });
+      say({ event: "mcp_audit_failed", tool: f.tool, outcome: f.outcome, grant_id: p.grantId, stage: "follow_up", call_id: callId, ...errorFields(err) });
     }
   }
 
@@ -257,14 +326,17 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
     // a post-run failure of a call that ran (an operate tool may have committed), audited with the tool's own
     // arguments and duration, never left to the handler's catch as a call that did not run.
     let ran = false;
+    // What the tool produced, once it ran: every later path (row cap, post-run failure) records it (016_mcp.sql rows).
+    let produced = { rows: 0, admin: false };
     try {
       const result: ToolResult = await t.run({ principal: p, now: at, config, readDb: wiring.readDb, mcpDb: wiring.db, log }, input);
       ran = true;
+      produced = { rows: typeof result?.rows === "number" ? result.rows : 0, admin: result?.admin === true };
       if (result.rows > config.web.mcp.max_rows) {
-        // A tool bug (each tool caps its own list): its rows are withheld (the client gets internal). `rows` is what the
-        // tool produced, as on every other path (asInternal).
-        log({ event: "mcp_tool_failed", tool: t.name, grant_id: p.grantId, stage: "row_cap", rows: result.rows, max_rows: config.web.mcp.max_rows });
-        return done({ tool: t.name, outcome: "error", code: "internal", rows: result.rows, admin: false, args: kept, argNames: names, ms: ms(), ran: true }, toolError("internal"));
+        // A tool bug (each tool caps its own list): its rows are withheld (the client gets internal). `rows` and `admin`
+        // are what the tool produced, as on every other path (asInternal).
+        say({ event: "mcp_tool_failed", tool: t.name, grant_id: p.grantId, stage: "row_cap", rows: result.rows, max_rows: config.web.mcp.max_rows });
+        return done({ tool: t.name, outcome: "error", code: "internal", ...produced, args: kept, argNames: names, ms: ms(), ran: true }, toolError("internal"));
       }
       // Freshness is best effort: when it cannot be read the result still goes out, marked not fresh with no as_of.
       let a: { as_of: string | null; fresh: boolean } = { as_of: null, fresh: false };
@@ -272,7 +344,7 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
         const runs = await readRuns(wiring.readDb);
         a = asOf(runs, config.org.time_zone, sourceFreshness(config, runs, at));
       } catch (e) {
-        log({ event: "mcp_freshness_failed", tool: t.name, grant_id: p.grantId, ...errorFields(e) });
+        say({ event: "mcp_freshness_failed", tool: t.name, grant_id: p.grantId, ...errorFields(e) });
       }
       // The envelope is spread last: a tool's data can never replace as_of, fresh, truncated or basis.
       const structured = { ...result.data, ...envelope({ as_of: a.as_of, fresh: a.fresh, truncated: result.truncated }) };
@@ -281,8 +353,10 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
       // A tool's own refusal: the fixed code, audited as bad_input (as the unknown-tool not_found above); no message.
       // The run refused, so the call did not run (no mcp_admin_call), like every other bad_input.
       if (!ran && e instanceof ToolError) return done({ tool: t.name, outcome: "bad_input", code: e.code, rows: 0, admin: false, args: kept, argNames: names, ms: ms(), ran: false }, toolError(e.code));
-      log({ event: "mcp_tool_failed", tool: t.name, grant_id: p.grantId, stage: ran ? "post_run" : "run", ...errorFields(e) });
-      return done({ tool: t.name, outcome: "error", code: "internal", rows: 0, admin: false, args: kept, argNames: names, ms: ms(), ran: true }, toolError("internal"));
+      // The row first: a log sink that throws never leaves the claimed call without its entry.
+      const out = done({ tool: t.name, outcome: "error", code: "internal", ...produced, args: kept, argNames: names, ms: ms(), ran: true }, toolError("internal"));
+      say({ event: "mcp_tool_failed", tool: t.name, grant_id: p.grantId, stage: ran ? "post_run" : "run", ...errorFields(e) });
+      return out;
     }
   }
 
@@ -478,15 +552,17 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
     const malformed = screenMalformed(body);
     server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const key = idKey(extra.requestId);
+      const t0 = performance.now();
       try {
         // A malformed call: its raw name, and arguments that are never an object (so a known tool answers bad_input).
         if (malformed.has(key)) return await callTool(p, x, malformed.get(key), null);
         return await callTool(p, x, request.params.name, request.params.arguments);
       } catch (e) {
         // callTool catches every failure from the run on; one before the run (lookup, validation, projection) still
-        // hands the exchange an entry for the row. The tool did not run.
-        log({ event: "mcp_tool_failed", tool, grant_id: p.grantId, ...errorFields(e) });
-        x.result({ tool, outcome: "error", code: "internal", rows: 0, admin: false, args: {}, argNames: [], ms: 0, ran: false });
+        // hands the exchange an entry for the row (first: a log sink that throws never stands before it). The tool did
+        // not run. (When callTool already handed its entry, this one is ignored.)
+        x.result({ tool, outcome: "error", code: "internal", rows: 0, admin: false, args: {}, argNames: [], ms: performance.now() - t0, ran: false });
+        say({ event: "mcp_tool_failed", tool, grant_id: p.grantId, ...errorFields(e) });
         return toolError("internal");
       }
     });
@@ -517,9 +593,10 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
     // first, before any token lookup, so a flood of bad tokens is cut before database work; a valid token never counts,
     // so bots that share an address are not throttled by it. No principal: logged, not audited. Like every 429: ran
     // false, delivered true (the 429 is handed to the connection; this line is not watched further).
-    const ip = requestIp(req, cloudflareOn);
+    const ip = ipBucket(requestIp(req, cloudflareOn));
     const fromIp = perIp.peek(ip);
-    if (!fromIp.ok) {
+    // Lookups in flight hold tokens they may give back: the request waits for them below rather than refused here.
+    if (!fromIp.ok && !lookups.has(ip)) {
       log({ event: "mcp_call", outcome: "rate_limited", limit: "ip", retry_after_s: fromIp.retryAfterS, ran: false, delivered: true });
       tooMany(res, fromIp.retryAfterS);
       return true;
@@ -529,18 +606,30 @@ export function mcpEndpoint(o: McpEndpointOptions): (req: IncomingMessage, res: 
       answer(res, 405, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "method not allowed" } }, { Allow: "POST" });
       return true;
     }
-    let resolved: Awaited<ReturnType<typeof resolvePrincipal>>;
+    // One failed authentication is taken from the address before the token is checked: no or a malformed token counts
+    // at once (no lookup); a token's lookup holds its token until it settles (reserveLookup), given back when it checks
+    // out (or the lookup itself failed), so parallel bad tokens cannot run more lookups than the bucket holds.
+    const bearer = bearerOf(req.headers.authorization);
+    const taken = bearer ? await reserveLookup(ip) : perIp(ip);
+    if (!taken.ok) {
+      log({ event: "mcp_call", outcome: "rate_limited", limit: "ip", retry_after_s: taken.retryAfterS, ran: false, delivered: true });
+      tooMany(res, taken.retryAfterS);
+      return true;
+    }
+    let resolved: Awaited<ReturnType<typeof resolvePrincipal>> | null = null;
     try {
-      resolved = await resolvePrincipal(wiring.db, config, bearerOf(req.headers.authorization), now());
+      resolved = await resolvePrincipal(wiring.db, config, bearer, now());
     } catch (e) {
       // The token lookup itself failed (a database error): no principal, so logged, not audited; a fixed answer.
       log({ event: "mcp_request_failed", stage: "principal", ...errorFields(e) });
       internalError(res);
       return true;
+    } finally {
+      // Only a failed authentication keeps its token (a valid token, or a lookup that failed, gives it back).
+      if (bearer) releaseLookup(ip, resolved == null || !("fail" in resolved));
     }
     if ("fail" in resolved) {
-      // One failed authentication for the address (no or malformed token: no lookup; a bad token: one lookup).
-      perIp(ip);
+      // The failed authentication was counted above (no or malformed token: no lookup; a bad token: one lookup).
       log({ event: "mcp_auth_failed", reason: resolved.fail, path: "/mcp", ...(resolved.grantId != null ? { grant_id: resolved.grantId } : {}) });
       unauthorized(res);
       return true;

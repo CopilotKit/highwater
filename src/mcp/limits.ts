@@ -9,6 +9,8 @@ export interface KeyedLimiter {
   size(): number;
   /** Whether the key has a token now, without taking it (and when it will, if not). */
   peek(key: string): { ok: boolean; retryAfterS: number };
+  /** Give back one token taken from the key (never above a full bucket). */
+  refund(key: string): void;
 }
 
 export function keyedLimiter(perMinute: number, clock: () => number = Date.now, idleSweepMs = 10 * 60_000): KeyedLimiter {
@@ -40,5 +42,9 @@ export function keyedLimiter(perMinute: number, clock: () => number = Date.now, 
     const tokens = Math.min(perMinute, b.tokens + (clock() - b.at) * perMs);
     return tokens >= 1 ? { ok: true, retryAfterS: 0 } : { ok: false, retryAfterS: wait(tokens) };
   };
-  return Object.assign(limit, { size: () => buckets.size, peek });
+  const refund = (key: string) => {
+    const b = buckets.get(key);
+    if (b) b.tokens = Math.min(perMinute, b.tokens + 1);
+  };
+  return Object.assign(limit, { size: () => buckets.size, peek, refund });
 }

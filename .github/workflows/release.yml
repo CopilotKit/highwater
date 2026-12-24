@@ -88,6 +88,44 @@ jobs:
           node scripts/release-notes.ts "$VERSION" > "$RUNNER_TEMP/notes.md"
           gh release create "v${VERSION}" --target "$SHA" --title "v${VERSION}" --notes-file "$RUNNER_TEMP/notes.md" --latest
 
+  # Publishes @copilotkit/highwater to npm with npm trusted publishing (GitHub OIDC, no token), the same way
+  # CopilotKit/aimock publishes. It runs with a release, and on a manual run, so a release whose publish failed
+  # can be published later. A version npm already has is skipped.
+  npm:
+    name: "release: publish to npm"
+    needs: check
+    if: needs.check.outputs.tagged == 'false' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Node 24 carries npm 11, which trusted publishing needs (11.5.1 or later).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - id: npm
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if npm view "@copilotkit/highwater@${VERSION}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "@copilotkit/highwater@${VERSION} is already on npm"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.npm.outputs.published == 'false'
+        run: npm ci --ignore-scripts
+      - if: steps.npm.outputs.published == 'false'
+        run: npm run build
+      - if: steps.npm.outputs.published == 'false'
+        run: npm publish
+
   # A tag created with the workflow token does not start other workflows, so the image is built here by calling
   # the docker workflow directly.
   docker:

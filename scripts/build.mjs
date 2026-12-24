@@ -17,8 +17,9 @@ await build({
   outExtension: { ".js": ".mjs" },
   // pg's native binding is optional and not used.
   external: ["pg-native"],
-  // Some dependencies call require(); give the ES module bundle one.
-  banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+  // The shebang makes dist/highwater.mjs runnable as the npm bin. Some dependencies call require(); give the ES
+  // module bundle one.
+  banner: { js: "#!/usr/bin/env node\nimport { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
   logLevel: "warning",
 });
 cpSync("migrations", "dist/migrations", { recursive: true });

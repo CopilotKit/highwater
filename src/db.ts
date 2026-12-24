@@ -23,9 +23,12 @@ const noLog: DbLog = () => {};
 /**
  * A pool of up to 4 connections. An idle pooled connection that drops (a database restart, a proxy idle
  * kill) is logged as `db_pool_error`: with no listener pg raises it as an uncaught error and the process dies.
+ * `statementTimeoutMs` sets statement_timeout on every connection of the pool (the MCP read pool: 5000); `max`
+ * changes the pool size. Without options the pool is exactly as before.
  */
-export function connect(url: string, log: DbLog = noLog): Db {
-  const pool = new pg.Pool({ connectionString: url, max: 4 });
+export function connect(url: string, log: DbLog = noLog, opts: { statementTimeoutMs?: number; max?: number } = {}): Db {
+  const timeout = opts.statementTimeoutMs != null ? { options: `-c statement_timeout=${Math.floor(opts.statementTimeoutMs)}` } : {};
+  const pool = new pg.Pool({ connectionString: url, max: opts.max ?? 4, ...timeout });
   pool.on("error", (e) => log({ event: "db_pool_error", name: e.name, code: "code" in e ? e.code : undefined }));
   return pool;
 }

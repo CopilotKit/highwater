@@ -531,6 +531,31 @@ describe("MCP collector housekeeping (real Postgres 18)", { skip: !DB ? "TEST_DA
     assert.deepEqual(st, { state: "failed", result: "not_applicable" });
   });
 
+  test("mcp_daily: a call whose release failed (first row plus a follow-up row, same call_id) counts once", async () => {
+    const b = await base();
+    const now = b.clock.now;
+    const row = async (callId: string, tool: string, outcome: string, admin: boolean, delivered: boolean) =>
+      b.owner.query(
+        "insert into mcp_audit (call_id, at, grant_id, client_id, person, tool, outcome, admin, ran, delivered, ms) values ($1, $2, 1, 'c', 'avery@example.com', $3, $4, $5, true, $6, 5)",
+        [callId, ago(now, HOUR), tool, outcome, admin, delivered],
+      );
+    // A normal admin call.
+    await row("00000000-0000-4000-8000-000000000001", "spend_summary", "ok", true, true);
+    // An admin call that ran ok, then its release failed: the follow-up row keeps tool and admin, outcome error.
+    await row("00000000-0000-4000-8000-000000000002", "spend_summary", "ok", true, true);
+    await row("00000000-0000-4000-8000-000000000002", "spend_summary", "error", true, false);
+    // A denied call whose release failed.
+    await row("00000000-0000-4000-8000-000000000003", "forecast", "denied_scope", false, true);
+    await row("00000000-0000-4000-8000-000000000003", "forecast", "error", false, false);
+    await mcpHousekeeping(opts(b));
+    const daily = events(b, "mcp_daily");
+    assert.equal(daily.length, 1);
+    assert.deepEqual(daily[0].calls, { forecast: 1, spend_summary: 2 }, "one call per call_id, not one per row");
+    assert.equal(daily[0].admin_calls, 2, "admin calls counted per call_id");
+    assert.equal(daily[0].denied, 1);
+    assert.equal(daily[0].rate_limited, 0);
+  });
+
   test("mcp_daily: a failing count query leaves no marker, so the next run that day still logs the line", async () => {
     const b = await base();
     const now = b.clock.now;

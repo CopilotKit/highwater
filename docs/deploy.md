@@ -5,7 +5,7 @@ highwater is one image with several commands. A deployment has three parts:
 | Part | Command | How it runs |
 |---|---|---|
 | Collector | `collect` | Once an hour (cron), runs once and exits. Migrates the database first |
-| Web | `web` | Long-running. `/livez` (200 when the process is up and the database answers `select 1`, else 503) and `/healthz` (200 when there is at least one enabled source that collects and each has a good read within its allowed lag; 503 otherwise, and when the database cannot be read. Push sources such as `claude-code` do not count, so a config with only push sources enabled gets 503) stay open; everything else is behind sign-in |
+| Web | `web` | Long-running. `/livez` (200 when the process is up and the database answers `select 1`, else 503) and `/healthz` (200 when there is at least one enabled source that collects and each has a good read within its allowed lag; 503 otherwise, and when the database cannot be read. Push sources such as `claude-code` do not count, so a config with only push sources enabled gets 503) stay open. Also outside sign-in, each with its own check: push endpoints (ingest key), `/slack/actions` (Slack signature) and, with `web.mcp.enabled`, `/mcp` (bearer token), the OAuth metadata and `/oauth/register`, `/oauth/token`, `/oauth/revoke` and `/oauth/device_authorization` ([reference.md](reference.md#mcp)). Everything else is behind sign-in, including `/oauth/authorize`, `/oauth/device` and `/grants` |
 | Database | | Postgres 16 or later |
 
 Optional: `runway` (the AI key runway monitor) on its own schedule.
@@ -47,7 +47,10 @@ Use one login per role, so each service can do only what it needs:
   grant usage on schema public to highwater_ro;
   grant select on all tables in schema public to highwater_ro;
   alter default privileges in schema public grant select on tables to highwater_ro;
+  -- The MCP tables hold token hashes, grants and the audit log: the read-only login must not read them.
+  revoke all on mcp_client, mcp_auth_code, mcp_device_code, mcp_grant, mcp_token, mcp_audit, mcp_action_request from highwater_ro;
   ```
+  Migration 016 creates the `mcp_*` tables and revokes them from `highwater_ro`. `grant select on all tables` gives them back, so run the `revoke` line every time you run that grant (leave it out only on a database the collector has not migrated to 016 yet, where the tables do not exist).
 - **Push ingest** (only if you use a push source such as `claude-code`): `OTLP_DATABASE_URL` on the web service, plus `HIGHWATER_OTLP_KEY` (the bearer key senders use). Row-level security keeps this login to its own connector's rows. Run after the collector has migrated:
   ```sql
   create role highwater_push login password '<generate>';
@@ -76,6 +79,17 @@ Use one login per role, so each service can do only what it needs:
   -- The month-end page's "Prepaid" switch (admins only).
   grant select, insert, update, delete on prepaid_credits to highwater_review;
   ```
+- **MCP** (optional: `/mcp` and its OAuth server for bots, `web.mcp.enabled`; [reference.md](reference.md#mcp)): `MCP_DATABASE_URL` on the web service. This login can only write the `mcp_*` tables (clients, codes, grants, tokens, the audit log, operate requests). It has no rights on spend or alert tables: tools read spend data through the read-only login. Run after the collector has migrated (016 creates the tables):
+  ```sql
+  create role highwater_mcp login password '<generate>';
+  grant connect on database <db> to highwater_mcp;
+  grant usage on schema public to highwater_mcp;
+  grant select, insert, update on mcp_client, mcp_auth_code, mcp_device_code, mcp_grant, mcp_token, mcp_action_request to highwater_mcp;
+  -- The audit log is append-only: insert only (no select, update or delete).
+  grant insert on mcp_audit to highwater_mcp;
+  grant usage on sequence mcp_grant_id_seq, mcp_audit_id_seq, mcp_action_request_id_seq to highwater_mcp;
+  ```
+  Before you set `web.mcp.enabled: true`, check as `highwater_ro`: `select 1 from mcp_token limit 1`, and the same for `mcp_audit` and `mcp_action_request`, must each fail with a permission error. If any succeeds, stop: run the `revoke` line above and check again. Then check as the schema owner: `select has_table_privilege('highwater_mcp', 'mcp_audit', 'UPDATE'), has_table_privilege('highwater_mcp', 'mcp_audit', 'DELETE')` must return `false, false`. If either is true, run `revoke update, delete on mcp_audit from highwater_mcp` and check again. The collector, as the schema owner, deletes old `mcp_*` rows; `highwater_mcp` never deletes. Because the audit log is append-only, a call whose answer fails to reach the connection after its row is written gets a second row, never a changed one: the same `call_id`, `delivered` false, outcome `error` (see `mcp_undelivered` under [Logs](#logs)). Read a call as its rows by `call_id`; the last row is what the client got.
 
 ## Finance reviewers' digest of personal-looking charges
 
@@ -212,4 +226,28 @@ Every service logs one JSON object per line. Search for `"event":"<name>"` in yo
 | `cloudflare_ignored` | `HIGHWATER_CLOUDFLARE` is set in local mode, which does not read it | `reason` |
 | `claude_code_derived` / `reported_written` | Claude Code pushes summed (each push; rederive) | `pushes`, `rows`, `people` (a count), `models` |
 | `web_claude_code` / `claude_code_over_billed` | The Claude Team page's Claude Code section; reported cost above the billed extra usage | `reported`, `billed`, `unattributed`, `admin`; `over` |
+| `web_listening` | The web service listens. `mcp` is true when `/mcp` and its OAuth routes are served | `port`, `host`, `auth`, `cloudflare`, `pushes`, `reviews`, `slack_actions`, `mcp` |
+| `mcp_disabled` | `web.mcp.enabled` is true but the MCP is off: no `web.auth`, local mode, or no `MCP_DATABASE_URL` | `reason` |
+| `mcp_call` | Each `/mcp` tool call, and each 429 (per-address limit on failed authentications: before the token check; global limit: no person) | `tool`, `outcome` (ok, denied_scope, rate_limited, bad_input, error), `code`, `rows` (the rows the tool produced), `admin`, `ran` (the tool ran), `delivered` (the answer was released to the connection), `ms`, `grant_id`, `client_id`, the person as domain and short hash, `args` (argument names only, never values), `call_id` (the `mcp_audit.call_id` of its row); a per-address or global 429 has only `outcome`, `limit` (`ip` or `global`), `retry_after_s`, `ran` (false) and `delivered` (true) |
+| `mcp_admin_call` | A tool ran with the admin or operate flag. Alert on it while `admin_scope_grantable` is false | `tool`, `grant_id`, `admin`, `operate`, the person as domain and short hash |
+| `mcp_auth_failed` | A token, code or refresh was refused. Alert on more than 20 in 10 minutes | `reason` (no_token, unknown_token, expired, revoked, grant_expired, grant_idle, person_not_authorized, wrong_resource, wrong_client, bad_code, pkce_mismatch), `path` or `client_id`, `grant_id` when known |
+| `mcp_tool_failed` / `mcp_request_failed` | A tool threw (the caller gets the fixed code `internal`); a `/mcp` request failed outside a tool (500) | `tool`, `grant_id`, `stage` (`run`, `post_run`, or `row_cap`: the tool returned more than `max_rows` rows, logged with `rows` and `max_rows`), `error`, `name`, `code` |
+| `mcp_audit_failed` | The audit row of a tool call could not be written (the caller gets the fixed code `internal`) | `tool`, `outcome`, `grant_id`, `error`, `name`, `code` |
+| `mcp_undelivered` | A tool call's answer failed to reach the connection after its audit row was written; a follow-up `mcp_audit` row with the same `call_id` and `delivered` false is appended | `tool`, `outcome` (error), `code` (internal), `ran`, `delivered` (false), `stage` (closed, replay, fixed, send), `grant_id`, `client_id`, `call_id` |
+| `mcp_freshness_failed` | A tool's freshness could not be read; the result still goes out, marked not fresh with no `as_of` | `tool`, `grant_id`, `error`, `name`, `code` |
+| `mcp_register` | A client registered at `/oauth/register` | `client_id`, `auth_method`, `grant_types`, `redirect_hosts` (never the name the client gave) |
+| `mcp_authorize` | `/oauth/authorize` showed the consent screen, or refused the request | `client_id`, `outcome` (consent, or the OAuth error), `scopes`, the person as domain and short hash |
+| `mcp_device_authorize` | A headless client got a device code and user code | `client_id`, `scopes` |
+| `mcp_consent` | The consent form was posted (`flow: device` on `/oauth/device`) | `client_id`, `outcome` (approved, denied, bad_nonce, invalid_scope, stale, or the OAuth error), `scopes`, `detail`, the person as domain and short hash |
+| `mcp_token_issued` | A code or an approved device code was exchanged for the first tokens: a grant starts | `grant_type`, `grant_id`, `client_id`, `scopes`, the person as domain and short hash |
+| `mcp_refresh` | A refresh token was used and rotated | `grant_id`, `client_id`, the person as domain and short hash |
+| `mcp_refresh_reuse` | A used refresh token came back: the grant is revoked. Alert on every one | `grant_id`, `client_id` |
+| `mcp_revoke` | A grant was revoked: by its app (`/oauth/revoke`), by its person or an admin on `/grants`, or "Revoke all"; or a revoke on `/grants` was refused | `grant_id` (`all` for "Revoke all"), `reason` (client, user, admin), `outcome` (revoked, not_found), `detail`, `nonce` (why the nonce did not open, with `detail: bad_nonce`), `count`, the person as domain and short hash |
+| `mcp_rate_limited` | An OAuth endpoint refused a request over its per-address limit, or a registration over the per-address client cap (429) | `endpoint`, `retry_after_s` |
+| `mcp_oauth_error` / `mcp_grants_error` | An OAuth endpoint or the `/grants` page failed (500) | `endpoint` (OAuth only), `error`, `name`, `code` |
+| `mcp_action_applied` | `collect` applied a queued operate request (`request_collect`, `acknowledge_alert`) after its own collect | `id`, `action` (collect, acknowledge), `result` (acknowledged, not_applicable, collected, collect_failed, collect_error, error) |
+| `mcp_cleanup` | Each `collect`: old `mcp_*` rows deleted | counts: `auth_codes`, `device_codes`, `tokens`, `grants`, `action_requests`, `clients`, `audit` |
+| `mcp_housekeeping_failed` | MCP housekeeping after `collect` (queued requests, cleanup, `mcp_daily`) failed; the collect and its exit code stand | `error`; `message`, `code`, `stack` for an unexpected error |
+| `mcp_housekeeping_stage_failed` | One MCP housekeeping stage after `collect` failed; the next stage still runs | `stage` (actions, cleanup, daily), `code` (a SQLSTATE, else `error`) |
+| `mcp_daily` | The first `collect` of each day: MCP use in the last 24 hours (counts only) | `day`, `calls` (per tool), `denied`, `rate_limited`, `active_grants`, `admin_calls`, `action_requests` |
 

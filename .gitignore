@@ -4,3 +4,5 @@ dist/
 .env
 .env.*
 !.env.example
+# Local red-green evidence from development runs: pasted into PR bodies, never committed.
+.redgreen/

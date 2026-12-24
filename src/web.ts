@@ -9,6 +9,8 @@ import { REVIEW_PATH, reviewEndpoint } from "./dashboard/review.ts";
 import { mayOpen } from "./dashboard/serve.ts";
 import { ALWAYS_ACCRUE_PATH, alwaysAccrueEndpoint, PREPAID_CREDITS_PATH, prepaidCreditsEndpoint } from "./dashboard/v2/index.ts";
 import { sourceFreshness } from "./freshness.ts";
+import { createMcp } from "./mcp/index.ts";
+import type { McpWiring } from "./mcp/types.ts";
 import { PRODUCT } from "./name.ts";
 import { errorDetail, safeError } from "./errors.ts";
 
@@ -43,6 +45,11 @@ export interface WebOptions {
   cloudflare?: CloudflareLock | null;
   /** The dashboard's clock (dashboard/index.ts). Tests may pin it; default the system clock. */
   now?: () => Date;
+  /**
+   * The MCP (mcp/index.ts, web.mcp): its two logins, the tools for this config and the session secret. Used only with
+   * a login gate, outside local mode and with web.mcp.enabled; otherwise /mcp, /oauth/* and /grants are plain 404s.
+   */
+  mcp?: McpWiring | null;
 }
 
 /** Without a login, the server listens here only: nothing outside the machine can reach it. */
@@ -52,8 +59,10 @@ const LOCAL_ONLY_HOST = "127.0.0.1";
  * GET /livez (database reachable) and /healthz (every source's data is fresh), open to the host's checks.
  * Push sources (Connector.receive, receive.ts) take their POSTs with their own ingest key, e.g. Claude Code's usage at
  * /otlp/v1/metrics; the other paths under their prefix are refused. Old dashboard addresses (/v2/..., v1's /payments) answer 301 to the page that replaced them: the target is
- * itself behind the login, so this shows nothing. Everything else passes through the login gate first; with no
- * login configured it is 404 and the server binds 127.0.0.1 only (fail closed).
+ * itself behind the login, so this shows nothing. Also before the login gate: POST /slack/actions (Slack's signature)
+ * and, with the MCP on, its public routes (/mcp with its own bearer token, the OAuth metadata, /oauth/register, /token,
+ * /revoke and /device_authorization). Everything else passes through the login gate first; with no login configured
+ * it is 404 and the server binds 127.0.0.1 only (fail closed).
  */
 export function startWeb(o: WebOptions): Server {
   const { config, db, log, auth } = o;
@@ -112,6 +121,10 @@ export function startWeb(o: WebOptions): Server {
   if (local && cloudflare) throw new Error("local mode serves this machine only: it never runs behind Cloudflare");
   const host = local ? local.host : auth ? undefined : LOCAL_ONLY_HOST;
   if (!auth) log({ event: "web_auth_disabled", host: LOCAL_ONLY_HOST, reason: "no web.auth in the config: listening on 127.0.0.1 only and serving /livez and /healthz only" });
+  // The MCP: only behind a real login gate (its consent needs a signed-in person), never in local mode.
+  const mcpOff = !config.web.mcp.enabled ? null : !auth ? "no web.auth" : local ? "local mode" : !o.mcp ? "no MCP wiring (MCP_DATABASE_URL)" : null;
+  if (mcpOff) log({ event: "mcp_disabled", reason: mcpOff });
+  const mcp = config.web.mcp.enabled && auth && !local && o.mcp ? createMcp({ config, wiring: o.mcp, log, now: o.now ?? (() => new Date()), cloudflareOn: cloudflare != null }) : null;
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     // Local mode serves this machine only: a local socket peer, a local Host (no DNS rebinding) and no proxy header.
@@ -141,6 +154,8 @@ export function startWeb(o: WebOptions): Server {
     for (const push of o.pushes ?? []) if (await push(req, res, url)) return;
     // The reviewers' digest buttons: authorized by Slack's signature (never a login).
     if (o.slackActions && (await o.slackActions(req, res, url))) return;
+    // The MCP's public routes: OAuth metadata and endpoints, and /mcp (its own bearer auth), before the login gate.
+    if (mcp && (await mcp.public(req, res, url))) return;
     if (!auth) return notFound(res);
     const moved = movedPath(url.pathname, pages);
     if (moved) {
@@ -154,6 +169,8 @@ export function startWeb(o: WebOptions): Server {
       return null;
     });
     if (!user) return;
+    // The MCP's signed-in routes: /oauth/authorize, /oauth/device and /grants.
+    if (mcp && (await mcp.gated(req, res, url, user))) return;
     // A review (admins only: the handler answers anyone else 404, like an admin-only page).
     const review = reviewCharge ? REVIEW_PATH.exec(url.pathname) : null;
     if (reviewCharge && review) return reviewCharge(req, res, user, review[1]);
@@ -175,5 +192,5 @@ export function startWeb(o: WebOptions): Server {
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end("server error\n");
       else res.destroy();
     });
-  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", cloudflare: cloudflare?.mode ?? "off", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null, slack_actions: o.slackActions != null }));
+  }).listen(o.port, host, () => log({ event: "web_listening", port: o.port, host: host ?? "all", auth: local ? "local" : config.web.auth?.provider ?? "none", cloudflare: cloudflare?.mode ?? "off", pushes: o.pushes?.length ?? 0, reviews: reviewCharge != null, slack_actions: o.slackActions != null, mcp: mcp != null }));
 }

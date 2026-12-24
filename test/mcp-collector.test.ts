@@ -5,7 +5,7 @@
  * S15's), and the runner concurrency rule of section 8.4 (two runs started together apply each request once).
  */
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { after, describe, test } from "node:test";
 import { mcpHousekeeping, type HousekeepingOptions } from "../src/mcp/collector.ts";
 import { oauthRoutes } from "../src/mcp/oauth.ts";
@@ -539,14 +539,16 @@ describe("MCP collector housekeeping (real Postgres 18)", { skip: !DB ? "TEST_DA
         "insert into mcp_audit (call_id, at, grant_id, client_id, person, tool, outcome, admin, ran, delivered, ms) values ($1, $2, 1, 'c', 'avery@example.com', $3, $4, $5, true, $6, 5)",
         [callId, ago(now, HOUR), tool, outcome, admin, delivered],
       );
+    // Three distinct calls; a follow-up row reuses its call's id.
+    const [normal, released, denied] = [randomUUID(), randomUUID(), randomUUID()];
     // A normal admin call.
-    await row("00000000-0000-4000-8000-000000000001", "spend_summary", "ok", true, true);
+    await row(normal, "spend_summary", "ok", true, true);
     // An admin call that ran ok, then its release failed: the follow-up row keeps tool and admin, outcome error.
-    await row("00000000-0000-4000-8000-000000000002", "spend_summary", "ok", true, true);
-    await row("00000000-0000-4000-8000-000000000002", "spend_summary", "error", true, false);
+    await row(released, "spend_summary", "ok", true, true);
+    await row(released, "spend_summary", "error", true, false);
     // A denied call whose release failed.
-    await row("00000000-0000-4000-8000-000000000003", "forecast", "denied_scope", false, true);
-    await row("00000000-0000-4000-8000-000000000003", "forecast", "error", false, false);
+    await row(denied, "forecast", "denied_scope", false, true);
+    await row(denied, "forecast", "error", false, false);
     await mcpHousekeeping(opts(b));
     const daily = events(b, "mcp_daily");
     assert.equal(daily.length, 1);

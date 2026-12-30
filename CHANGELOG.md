@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.12.3 (2026-12-30)
 
 - **A vendor's passing failure no longer fails the run.** When a vendor's API fails and the source had a good read recently, `collect` logs `source_failed` with the error, exits 0 and pings the heartbeat. It exits 1 from when the stale-source alert opens: no good read for `checks.stale_source.lag_factor` (default 2) times the source's interval, or no good read ever. A missing env var, a setting the connector refuses, a storage or derive failure, a failed post and a crash still exit 1 at once. A source read once a day can fail for up to 48 hours before the run exits 1.
 

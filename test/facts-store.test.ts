@@ -109,9 +109,47 @@ describe("stored spend on Postgres", { skip: !URL_ ? "TEST_DATABASE_URL not set"
     assert.equal(await stored("depot"), 200);
   });
 
-  it("a run where a due source failed is not good (the heartbeat does not ping)", async () => {
+  it("a source whose env var is not set makes the run not good at once (the heartbeat does not ping)", async () => {
+    await goodRead("gh", 1);
     const res = await run(vendors(() => ({}), () => ({})), ["depot", "gh"], { TEST_DEPOT: "placeholder" });
     assert.deepEqual(res.sources.map((s) => s.state), ["ok", "failed"]);
+    assert.equal(res.good, false);
+  });
+
+  /** A good read of `connector` that started `hoursAgo`. */
+  const goodRead = (connector: string, hoursAgo: number) =>
+    db.query("insert into collector_run (connector, started_at, finished_at, ok) values ($1, $2, $2, true)", [connector, new Date(NOW.getTime() - hoursAgo * 3_600_000)]);
+  /** Depot answers, GitHub's API fails. */
+  const githubDown: FetchLike = async (url, init) => (url.includes("depot.dev") ? vendors(() => ({}), () => ({}))(url, init) : { ok: false, status: 400, json: async () => ({}) });
+
+  it("a vendor failure within the stale limit is reported and the run stays good", async () => {
+    await goodRead("gh", 1);
+    const res = await run(githubDown, ["depot", "gh"]);
+    const gh = res.sources.find((s) => s.connector === "gh")!;
+    assert.equal(gh.state, "failed");
+    assert.match(gh.reason!, /HTTP 400/);
+    assert.equal(res.good, true);
+  });
+
+  it("a vendor failure past the stale limit makes the run not good, from the run that opens the stale-source alert", async () => {
+    await goodRead("gh", 2);
+    const res = await run(githubDown, ["depot", "gh"]);
+    assert.equal(res.good, false);
+    assert.equal((await db.query("select 1 from alert where check_name = 'stale_source' and scope_key = 'source:gh'")).rows.length, 1);
+  });
+
+  it("a vendor failure of a source that never had a good read makes the run not good at once", async () => {
+    const res = await run(githubDown, ["depot", "gh"]);
+    assert.deepEqual(res.sources.map((s) => s.state).sort(), ["failed", "ok"]);
+    assert.equal(res.good, false);
+  });
+
+  it("a storage failure in a source's read makes the run not good at once, within the stale limit too", async () => {
+    await goodRead("gh", 1);
+    await db.query("alter table raw_record add constraint refuse_gh check (connector <> 'gh')");
+    const line = { date: "2026-12-11T00:00:00Z", product: "actions", sku: "linux", quantity: 1, unitType: "Minutes", grossAmount: 1, discountAmount: 0, netAmount: 1, repositoryName: "web" };
+    const res = await run(vendors(() => ({}), () => ({ usageItems: [line] })), ["depot", "gh"]);
+    assert.equal(res.sources.find((s) => s.connector === "gh")!.state, "failed");
     assert.equal(res.good, false);
   });
 

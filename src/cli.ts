@@ -146,7 +146,12 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       // closed history is paid, and only for the run a person started on purpose.
       const { backfillFrom: _backfillFrom, refetchFrom: _refetchFrom, refetch: _refetch, ...requestOptions } = collectOptions;
       try {
-        await mcpHousekeeping({ config, db, env, now, log: jsonLog, collect: (only) => collectOnce({ ...requestOptions, only, force: true }) });
+        // A person asked for this read: any failed source makes it a failed one, also a passing failure.
+        const collect = async (only: string[] | undefined) => {
+          const s = await collectOnce({ ...requestOptions, only, force: true });
+          return { ...s, good: s.good && !s.sources.some((x) => x.state === "failed") };
+        };
+        await mcpHousekeeping({ config, db, env, now, log: jsonLog, collect });
       } catch (e) {
         jsonLog({ event: "mcp_housekeeping_failed", error: e instanceof Error ? e.message : "unknown error", ...errorDetail(e) });
       }

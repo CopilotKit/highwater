@@ -25,7 +25,7 @@ import {
 import { clearFailures, markFailureWarned, recordFailure } from "../dedupe.ts";
 import { rawPair } from "../connectors/raw.ts";
 import { BUDGET_GAP, budgetGap, pastDeadline, readClock } from "../connectors/read-loop.ts";
-import { errorDetail, errorFields, safeError } from "../errors.ts";
+import { ConnectorError, errorDetail, errorFields, safeError } from "../errors.ts";
 import { loadCoverage, mergeRanges, rawKeys, rawRecord, writeRaw } from "../raw-store.ts";
 import type { NotionApi } from "../notion-http.ts";
 import { rewritePage, updateServiceRow, upsertAlerts } from "../outputs/notion.ts";
@@ -136,6 +136,8 @@ export interface SourceResult {
   firstRead?: boolean;
   /** Parts of a good read that failed (FetchOutput.gaps): read again next run. */
   gaps?: number;
+  /** Failed in the read of the vendor itself, not in highwater's config, storage or derive. */
+  vendorFailed?: true;
 }
 
 /** Gaps shown at most, in collector_run.gaps (the digest and the dashboard show it); the rest are counted. */
@@ -212,8 +214,9 @@ export function gapText(gaps: ReadGap[]): string | null {
 
 export interface CollectSummary {
   /**
-   * No due source failed, one has a good read (this run or before), and every message that had a channel went out as
-   * configured: a digest that went as text because its chart could not be drawn or uploaded counts as a failed post.
+   * No due source failed (a failed vendor read counts only once the source is stale: evaluate.ts staleConditions), one
+   * has a good read (this run or before), and every message that had a channel went out as configured: a digest that
+   * went as text because its chart could not be drawn or uploaded counts as a failed post.
    */
   good: boolean;
   sources: SourceResult[];
@@ -308,6 +311,17 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
     // marked covered, so the next run reads those days again; the records read are stored all the same.
     const gaps: ReadGap[] = [];
     let gapFrom: string | null = null;
+    // Whose failure it is, if the read fails: the vendor's, or highwater's own (its database, a derive).
+    let vendorFailed = false;
+    let storeFailed = false;
+    const fromStore = async <T>(p: Promise<T>): Promise<T> => {
+      try {
+        return await p;
+      } catch (e) {
+        storeFailed = true;
+        throw e;
+      }
+    };
     try {
       for (const range of chunks) {
         // The time budget is used: the chunks left are not read (a gap; the next run reads on from the first of them).
@@ -320,7 +334,11 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
         }
         const window = { from: range.from, to: range.to, backfill: plan.mode !== "incremental" };
         const retrying = retries.filter((r) => r.next > nowIso).map((r) => ({ from: r.from, to: r.to }));
-        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => rawKeys(o.db, k.id, kind), storedRecord: (kind, key) => rawRecord(o.db, k.id, kind, key), retrying, deadline });
+        const f = await pair.fetch({ id: k.id, options: k.options, secrets, window, now: o.now, fetchImpl: o.fetchImpl, log: o.log, readCache, storedKeys: (kind) => fromStore(rawKeys(o.db, k.id, kind)), storedRecord: (kind, key) => fromStore(rawRecord(o.db, k.id, kind, key)), retrying, deadline }).catch((e: unknown) => {
+          // A ConnectorError is the connector's own refusal, nearly always a credential or setting: not a vendor's outage.
+          vendorFailed = !storeFailed && !(e instanceof ConnectorError);
+          throw e;
+        });
         // The connector's covered days: from earlier when it reads whole months, to earlier when its last days can still
         // change (they are not marked read, so the next run reads them again).
         const read = f.covered ? { from: f.covered.from < range.from ? f.covered.from : range.from, to: f.covered.to < range.to ? f.covered.to : range.to } : range;
@@ -358,19 +376,22 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
       const err = safeError(e);
       // Chunks already stored are derived now, so their facts are there; the next run reads on from their high-water mark.
       if (stored) {
+        let held = false;
         try {
           const floor = await rebuildLower(o, k);
           // All of it below where a rebuild in progress got to: those days keep their stored facts.
-          if (floor && stored.to < floor) throw new Error(`the days read are below the rebuild in progress (from ${floor})`);
+          held = floor != null && stored.to < floor;
+          if (held) throw new Error(`the days read are below the rebuild in progress (from ${floor})`);
           const d = await deriveAndStore(o, k, stored, unreadable, floor);
           o.log({ event: "source_read_partial", connector: k.id, mode: plan.mode, from: stored.from, to: stored.to, ...d.facts_written, reason: "the read failed after these days were stored; the next run reads on from them" });
         } catch (de) {
+          if (!held) vendorFailed = false; // the derive failed too: highwater's own failure
           o.log({ event: "source_partial_derive_failed", connector: k.id, from: stored.from, to: stored.to, ...errorFields(de) });
         }
       }
       await finishRun(o.db, runId, false, 0, 0, null, err);
       o.log({ event: "source_failed", connector: k.id, mode: plan.mode, from, to: today, backfill: plan.mode !== "incremental", ...errorFields(e), duration_ms: Date.now() - started });
-      out.push({ connector: k.id, state: "failed", reason: err });
+      out.push({ connector: k.id, state: "failed", reason: err, ...(vendorFailed ? { vendorFailed } : {}) });
     } finally {
       readCache.clear();
       budget.spent.set(k.id, readClock.now() - readStart);
@@ -814,8 +835,11 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   const notion = await writeNotion(o, plan, stored, ctx, digestText, set, runs, local.date);
   if (notion.warnFailed) failedPosts++;
 
-  const sourceFailed = sources.some((s) => s.state === "failed");
-  // The heartbeat is the dead-man switch: a failing source must stop it, even when another source read.
+  // The heartbeat is the dead-man switch: a source that stays broken must stop it, even when another source read. A
+  // vendor's passing failure does not: it counts from when the stale-source check opens (at once for a source with no
+  // good read ever). highwater's own failure (config, storage, derive) always counts.
+  const stale = new Set(conditions.filter((c) => c.check === "stale_source").map((c) => c.scope.key));
+  const sourceFailed = sources.some((s) => s.state === "failed" && (!s.vendorFailed || stale.has(`source:${s.connector}`)));
   const good = failedPosts === 0 && !sourceFailed && (sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt));
   return { good, sources, alerts: { open, notices, failedPosts, unrouted }, digest, notion: notion.state };
 }

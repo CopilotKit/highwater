@@ -2,7 +2,7 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.12.4 (2026-12-30)
 
 - **`closed_before`: keep closed months as read.** An `aws-cost-explorer` block takes `closed_before: YYYY-MM-DD`. Until that day (UTC), reads work as before. From that day on, no read of the source asks for a day before it: regular reads, month re-reads, gap retries, a first read and `--backfill-from`. The stored days still count, nothing is shown as missing or stale because of it, and a rebuild from the raw store keeps their amounts. `collect --only <id> --refetch-from <day>` can still read earlier days again, and logs `refetch_before_closed`. Other sources refuse the setting when the config loads: they do not all read and store day by day. Without the setting, nothing changes.
 

@@ -244,7 +244,7 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `org` | Name, time zone, currency |
 | `storage` | The env var that holds the Postgres URL |
 | `collect` | How far back a first read goes: `backfill_from` (a date, or `max`: each connector's history limit, the default) or `backfill_days`; accounts to exclude by name |
-| `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options |
+| `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options. Any block also takes `every_hours` and `settle_days`; `aws-cost-explorer` also takes `closed_before` (a date: from that day on, UTC, no read asks for a day before it, so closed months keep the amounts already read; a rebuild from the raw store, `rederive` or after an upgrade, uses those same amounts) |
 | `services` | What you pay for: name, vendor, category, cost type, owner, primary connector, which contributor kinds to check |
 | `taxonomy` | Extra service categories and their groups |
 | `people`, `contributors` | Owners, for attribution. A person's Slack id is how `alerts.mentions` and routes mention them; a contributor rule's `slack_id` mentions nobody |

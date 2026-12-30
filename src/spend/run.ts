@@ -48,7 +48,7 @@ import { buildSeries, monthToDate, type SeriesSet } from "./series.ts";
 import { deriveAndStore, rebuildWithin } from "./derive.ts";
 import { arrearsConnectors, loadUncovered } from "./uncovered.ts";
 import { connectedServices, unseenAccountConditions, type MonthTotal } from "./unseen.ts";
-import { chunkRanges, initialFrom, lookbackOf, planFetch } from "./windows.ts";
+import { chunkRanges, clipToHistory, closedFloor, initialFrom, lookbackOf, planFetch } from "./windows.ts";
 
 export interface CollectOptions {
   config: SpendConfig;
@@ -172,6 +172,16 @@ async function loadGapRetries(db: CollectOptions["db"], id: string): Promise<Gap
   });
 }
 
+/** The spans to read again without the days before `floor` (closed_before). One wholly before it is over: its marker goes. */
+async function openGapRetries(o: CollectOptions, id: string, floor: string | null): Promise<GapRetry[]> {
+  const all = await loadGapRetries(o.db, id);
+  for (const r of all.filter((x) => floor && x.to < floor)) {
+    await deleteMarkers(o.db, r.name);
+    o.log({ event: "gap_retry_closed", connector: id, from: r.from, to: r.to, what: r.what, closed_before: floor });
+  }
+  return clipToHistory(all, floor);
+}
+
 const sameGap = (r: GapRetry, g: ReadGap) => r.from === g.from && r.to === g.to && r.what === g.what;
 
 /**
@@ -276,6 +286,7 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
     // not when its credentials are missing (it is not read then). The CLI does not log it again.
     if (k.connector.describe.experimental) o.log({ event: "connector_experimental", connector: k.id, type: k.connector.describe.type, note: k.connector.describe.experimental });
     const pair = rawPair(k.connector)!;
+    const closedBefore = closedFloor(k.closedBefore, today);
     const plan = planFetch({
       lookback: lookbackOf(k.connector.describe),
       coverage,
@@ -284,9 +295,13 @@ async function collectSources(o: CollectOptions, today: string, budget: Budget):
       backfillFrom: o.backfillFrom,
       refetchFrom: o.refetch?.includes(k.id) ? o.refetchFrom : undefined,
       history: k.connector.describe.history,
+      closedBefore,
     });
+    // Only a refetch a person asked for goes before closed_before; then nothing of this read is held to it.
+    const closed = plan.mode === "refetch" && plan.beforeClosed ? null : closedBefore;
+    if (plan.beforeClosed) o.log({ event: closed ? "fetch_closed_clipped" : "refetch_before_closed", connector: k.id, from: plan.beforeClosed, closed_before: closedBefore, reason: closed ? "days before closed_before stay as stored: not read" : "--refetch-from starts before closed_before: those stored days are read again and replaced" });
     // Spans that failed before (ReadGap.retry) and are due again are read too, whatever the high-water mark.
-    const retries = await loadGapRetries(o.db, k.id);
+    const retries = await openGapRetries(o, k.id, closed);
     const nowIso = o.now.toISOString();
     const dueRetries = retries.filter((r) => r.next <= nowIso && !plan.ranges.some((x) => x.from <= r.from && x.to >= r.to));
     if (dueRetries.length) {

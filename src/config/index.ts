@@ -339,6 +339,8 @@ export interface ConnectorConfig {
   enabled: boolean;
   everyHours: number;
   settleDays: number;
+  /** closed_before: from this day on, reads ask for and replace no day before it (spend/windows.ts closedFloor). */
+  closedBefore: string | null;
   options: unknown;
   /** auth option key -> env var name. */
   auth: Record<string, string>;
@@ -362,7 +364,7 @@ export interface SpendConfig {
   web: WebConfig;
 }
 
-const COMMON_CONNECTOR_KEYS = new Set(["type", "enabled", "every_hours", "settle_days"]);
+const COMMON_CONNECTOR_KEYS = new Set(["type", "enabled", "every_hours", "settle_days", "closed_before"]);
 
 function validTimeZone(tz: string): boolean {
   try {
@@ -442,12 +444,17 @@ export function parseConfig(text: string): SpendConfig {
     }
     issues.push(...credentialSetIssues(connector, auth, `${path}.auth`));
     for (const r of connector.serviceRefs?.(options) ?? []) serviceRefs.push({ path: `${path}.${r.path}`, id: r.id, connector: id, builtIn: r.builtIn === true });
+    if (block.closed_before != null && !connector.describe.readsByDay) {
+      const can = connectorTypes().filter((t) => connectorFor(t)?.describe.readsByDay);
+      issues.push({ path: `${path}.closed_before`, message: `not available for "${type}": it does not read and store its spend day by day (available for: ${can.join(", ")})` });
+    }
     connectors.push({
       id,
       type,
       enabled: boolean(true)(block.enabled, `${path}.enabled`, issues),
       everyHours: number({ default: connector.describe.everyHours, min: 1 })(block.every_hours, `${path}.every_hours`, issues),
       settleDays: number({ default: connector.describe.settleDays, min: 0 })(block.settle_days, `${path}.settle_days`, issues),
+      closedBefore: optional(isoDate())(block.closed_before, `${path}.closed_before`, issues),
       options,
       auth,
       connector,
@@ -776,6 +783,7 @@ export function printable(c: SpendConfig, env: Record<string, string | undefined
           enabled: k.enabled,
           every_hours: k.everyHours,
           settle_days: k.settleDays,
+          closed_before: k.closedBefore,
           ...(k.options as object),
           auth: Object.fromEntries(Object.entries(k.auth).map(([o, name]) => [o, envStatus(name, env)])),
         },

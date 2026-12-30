@@ -89,6 +89,12 @@ export interface ConnectorDescription {
    */
   rederiveDays?: number;
   /**
+   * Every dated record holds one vendor day, dated on it, and a read asks for and answers exactly its window's days (no
+   * whole months or billing periods, no earlier days read on the side, no rederiveDays). Only such a source takes
+   * `closed_before` (config): days before a date can then be left out of its reads with nothing after it lost.
+   */
+  readsByDay?: true;
+  /**
    * Set on a connector that is experimental (untested against real accounts): why, in a sentence. Collect logs it
    * (`connector_experimental`) once each time it reads the connector, after the credentials check (spend/run.ts
    * collectSources).

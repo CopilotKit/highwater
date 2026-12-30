@@ -301,6 +301,8 @@ export const awsCostExplorer: Connector<AwsOptions> = {
     // https://docs.aws.amazon.com/cost-management/latest/userguide/ce-what-is.html : daily data for the last 14 months
     // by default (multi-year data is monthly only).
     history: vendorHistory(420),
+    // GetCostAndUsage with DAILY granularity from Start to End: each stored group is one day's.
+    readsByDay: true,
   },
   options: optionsSchema,
   serviceRefs: (o) => [{ path: "service", id: o.service, builtIn: o.service === DEFAULT_SERVICE }],

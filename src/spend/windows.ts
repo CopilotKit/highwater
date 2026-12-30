@@ -19,6 +19,8 @@ export interface FetchPlan {
   hwm: string | null;
   /** Set when the vendor's history cut days off the plan: the first day asked for, and the first day it serves. */
   clipped?: { from: string; historyFrom: string };
+  /** Set when the plan starts before closedBefore: the day it started on. A refetch keeps those days; any other plan drops them. */
+  beforeClosed?: string;
 }
 
 export type Lookback = NonNullable<ConnectorDescription["lookback"]>;
@@ -39,6 +41,12 @@ export function lookbackFrom(lb: Lookback, hwm: string, today: string): string {
   }
   return from;
 }
+
+/**
+ * The first day a source's reads may ask for or replace: its closed_before from that (UTC) day on. null before that day,
+ * and for a source without one: reads work as if it were not set.
+ */
+export const closedFloor = (closedBefore: string | null, today: string): string | null => (closedBefore && today >= closedBefore ? closedBefore : null);
 
 /** The days in [from, to] that no covered range holds. */
 export function missingRanges(coverage: DayRange[], from: string, to: string): DayRange[] {
@@ -67,12 +75,14 @@ export interface PlanInput {
   refetchFrom?: string;
   /** The connector's history limit (ConnectorDescription.history): a vendor limit clips every read. */
   history?: HistoryLimit;
+  /** closedFloor: every plan but a refetch starts here at the earliest. */
+  closedBefore?: string | null;
 }
 
-/** Ranges cut to the vendor's history: nothing before `floor` (a range wholly before it is dropped). */
-export function clipToHistory(ranges: DayRange[], floor: string | null): DayRange[] {
+/** Ranges (or anything with a day range: gaps) with nothing before `floor`: one wholly before it is dropped. */
+export function clipToHistory<R extends DayRange>(ranges: R[], floor: string | null): R[] {
   if (!floor) return ranges;
-  return ranges.filter((r) => r.to >= floor).map((r) => ({ from: r.from < floor ? floor : r.from, to: r.to }));
+  return ranges.filter((r) => r.to >= floor).map((r) => ({ ...r, from: r.from < floor ? floor : r.from }));
 }
 
 export function planFetch(p: PlanInput): FetchPlan {
@@ -80,7 +90,9 @@ export function planFetch(p: PlanInput): FetchPlan {
   const floor = p.history?.by === "vendor" ? addDays(p.today, -p.history.days) : null;
   const from = plan.ranges[0]?.from;
   const clipped = floor && from && from < floor ? { from, historyFrom: floor } : null;
-  return { ...plan, ranges: clipToHistory(plan.ranges, floor), ...(clipped ? { clipped } : {}) };
+  const ranges = clipToHistory(plan.ranges, floor);
+  const beforeClosed = p.closedBefore && ranges[0]?.from < p.closedBefore ? ranges[0].from : null;
+  return { ...plan, ranges: plan.mode === "refetch" ? ranges : clipToHistory(ranges, p.closedBefore ?? null), ...(clipped ? { clipped } : {}), ...(beforeClosed ? { beforeClosed } : {}) };
 }
 
 function planRanges(p: PlanInput): FetchPlan {

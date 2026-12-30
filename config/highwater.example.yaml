@@ -24,6 +24,8 @@ connectors:
     type: aws-cost-explorer
     enabled: false
     auth: { access_key_id_env: AWS_ACCESS_KEY_ID, secret_access_key_env: AWS_SECRET_ACCESS_KEY }
+    # From this day on (UTC), no read asks for an earlier day: closed months keep the amounts already read.
+    # closed_before: 2026-01-01
   depot:
     type: depot
     enabled: false

@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## 0.12.4 (2026-12-30)
+
+- **`closed_before`: keep closed months as read.** An `aws-cost-explorer` block takes `closed_before: YYYY-MM-DD`. Until that day (UTC), reads work as before. From that day on, no read of the source asks for a day before it: regular reads, month re-reads, gap retries, a first read and `--backfill-from`. The stored days still count, nothing is shown as missing or stale because of it, and a rebuild from the raw store keeps their amounts. `collect --only <id> --refetch-from <day>` can still read earlier days again, and logs `refetch_before_closed`. Other sources refuse the setting when the config loads: they do not all read and store day by day. Without the setting, nothing changes.
+
 ## 0.12.3 (2026-12-30)
 
 - **A vendor's passing failure no longer fails the run.** When a vendor's API fails and the source had a good read recently, `collect` logs `source_failed` with the error, exits 0 and pings the heartbeat. It exits 1 from when the stale-source alert opens: no good read for `checks.stale_source.lag_factor` (default 2) times the source's interval, or no good read ever. A missing env var, a setting the connector refuses, a storage or derive failure, a failed post and a crash still exit 1 at once. A source read once a day can fail for up to 48 hours before the run exits 1.

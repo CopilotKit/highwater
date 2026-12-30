@@ -169,7 +169,7 @@ The dashboard runs in **local mode**: no sign-in, for you on this machine only. 
 
 - Not included: the AI key runway monitor. Run it once with `docker compose run --rm --no-deps web runway`, and schedule that line with cron if you use it.
 - Compose points `DATABASE_URL` at its own Postgres; the `DATABASE_URL` in `.env` is not used. To change the local database password, set `POSTGRES_PASSWORD` in `.env` before the first start. It goes into a URL, so use only letters, digits and `- . _ ~` (`openssl rand -hex 24`).
-- The image is `ghcr.io/copilotkit/highwater:0.12.3`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
+- The image is `ghcr.io/copilotkit/highwater:0.12.4`, the release this checkout belongs to (`HIGHWATER_VERSION` picks another tag; local mode needs 0.9.2 or later). To build it from your checkout: `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.
 - `/healthz` answers 503 until each enabled source has had a good read. The container health check uses `/livez`.
 - Logs: `docker compose logs -f collector web`. Run any other command in the image: `docker compose run --rm --no-deps web config check`.
 - Stop: `docker compose down`. Stop and delete the database: `docker compose down -v`.
@@ -244,7 +244,7 @@ One YAML file, `config/highwater.yaml` by default, or the path in `HIGHWATER_CON
 | `org` | Name, time zone, currency |
 | `storage` | The env var that holds the Postgres URL |
 | `collect` | How far back a first read goes: `backfill_from` (a date, or `max`: each connector's history limit, the default) or `backfill_days`; accounts to exclude by name |
-| `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options |
+| `connectors` | One block per source: `type`, `enabled`, `auth` (env var names) and the source's own options. Any block also takes `every_hours` and `settle_days`; `aws-cost-explorer` also takes `closed_before` (a date: from that day on, UTC, no read asks for a day before it, so closed months keep the amounts already read; a rebuild from the raw store, `rederive` or after an upgrade, uses those same amounts) |
 | `services` | What you pay for: name, vendor, category, cost type, owner, primary connector, which contributor kinds to check |
 | `taxonomy` | Extra service categories and their groups |
 | `people`, `contributors` | Owners, for attribution. A person's Slack id is how `alerts.mentions` and routes mention them; a contributor rule's `slack_id` mentions nobody |

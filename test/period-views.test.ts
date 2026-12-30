@@ -13,7 +13,7 @@
  *    table, and a month switch keeps the element at the top of the view where it was (not the raw scroll).
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, describe, it, mock } from "node:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
@@ -30,6 +30,20 @@ import { dashboard, playwright, signedInPage, type Dashboard, type PwPage } from
 const URL_ = process.env.TEST_DATABASE_URL;
 const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 const TZ = "America/Los_Angeles";
+
+/**
+ * The days the suites run on, at noon in TZ, and what Top movers say then for the current month. A whole month goes by
+ * its name, part of one by its days (model.ts windowName): from the 30th, "the same days" of November are all of it.
+ */
+const CLOCKS = [
+  { now: "2026-12-15T20:00:00Z", movers: "Dec 1–15 vs Nov 1–15" },
+  { now: "2026-12-30T20:00:00Z", movers: "Dec 1–30 vs Nov" },
+  { now: "2026-12-31T20:00:00Z", movers: "Dec vs Nov" },
+  { now: "2027-01-01T20:00:00Z", movers: "Jan 1–1 vs Dec 1–1" },
+];
+type Clock = (typeof CLOCKS)[number];
+/** Set this process's Date (the test's and the web server's) to the clock's; timers stay real. */
+const setClock = (c: Clock) => mock.timers.enable({ apis: ["Date"], now: new Date(c.now) });
 
 const first = (day: string) => `${day.slice(0, 7)}-01`;
 const prev = (m: string) => first(addDays(m, -1));
@@ -50,8 +64,8 @@ function card(body: string, marker: string): string {
   return body.slice(i, next < 0 ? undefined : next);
 }
 
-describe("one period model feeds every view", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
-  const now = new Date();
+const periodViews = (clock: Clock) => describe(`one period model feeds every view, on ${clock.now.slice(0, 10)}`, { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  const now = new Date(clock.now);
   const today = isoDay(now);
   const localNow = localToday(now, TZ);
   const local = (d: string) => localDayOf(d, TZ, localNow);
@@ -61,12 +75,14 @@ describe("one period model feeds every view", { skip: !URL_ ? "TEST_DATABASE_URL
   let seeded: Seeded;
   let s: Dashboard;
   before(async () => {
+    setClock(clock);
     s = await dashboard(URL_!, MIGRATIONS, DASH_YAML, async (db) => {
       seeded = await seedDashboard(db, config, today, now);
     });
   });
   after(async () => {
     await s?.close();
+    mock.timers.reset();
   });
 
   /** A chart over the period starts at its first day, or at the first day of data when that is later. */
@@ -88,17 +104,19 @@ describe("one period model feeds every view", { skip: !URL_ ? "TEST_DATABASE_URL
     const cases: { q: string; span: Span; month?: string; label: string }[] = [
       { q: `/?month=${m1.slice(0, 7)}`, span: 1, month: m1, label: `${short(m1)} vs ${short(prev(m1))}` },
       { q: `/?month=${m1.slice(0, 7)}&span=3`, span: 3, month: m1, label: `${short(prev(prev(m1)))}–${short(m1)} vs ${short(prev(prev(prev(prev(prev(m1))))))}–${short(prev(prev(prev(m1))))}` },
-      { q: "/", span: 1, label: `${short(m0)} 1–${Number(localNow.slice(8))} vs ${short(m1)} 1–${Math.min(Number(localNow.slice(8)), daysInMonth(m1))}` },
+      { q: "/", span: 1, label: clock.movers },
     ];
     for (const k of cases) {
       const p = periodFor(calendar(localNow, k.month), k.span);
       const b = (await s.page(k.q)).body;
       const mov = card(b, 'id="mov"');
-      assert.ok(text(mov).includes(k.label), `${k.q}: Top movers say "${k.label}": ${text(mov).slice(0, 200)}`);
+      assert.ok(text(mov).includes(`Top movers, ${k.label} Contributors`), `${k.q}: Top movers say "${k.label}": ${text(mov).slice(0, 200)}`);
       const web = moverRow(b, "web", "CI runner · repo");
       near(web.now, repo("web", p.from, p.to), `${k.q}: web, ${dayRange(p.from, p.to)}`);
       near(web.before, repo("web", p.prior.from, p.prior.to), `${k.q}: web, ${dayRange(p.prior.from, p.prior.to)}`);
-      assert.match(mov, new RegExp(`aria-label="web, ${esc(dayRange(p.from, p.to))}"`), `${k.q}: the sparkline covers the period`);
+      // One day has no trend to draw: no sparkline at all.
+      if (p.from === p.to) assert.ok(!mov.includes('class="spark"'), `${k.q}: no sparkline for one day`);
+      else assert.match(mov, new RegExp(`aria-label="web, ${esc(dayRange(p.from, p.to))}"`), `${k.q}: the sparkline covers the period`);
     }
   });
 
@@ -225,8 +243,8 @@ describe("one period model feeds every view", { skip: !URL_ ? "TEST_DATABASE_URL
  *  - V10 the projection is the sum of each service's share, each projected the way it is billed, and is logged;
  *  - V11 "Spend by service" over a span: the span's total, the change against the equal span before, a column per month.
  */
-describe("the overview's sections over the span", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
-  const now = new Date();
+const spanSections = (clock: Clock) => describe(`the overview's sections over the span, on ${clock.now.slice(0, 10)}`, { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  const now = new Date(clock.now);
   const today = isoDay(now);
   const localNow = localToday(now, TZ);
   const local = (d: string) => localDayOf(d, TZ, localNow);
@@ -239,16 +257,19 @@ describe("the overview's sections over the span", { skip: !URL_ ? "TEST_DATABASE
   const held = (id: string, date: string, merchant: string, amount: number, last4: string, holder: string | null, reason: string, detail: string): HeldChargeInput => ({
     externalId: id, date, merchant, mcc: null, card: last4, amount, currency: "USD", disposition: "excluded", reason, detail, cardLast4: last4, cardholder: holder,
   });
+  /** Day `n` (from 0) of the current month, or today when that is still to come: no charge is dated in the future. */
+  const soFar = (n: number) => [addDays(m0, n), localNow].sort()[0];
   // Personal-looking charges in the month shown and the two before it, and two excluded (non-personal) charges.
   const PERSONAL = [
-    held("p0", addDays(m0, 1), "CVS/PHARMACY #01234", 4.19, "4242", "Ada Lovelace", PERSONAL_REASON, "drugstore (MCC 5912)"),
+    held("p0", soFar(1), "CVS/PHARMACY #01234", 4.19, "4242", "Ada Lovelace", PERSONAL_REASON, "drugstore (MCC 5912)"),
     held("p1", addDays(m1, 9), "CORNER BARBER", 72, "1111", "Ada Lovelace", PERSONAL_REASON, "barber or beauty (MCC 7230)"),
     held("p2", addDays(m1, 14), "MAPLE DRY CLEANERS", 64.30, "5858", "Grace Hopper", PERSONAL_REASON, "dry cleaning (MCC 7216)"),
     held("p3", addDays(m1, 20), "TRADER JOE S #123", 96.12, "5858", "Grace Hopper", PERSONAL_REASON, "groceries (MCC 5411)"),
   ];
-  const EXCLUDED = [held("x0", addDays(m0, 2), "WEWORK", 900, "7777", "Ada Lovelace", "coworking and rent", ""), held("x1", addDays(m1, 2), "WEWORK", 850, "7777", "Ada Lovelace", "coworking and rent", "")];
+  const EXCLUDED = [held("x0", soFar(2), "WEWORK", 900, "7777", "Ada Lovelace", "coworking and rent", ""), held("x1", addDays(m1, 2), "WEWORK", 850, "7777", "Ada Lovelace", "coworking and rent", "")];
   let s: Dashboard;
   before(async () => {
+    setClock(clock);
     s = await dashboard(URL_!, MIGRATIONS, YAML, async (db) => {
       await seedDashboard(db, config, today, now);
       await upsertFacts(db, "late", "metered", [{ service: "late-svc", date: today, kind: "usage", basis: "usage", path: [{ kind: "project", id: "l1", name: "late project" }], list: 50, discount: 0, net: 50, currency: "USD", quantity: null, unit: null }], 2, today);
@@ -257,6 +278,7 @@ describe("the overview's sections over the span", { skip: !URL_ ? "TEST_DATABASE
   });
   after(async () => {
     await s?.close();
+    mock.timers.reset();
   });
   const inPeriod = (p: { from: string; to: string }) => (h: HeldChargeInput) => local(h.date) >= p.from && local(h.date) <= p.to;
   const sum = (hs: HeldChargeInput[]) => hs.reduce((t, h) => t + h.amount, 0);
@@ -325,3 +347,8 @@ describe("the overview's sections over the span", { skip: !URL_ ? "TEST_DATABASE
 });
 
 const fmtDayOf = (d: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric" }).format(new Date(`${d}T00:00:00Z`));
+
+for (const clock of CLOCKS) {
+  periodViews(clock);
+  spanSections(clock);
+}

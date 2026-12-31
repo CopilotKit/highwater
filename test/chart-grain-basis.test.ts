@@ -5,10 +5,11 @@
  *  - G2 cash is what cards and invoices charged on their posted days (payment-only facts included), accrued is the
  *    counted spend; a service with spend but no charge is named under "No payment data", never estimated;
  *  - G3 the monthly grain shows each month with data, its totals the accrued month totals;
- *  - G4 grain and basis are real links, and the month links keep them (and they keep the month).
+ *  - G4 grain and basis are real links, and the month links keep them (and they keep the month);
+ *  - G5 the open month (or week) is "(so far)" through its last local day, and not once that day is over.
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, describe, it, mock } from "node:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
@@ -106,6 +107,42 @@ services:
     assert.ok(sunWeek && satWeek, "both local weeks are shown");
     near(sunWeek.total, 100, `week of ${localSun}`);
     near(satWeek.total, 1, `week of ${addDays(localSat, -6)}`);
+  });
+});
+
+describe("the last day of a month or week is still so far", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
+  const newest = async (at: string, path: string): Promise<string[]> => {
+    const now = new Date(at);
+    mock.timers.enable({ apis: ["Date"], now });
+    let s: Setup | undefined;
+    try {
+      s = await setup(DASH_YAML, async (db) => {
+        await seedDashboard(db, parseConfig(DASH_YAML), isoDay(now), now);
+      });
+      return chartRows((await s.page(path)).body).map((r) => r.label).slice(0, 2);
+    } finally {
+      await s?.a.close();
+      s?.issuer.server.close();
+      await s?.admin.end();
+      mock.timers.reset();
+    }
+  };
+  const MONTHS = "/?span=3&grain=month";
+
+  it("G5: Dec 31 at noon Pacific: December is so far", async () => {
+    assert.deepEqual(await newest("2026-12-31T20:00:00Z", MONTHS), ["December 2026 (so far)", "November 2026"]);
+  });
+
+  it("G5: Dec 31 at 5 PM Pacific, already January in UTC: December is so far", async () => {
+    assert.deepEqual(await newest("2027-01-01T01:00:00Z", MONTHS), ["December 2026 (so far)", "November 2026"]);
+  });
+
+  it("G5: Jan 1 at 12:30 AM Pacific: December is whole, January is so far", async () => {
+    assert.deepEqual(await newest("2027-01-01T08:30:00Z", MONTHS), ["January 2027 (so far)", "December 2026"]);
+  });
+
+  it("G5: a Sunday, the week's last day: the week is so far", async () => {
+    assert.match((await newest("2026-12-27T20:00:00Z", "/?grain=week"))[0], /^Week of .* \(so far\)$/);
   });
 });
 

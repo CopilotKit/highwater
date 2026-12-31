@@ -114,10 +114,10 @@ const rangeTile = (r: { from: string; to: string; total: number; gap: string | n
 /** The words for one chart bucket: its label (tooltip and table view) and, by month, its axis tick (days and weeks: the chart's axisLabels). */
 function bucketWords(b: Bucket, grain: Grain, cal: Calendar): { label?: string; tick?: string } {
   if (grain === "day") return {};
-  // A bucket cut at the period's ends says so: "(from Sep 1)", "(so far)", "(to Nov 30)".
+  // A bucket cut at the period's ends says so: "(from Sep 1)", "(to Nov 30)". One that ends today is "(so far)", on its last day too.
   const start = grain === "week" ? weekStart(b.from) : b.from;
   const full = grain === "week" ? addDays(start, 6) : addDays(start, daysInMonth(start) - 1);
-  const cut = `${b.from > start ? ` (from ${fmtDay(b.from)})` : ""}${b.to < full ? (b.to === cal.today ? " (so far)" : ` (to ${fmtDay(b.to)})`) : ""}`;
+  const cut = `${b.from > start ? ` (from ${fmtDay(b.from)})` : ""}${b.to === cal.today ? " (so far)" : b.to < full ? ` (to ${fmtDay(b.to)})` : ""}`;
   if (grain === "week") return { label: `Week of ${dayRange(start, full)}${cut}` };
   return { label: `${monthLabel(b.from)}${cut}`, tick: monthTick(b.from) };
 }

@@ -12,7 +12,7 @@
  *    under both bases has no overlapping axis label boxes. With HW_SHOTS_DIR set it saves both screenshots there.
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, describe, it, mock } from "node:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
@@ -106,16 +106,20 @@ const paidLaterOf = (body: string) => /<span data-paidlater>([^<]*)<\/span>/.exe
 const noPayOf = (body: string) => /<span data-nopay>No payment data: ([^<]*) \(left out, not estimated\)/.exec(body)?.[1] ?? "";
 
 describe("the spend chart under Accrued and Cash", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
-  const now = new Date();
+  // A fixed clock: late in a month longer than the one before it, Build cache's usage passes the bill it paid on the
+  // 3rd, and the page rightly lists the rest as paid later (C3).
+  const now = new Date("2026-12-12T20:00:00Z");
   const today = isoDay(now);
   const m1 = prev(first(today));
   const month = `month=${m1.slice(0, 7)}`;
   let d: Dashboard;
   before(async () => {
+    mock.timers.enable({ apis: ["Date"], now });
     d = await dashboard(URL_!, MIGRATIONS, YAML, (db) => seed(db, today));
   });
   after(async () => {
     await d?.close();
+    mock.timers.reset();
   });
 
   const views = ["", "&span=3", `&${month}&span=12&grain=day`, `&${month}&span=12&grain=week`, `&${month}&span=12&grain=month`, `&${month}`];

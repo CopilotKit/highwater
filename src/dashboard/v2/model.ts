@@ -165,7 +165,7 @@ export function periodFor(cal: Calendar, span: Span): Period {
 const shortMonth = (first: string) => monthName(first).slice(0, 3);
 
 /**
- * A window's short name: "Nov", "Sep–Nov", part of a month by its days: "Dec 1–12", "Oct–Dec 12", and with years over 12 months: "Dec 2025–Nov 2026". What Top
+ * A window's short name: "Nov", "Sep–Nov", part of a month by its days: "Dec 1–12" ("Dec 1" on the 1st), "Oct–Dec 12", and with years over 12 months: "Dec 2025–Nov 2026". What Top
  * movers say they compare ("Nov vs Oct", "Sep–Nov vs Jun–Aug").
  */
 export function windowName(w: Window): string {
@@ -173,7 +173,7 @@ export function windowName(w: Window): string {
   const oldest = w.months[w.months.length - 1];
   const whole = w.to === monthLast(newest);
   const day = Number(w.to.slice(8));
-  if (w.months.length === 1) return whole ? shortMonth(newest) : `${shortMonth(newest)} 1–${day}`;
+  if (w.months.length === 1) return whole ? shortMonth(newest) : `${shortMonth(newest)} ${dayRangeShort(newest, w.to)}`;
   // 12 months: the period and the one before it have the same month names, so the years tell them apart.
   if (w.months.length >= 12) {
     const [yo, yn] = [oldest.slice(0, 4), newest.slice(0, 4)];

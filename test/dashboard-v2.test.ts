@@ -3,7 +3,7 @@
  * OpenID Connect issuer), reading a real local Postgres seeded with SYNTHETIC data through a read-only login.
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, describe, it, mock } from "node:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config/index.ts";
@@ -175,7 +175,8 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
   let admin: Db;
   let cookie = "";
   let seeded: Seeded;
-  const now = new Date();
+  // A fixed clock: the seed charges Hosting on the 3rd, so before that it has no spend this month to list or rank.
+  const now = new Date("2026-12-12T20:00:00Z");
   const today = isoDay(now);
   // What the pages show is on the local calendar (local-day.ts): expected values are computed the same way.
   const localNow = localToday(now, "America/Los_Angeles");
@@ -183,6 +184,7 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
   const config = parseConfig(V2_YAML);
 
   before(async () => {
+    mock.timers.enable({ apis: ["Date"], now });
     refuseUnlessTestDatabase(URL_!);
     admin = connect(URL_!);
     await admin.query("drop schema if exists public cascade; create schema public");
@@ -200,6 +202,7 @@ describe("dashboard v2 on Postgres (read-only login, synthetic data)", { skip: !
     await a?.close();
     issuer?.server.close();
     await admin?.end();
+    mock.timers.reset();
   });
 
   const page = async (path: string) => {

@@ -24,6 +24,9 @@ describe("the period model", () => {
     assert.deepEqual([dec3.prior.from, dec3.prior.to], ["2026-07-01", "2026-09-12"]);
     assert.deepEqual([windowName(dec3), windowName(dec3.prior)], ["Oct–Dec 12", "Jul–Sep 12"]);
     assert.deepEqual([windowName(periodFor(calendar(today), 1)), windowName(periodFor(calendar(today), 1).prior)], ["Dec 1–12", "Nov 1–12"]);
+    // The 1st: one day, not "Jan 1–1".
+    const jan1 = periodFor(calendar("2027-01-01"), 1);
+    assert.deepEqual([windowName(jan1), windowName(jan1.prior)], ["Jan 1", "Dec 1"]);
     // 12 months: the same month names on both sides, so the years tell them apart.
     const nov12 = periodFor(calendar(today, "2026-11-01"), 12);
     assert.deepEqual([windowName(nov12), windowName(nov12.prior)], ["Dec 2025–Nov 2026", "Dec 2024–Nov 2025"]);

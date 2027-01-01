@@ -1,6 +1,6 @@
 {
   "name": "@copilotkit/highwater",
-  "version": "0.12.4",
+  "version": "0.12.5",
   "description": "Hourly spend collection, anomaly checks and alerts for every vendor an engineering org pays.",
   "repository": {
     "type": "git",

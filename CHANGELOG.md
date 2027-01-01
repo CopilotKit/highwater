@@ -2,9 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
-## Unreleased
+## 0.12.5 (2027-01-01)
 
 - **A stale source no longer fails the run by itself.** When the only fault is a vendor failure of sources that had a good read before, `collect` exits 0 also once they are stale: the stale-source alert reports it, and a host that reports each exit 1 as a crash no longer repeats it every run. This changes the exit code from 0.12.3. `good` is still false and the heartbeat is still not pinged. It still exits 1 when a source never had a good read, a source fails on highwater's side (env var, refused setting, storage, derive), a post failed, or a notice had no channel. `collect_done` has the code as `exitCode`.
+- **Month labels at a month's ends.** The open month and week say "(so far)" on their last day too, and Top movers name one day as one day on the 1st: "Jan 1", not "Jan 1–1".
 
 ## 0.12.4 (2026-12-30)
 

@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **A stale source no longer fails the run by itself.** When the only fault is a vendor failure of sources that had a good read before, `collect` exits 0 also once they are stale: the stale-source alert reports it, and a host that reports each exit 1 as a crash no longer repeats it every run. This changes the exit code from 0.12.3. `good` is still false and the heartbeat is still not pinged. It still exits 1 when a source never had a good read, a source fails on highwater's side (env var, refused setting, storage, derive), a post failed, or a notice had no channel. `collect_done` has the code as `exitCode`.
+
 ## 0.12.4 (2026-12-30)
 
 - **`closed_before`: keep closed months as read.** An `aws-cost-explorer` block takes `closed_before: YYYY-MM-DD`. Until that day (UTC), reads work as before. From that day on, no read of the source asks for a day before it: regular reads, month re-reads, gap retries, a first read and `--backfill-from`. The stored days still count, nothing is shown as missing or stale because of it, and a rebuild from the raw store keeps their amounts. `collect --only <id> --refetch-from <day>` can still read earlier days again, and logs `refetch_before_closed`. Other sources refuse the setting when the config loads: they do not all read and store day by day. Without the setting, nothing changes.

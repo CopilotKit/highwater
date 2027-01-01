@@ -39,7 +39,7 @@ const CLOCKS = [
   { now: "2026-12-15T20:00:00Z", movers: "Dec 1–15 vs Nov 1–15" },
   { now: "2026-12-30T20:00:00Z", movers: "Dec 1–30 vs Nov" },
   { now: "2026-12-31T20:00:00Z", movers: "Dec vs Nov" },
-  { now: "2027-01-01T20:00:00Z", movers: "Jan 1–1 vs Dec 1–1" },
+  { now: "2027-01-01T20:00:00Z", movers: "Jan 1 vs Dec 1" },
 ];
 type Clock = (typeof CLOCKS)[number];
 /** Set this process's Date (the test's and the web server's) to the clock's; timers stay real. */

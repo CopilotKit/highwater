@@ -5,7 +5,7 @@
  * real local Postgres seeded with SYNTHETIC charges through a read-only login.
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, describe, it, mock } from "node:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brex, cardInfo, toBrexFacts, type BrexOptions } from "../src/connectors/brex/index.ts";
@@ -136,6 +136,8 @@ const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), "..", "migratio
 const RO_ROLE = "highwater_personal_ro_test";
 const RO_PASSWORD = "placeholder-ro-password";
 const TZ = "America/Los_Angeles";
+/** A fixed clock, mid-month: on the 1st the days shown read "Dec 1", not "Dec 1–12". */
+const NOW = new Date("2026-12-12T20:00:00Z");
 /** The synthetic set, with one charge reviewed as business. */
 const REVIEWED_YAML = DASH_YAML.replace(`cards: { type: brex, merchants: [{ match: "example hosting", service: hosting }] }`, `cards: { type: brex, merchants: [{ match: "example hosting", service: hosting }], reviewed_charges: [{ id: p6, verdict: business, category: gifts and rewards, note: a reward }] }`);
 
@@ -144,7 +146,7 @@ describe("the overview's personal-looking charges", { skip: !URL_ ? "TEST_DATABA
   let a: Awaited<ReturnType<typeof app>>;
   let admin: Db;
   let cookie = "";
-  const now = new Date();
+  const now = NOW;
   const today = isoDay(now);
   const m0 = `${localToday(now, TZ).slice(0, 7)}-01`;
   const m1 = `${addDays(m0, -1).slice(0, 7)}-01`;
@@ -164,6 +166,7 @@ describe("the overview's personal-looking charges", { skip: !URL_ ? "TEST_DATABA
   });
 
   before(async () => {
+    mock.timers.enable({ apis: ["Date"], now });
     refuseUnlessTestDatabase(URL_!);
     admin = connect(URL_!);
     await admin.query("drop schema if exists public cascade; create schema public");
@@ -195,6 +198,7 @@ describe("the overview's personal-looking charges", { skip: !URL_ ? "TEST_DATABA
     await a?.close();
     issuer?.server.close();
     await admin?.end();
+    mock.timers.reset();
   });
 
   const page = async (path: string) => {
@@ -444,7 +448,7 @@ describe("refunds and credits are not charges", () => {
 
 describe("the overview's personal-looking charges: refunds and credits", { skip: !URL_ ? "TEST_DATABASE_URL not set" : false }, () => {
   let d: Dashboard;
-  const now = new Date();
+  const now = NOW;
   const m0 = `${localToday(now, TZ).slice(0, 7)}-01`;
   const held = (id: string, merchant: string, amount: number, last4: string, holder: string): HeldChargeInput => ({
     externalId: id,
@@ -462,6 +466,7 @@ describe("the overview's personal-looking charges: refunds and credits", { skip:
   });
 
   before(async () => {
+    mock.timers.enable({ apis: ["Date"], now });
     d = await dashboard(URL_!, MIGRATIONS, DASH_YAML, async (db) => {
       await seedDashboard(db, parseConfig(DASH_YAML), isoDay(now), now);
       await upsertHeldCharges(db, "cards", [
@@ -479,6 +484,7 @@ describe("the overview's personal-looking charges: refunds and credits", { skip:
   });
   after(async () => {
     await d?.close();
+    mock.timers.reset();
   });
 
   it("RV1: refunds read as refunds and are not counted as charges; a fully refunded charge is not listed", async () => {
@@ -502,7 +508,7 @@ describe("the overview's personal-looking charges: refunds of reviewed charges, 
   let a: Awaited<ReturnType<typeof app>>;
   let admin: Db;
   let cookie = "";
-  const now = new Date();
+  const now = NOW;
   const m0 = `${localToday(now, TZ).slice(0, 7)}-01`;
   const before0 = addDays(m0, -3);
   const held = (id: string, date: string, merchant: string, amount: number, last4: string, holder: string, reason: string = PERSONAL_REASON): HeldChargeInput => ({
@@ -521,6 +527,7 @@ describe("the overview's personal-looking charges: refunds of reviewed charges, 
   });
 
   before(async () => {
+    mock.timers.enable({ apis: ["Date"], now });
     refuseUnlessTestDatabase(URL_!);
     admin = connect(URL_!);
     await admin.query("drop schema if exists public cascade; create schema public");
@@ -552,6 +559,7 @@ describe("the overview's personal-looking charges: refunds of reviewed charges, 
     await a?.close();
     issuer?.server.close();
     await admin?.end();
+    mock.timers.reset();
   });
 
   const section = async (path: string) => {

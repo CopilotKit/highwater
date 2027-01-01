@@ -229,6 +229,11 @@ export interface CollectSummary {
    * went as text because its chart could not be drawn or uploaded counts as a failed post.
    */
   good: boolean;
+  /**
+   * What `collect` exits with: 0 when good, and also when the only fault is a vendor failure of sources that had a good
+   * read before and are stale now. Their stale-source alert tells people, so every notice must have gone out.
+   */
+  exitCode: 0 | 1;
   sources: SourceResult[];
   /** unrouted: notices with no channel (live): logged, not sent, not marked sent. */
   alerts: { open: number; notices: number; failedPosts: number; unrouted: number };
@@ -854,9 +859,11 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   // vendor's passing failure does not: it counts from when the stale-source check opens (at once for a source with no
   // good read ever). highwater's own failure (config, storage, derive) always counts.
   const stale = new Set(conditions.filter((c) => c.check === "stale_source").map((c) => c.scope.key));
-  const sourceFailed = sources.some((s) => s.state === "failed" && (!s.vendorFailed || stale.has(`source:${s.connector}`)));
-  const good = failedPosts === 0 && !sourceFailed && (sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt));
-  return { good, sources, alerts: { open, notices, failedPosts, unrouted }, digest, notion: notion.state };
+  const faults = sources.filter((s) => s.state === "failed" && (!s.vendorFailed || stale.has(`source:${s.connector}`)));
+  const good = failedPosts === 0 && !faults.length && (sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt));
+  // The exit code is for what the stale-source alert does not say already: a host reports each exit 1 as a crash.
+  const alertedOnly = failedPosts === 0 && unrouted === 0 && faults.every((s) => s.vendorFailed && runs.get(s.connector)?.lastOkAt);
+  return { good, exitCode: good || (faults.length > 0 && alertedOnly) ? 0 : 1, sources, alerts: { open, notices, failedPosts, unrouted }, digest, notion: notion.state };
 }
 
 /** The collector's Notion failure streak (the runway monitor's history writes keep their own, "notion"). */

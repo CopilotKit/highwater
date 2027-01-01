@@ -157,7 +157,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       }
       const heartbeat = await pingHeartbeat({ url: heartbeatUrl(config, env), good: summary.good, live, fetchImpl: defaultFetch, log: jsonLog });
       jsonLog({ event: "collect_done", live, heartbeat, ...summary });
-      return summary.good ? 0 : 1;
+      return summary.exitCode;
     });
   }
   if (cmd === "rederive") {

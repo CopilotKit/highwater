@@ -41,7 +41,7 @@ const CC_YAML = DASH_YAML.replace(
   "\n  claude-code:\n    type: claude-code\n    billed: { service: claude-team, item: Extra usage }\nservices:\n  claude-team: { name: Claude Team, category: cloud, cost_type: card, primary_connector: cards }\n",
 );
 
-const GOOD: CollectSummary = { good: true, sources: [], alerts: { open: 0, notices: 0, failedPosts: 0, unrouted: 0 }, digest: false, notion: "skipped" };
+const GOOD: CollectSummary = { good: true, exitCode: 0, sources: [], alerts: { open: 0, notices: 0, failedPosts: 0, unrouted: 0 }, digest: false, notion: "skipped" };
 
 function opts(b: McpBase, over: Partial<HousekeepingOptions> = {}): HousekeepingOptions {
   return { config: b.config, db: b.owner, env: {}, now: b.clock.now, log: b.log, collect: async () => GOOD, ...over };

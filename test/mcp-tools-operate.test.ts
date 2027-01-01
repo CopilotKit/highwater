@@ -31,7 +31,7 @@ const CC_YAML = DASH_YAML.replace(
 
 const TOOLS = (config: SpendConfig): McpTool[] => [requestCollectTool(config), acknowledgeAlertTool(config), actionStatusTool(config)];
 
-const GOOD: CollectSummary = { good: true, sources: [], alerts: { open: 0, notices: 0, failedPosts: 0, unrouted: 0 }, digest: false, notion: "skipped" };
+const GOOD: CollectSummary = { good: true, exitCode: 0, sources: [], alerts: { open: 0, notices: 0, failedPosts: 0, unrouted: 0 }, digest: false, notion: "skipped" };
 
 type ToolCallResult = { content?: { type: string; text?: string }[]; structuredContent?: Record<string, unknown>; isError?: boolean };
 const textOf = (r: ToolCallResult) => r.content?.[0]?.text ?? "";

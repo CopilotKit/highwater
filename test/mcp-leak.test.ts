@@ -61,7 +61,7 @@ const HOLDER = sentinel("held_charge", "personal_cardholder");
 /** A per-person Claude Code row (admin subscription_spend only). */
 const CC_PERSON = sentinel("reported_usage", "claude_code_person");
 const ENVELOPE = ["as_of", "fresh", "basis", "truncated"] as const;
-const GOOD: CollectSummary = { good: true, sources: [], alerts: { open: 0, notices: 0, failedPosts: 0, unrouted: 0 }, digest: false, notion: "skipped" };
+const GOOD: CollectSummary = { good: true, exitCode: 0, sources: [], alerts: { open: 0, notices: 0, failedPosts: 0, unrouted: 0 }, digest: false, notion: "skipped" };
 const MCP_TABLES = ["mcp_client", "mcp_auth_code", "mcp_device_code", "mcp_grant", "mcp_token", "mcp_audit", "mcp_action_request"];
 /** Who acted, which must never reach alert.action_by or mcp_action_request: emails, names, the client's registered name. */
 const IDENTITY = [DEFAULT_ADMIN, REGULAR, "example.com", "Alex", "Avery", "Test bot"];

@@ -1,6 +1,7 @@
 import type { BudgetConfig, SpendConfig } from "../config/index.ts";
 import { LEDGER_DECLINE_PREFIX } from "../connectors/types.ts";
 import type { CardRow, PaymentEventRow, RunInfo } from "../db.ts";
+import { noDataSince } from "../freshness.ts";
 import { DAY_MS, fmtDay } from "../time.ts";
 import { Level, type LevelValue, type LogFn } from "../types.ts";
 import { replayBudget, replayMonthPace, replayNewSpender, replaySpike, replayWeekOverWeek, type Action, type Episode, type Scope } from "./checks.ts";
@@ -324,6 +325,7 @@ export function cardConditions(cards: CardRow[], config: SpendConfig, now: Date)
   return out;
 }
 
+/** Sources with no good read for too long, or whose good reads bring no new day any more (freshness.ts noDataSince). */
 export function staleConditions(config: SpendConfig, runs: Map<string, RunInfo>, now: Date): Condition[] {
   const k = config.checks.stale_source;
   const out: Condition[] = [];
@@ -333,10 +335,15 @@ export function staleConditions(config: SpendConfig, runs: Map<string, RunInfo>,
     if (!r?.lastAttemptAt) continue; // never tried yet: nothing to call stale
     const since = r.lastOkAt ?? null;
     const hours = since ? (now.getTime() - since.getTime()) / 3_600_000 : Infinity;
-    if (hours < k.lag_factor * conn.everyHours) continue;
+    const scope = pointScope(`source:${conn.id}`, `${conn.connector.describe.name} (${conn.id})`);
+    if (hours < k.lag_factor * conn.everyHours) {
+      const quiet = noDataSince(conn, r);
+      if (quiet) out.push({ check: "stale_source", scope, level: (quiet.daysOver - 1) * 24 >= k.critical_hours ? Level.CRITICAL : Level.WARN, text: `${conn.id}: ${quiet.text}`, evidence: { noDataSince: quiet.day }, since: now });
+      continue;
+    }
     out.push({
       check: "stale_source",
-      scope: pointScope(`source:${conn.id}`, `${conn.connector.describe.name} (${conn.id})`),
+      scope,
       level: hours >= k.critical_hours ? Level.CRITICAL : Level.WARN,
       text: `no good read from ${conn.id} for ${Number.isFinite(hours) ? `${hours.toFixed(0)} h` : "ever"}${r.lastError ? `; last error: ${r.lastError}` : ""}`,
       evidence: { hours: Number.isFinite(hours) ? Math.round(hours) : null, lastError: r.lastError },

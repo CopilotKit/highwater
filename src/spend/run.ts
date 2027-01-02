@@ -224,14 +224,16 @@ export function gapText(gaps: ReadGap[]): string | null {
 
 export interface CollectSummary {
   /**
-   * No due source failed (a failed vendor read counts only once the source is stale: evaluate.ts staleConditions), one
-   * has a good read (this run or before), and every message that had a channel went out as configured: a digest that
-   * went as text because its chart could not be drawn or uploaded counts as a failed post.
+   * No due source failed (a failed vendor read counts only once the source is stale: evaluate.ts staleConditions), none
+   * reads without new data for too long (freshness.ts noDataSince), one has a good read (this run or before), and every
+   * message that had a channel went out as configured: a digest that went as text because its chart could not be drawn or
+   * uploaded counts as a failed post.
    */
   good: boolean;
   /**
-   * What `collect` exits with: 0 when good, and also when the only fault is a vendor failure of sources that had a good
-   * read before and are stale now. Their stale-source alert tells people, so every notice must have gone out.
+   * What `collect` exits with: 0 when good, and also when the only fault is stale sources that had a good read before
+   * (the vendor fails, or answers without new data). Their stale-source alert tells people, so every notice must have
+   * gone out.
    */
   exitCode: 0 | 1;
   sources: SourceResult[];
@@ -859,10 +861,12 @@ export async function collectOnce(o: CollectOptions): Promise<CollectSummary> {
   // vendor's passing failure does not: it counts from when the stale-source check opens (at once for a source with no
   // good read ever). highwater's own failure (config, storage, derive) always counts.
   const stale = new Set(conditions.filter((c) => c.check === "stale_source").map((c) => c.scope.key));
-  const faults = sources.filter((s) => s.state === "failed" && (!s.vendorFailed || stale.has(`source:${s.connector}`)));
+  // A source that reads but brings no new day (freshness.ts noDataSince) counts like a stale one, read in this run or not.
+  const noNewDay = new Set(conditions.filter((c) => c.evidence.noDataSince).map((c) => c.scope.key));
+  const faults = sources.filter((s) => (s.state === "failed" ? !s.vendorFailed || stale.has(`source:${s.connector}`) : noNewDay.has(`source:${s.connector}`)));
   const good = failedPosts === 0 && !faults.length && (sources.some((s) => s.state === "ok") || [...runs.values()].some((r) => r.lastOkAt));
   // The exit code is for what the stale-source alert does not say already: a host reports each exit 1 as a crash.
-  const alertedOnly = failedPosts === 0 && unrouted === 0 && faults.every((s) => s.vendorFailed && runs.get(s.connector)?.lastOkAt);
+  const alertedOnly = failedPosts === 0 && unrouted === 0 && faults.every((s) => s.state !== "failed" || (s.vendorFailed && runs.get(s.connector)?.lastOkAt));
   return { good, exitCode: good || (faults.length > 0 && alertedOnly) ? 0 : 1, sources, alerts: { open, notices, failedPosts, unrouted }, digest, notion: notion.state };
 }
 

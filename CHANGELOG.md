@@ -2,6 +2,10 @@
 
 Each release has a section here. The release workflow uses the section as the GitHub release notes, and a version cannot be released without one.
 
+## Unreleased
+
+- **A source that answers but brings no new day is stale.** Before, a read that succeeded with no rows counted as fresh for as long as it went on, for example after a month switch with `closed_before` set. Now the stale-source alert opens with "the source answers, but has no data since Dec 31". `/healthz` is 503 with the same words in the source's new `problem` field, and the dashboard shows them. The run is not good and the heartbeat is not pinged, but `collect` exits 0, as for any stale source with an earlier good read. The rule uses the source's own history and has no setting. It applies to metered sources that booked spend on each of the 60 days before the newest day and have been read for at least 14 days. It fires when the last good read is more days past the newest day than the source's settling days, and at least 2 days more than any good read in those 60 days was. Cards, invoices, push sources, new sources and sources that skip days are never reported by it.
+
 ## 0.12.5 (2027-01-01)
 
 - **A stale source no longer fails the run by itself.** When the only fault is a vendor failure of sources that had a good read before, `collect` exits 0 also once they are stale: the stale-source alert reports it, and a host that reports each exit 1 as a crash no longer repeats it every run. This changes the exit code from 0.12.3. `good` is still false and the heartbeat is still not pinged. It still exits 1 when a source never had a good read, a source fails on highwater's side (env var, refused setting, storage, derive), a post failed, or a notice had no channel. `collect_done` has the code as `exitCode`.

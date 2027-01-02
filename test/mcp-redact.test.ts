@@ -115,6 +115,7 @@ const source: SourceFreshness = Object.assign(
     lastAttemptAt: null,
     lastError: "SENTINEL-last-error",
     gaps: "SENTINEL-gaps",
+    problem: "SENTINEL-problem",
   },
   SECRET,
 );

@@ -5,6 +5,7 @@ import pg from "pg";
 import type { SpendConfig } from "./config/index.ts";
 import type { ReviewedCharge } from "./connectors/spend-source/classify.ts";
 import type { AccountPaymentInput, CardChargeInput, CardInput, ContributorRef, FactInput, HeldChargeInput, PaymentEventInput, ReportedUsageInput } from "./connectors/types.ts";
+import { BUDGET_GAP } from "./connectors/read-loop.ts";
 import { addDays } from "./time.ts";
 import { UNCATEGORIZED } from "./taxonomy.ts";
 
@@ -747,9 +748,46 @@ export interface RunInfo {
   unparsed: number;
   /** The gaps of the last good read (finishRun), or null. */
   gaps?: string | null;
+  /** What the source's history says about its newest day; null while its last good read is at most a day past it. */
+  rhythm?: BookingRhythm | null;
+}
+
+/** How a source has booked so far, in UTC days (freshness.ts noDataSince decides on it). */
+export interface BookingRhythm {
+  /** Days from the newest day to the last good read. */
+  behindDays: number;
+  /** The most days any good read was past the newest day it knew, in the RHYTHM_DAYS before the present newest day. */
+  worstDays: number;
+  /** Days with spend among the RHYTHM_DAYS before the newest day. */
+  bookedDays: number;
+  /** Days from the first good read to the newest day. */
+  readDays: number;
+}
+
+/** How far back a source's rhythm is taken from: two months, so a start of a month is always in it. */
+export const RHYTHM_DAYS = 60;
+
+/** The rhythm of every source whose last good read is more than a day past its newest day. */
+async function bookingRhythms(db: Db): Promise<Map<string, BookingRhythm>> {
+  // A read that stopped at its time budget is behind by highwater's choice: it says nothing about the vendor.
+  const r = await db.query<BookingRhythm & { connector: string }>(
+    `with good as (
+       select connector, id, started_at, (started_at at time zone 'UTC')::date as day, starts_with(coalesce(gaps, ''), $2) as cut,
+         max(newest_day) over (partition by connector order by started_at, id) as newest
+       from collector_run where ok),
+     last as (select distinct on (connector) connector, day, newest from good order by connector, started_at desc, id desc)
+     select l.connector, l.day - l.newest as "behindDays",
+       (select coalesce(max(g.day - g.newest), 0) from good g where g.connector = l.connector and g.newest < l.newest and g.day >= l.newest - $1::int and not g.cut) as "worstDays",
+       (select count(distinct f.day)::int from spend_fact f where f.connector = l.connector and f.day >= l.newest - $1::int and f.day < l.newest and (f.net_amount <> 0 or f.list_amount <> 0)) as "bookedDays",
+       l.newest - (select min(g.day) from good g where g.connector = l.connector) as "readDays"
+     from last l where l.day - l.newest > 1`,
+    [RHYTHM_DAYS, BUDGET_GAP],
+  );
+  return new Map(r.rows.map(({ connector, ...x }) => [connector, x]));
 }
 
 export async function lastRuns(db: Db): Promise<Map<string, RunInfo>> {
+  const rhythms = await bookingRhythms(db);
   const r = await db.query<{ connector: string; last_ok: Date | null; last_attempt: Date | null; last_error: string | null; newest_day: string | null; unparsed: number; gaps: string | null }>(
     `select connector,
        max(started_at) filter (where ok) as last_ok,
@@ -760,7 +798,7 @@ export async function lastRuns(db: Db): Promise<Map<string, RunInfo>> {
        (array_agg(gaps order by started_at desc) filter (where ok))[1] as gaps
      from collector_run group by connector`,
   );
-  return new Map(r.rows.map((x) => [x.connector, { connector: x.connector, lastOkAt: x.last_ok, lastAttemptAt: x.last_attempt, lastError: x.last_error, newestDay: x.newest_day, unparsed: x.unparsed ?? 0, gaps: x.gaps ?? null }]));
+  return new Map(r.rows.map((x) => [x.connector, { connector: x.connector, lastOkAt: x.last_ok, lastAttemptAt: x.last_attempt, lastError: x.last_error, newestDay: x.newest_day, unparsed: x.unparsed ?? 0, gaps: x.gaps ?? null, rhythm: rhythms.get(x.connector) ?? null }]));
 }
 
 /** One fact row with its contributor chain, as the checks need it. */

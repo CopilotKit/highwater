@@ -103,7 +103,7 @@ The step-by-step guide, shared helpers, test rules and worked examples: [docs/co
 | New spender | A repo, runner type, account or card first seen at least 7 days after history began passes $50 in a day within 30 days |
 | Payment problem | A failed, declined or past-due billing notice |
 | Card near limit | A card at 80% or 95% of its limit |
-| Stale source | No good read for twice a source's normal interval |
+| Stale source | No good read for twice a source's normal interval, or a source that booked every day answers but brings no new day |
 | Paying an account we can't see | A card charge to a vendor that highwater reads matches no purchase or bill in that vendor account |
 
 The last check catches credits bought for an account you do not monitor. When highwater reads a vendor account that shows its own payments (prepaid credits, such as OpenRouter, or a monthly bill, such as Datadog), it matches your card charges to that vendor against those payments, allowing for the vendor's fee and rounding. A charge that matches nothing means your card is funding another account of that vendor, one highwater has no access to. You get one alert per vendor and card, updated as charges arrive. Turn it off with `checks.unseen_account.enabled: false`.

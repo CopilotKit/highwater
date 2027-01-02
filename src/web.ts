@@ -84,13 +84,13 @@ export function startWeb(o: WebOptions): Server {
     res.writeHead(ok ? 200 : 503, { "Content-Type": "application/json" }).end(JSON.stringify({ ok }));
   };
 
-  // /healthz: fresh data. 503 when any enabled source has no good read within its own allowed lag.
+  // /healthz: fresh data. 503 when any enabled source has no good read within its own allowed lag, or its data stopped.
   const healthz = async (res: ServerResponse) => {
     try {
       // Each enabled, collecting source has its own allowed lag (freshness.ts, shared with the dashboard).
-      const fresh = sourceFreshness(config, await lastRuns(db), new Date());
-      const sources: Record<string, { ok: boolean; ok_at: Date | null; hours_ago: number | null; max_lag_hours: number; newest_day: string | null }> = {};
-      for (const f of fresh) sources[f.id] = { ok: f.ok, ok_at: f.okAt, hours_ago: f.hoursAgo, max_lag_hours: f.maxLagHours, newest_day: f.newestDay };
+      const fresh = sourceFreshness(config, await lastRuns(db), o.now?.() ?? new Date());
+      const sources: Record<string, { ok: boolean; ok_at: Date | null; hours_ago: number | null; max_lag_hours: number; newest_day: string | null; problem: string | null }> = {};
+      for (const f of fresh) sources[f.id] = { ok: f.ok, ok_at: f.okAt, hours_ago: f.hoursAgo, max_lag_hours: f.maxLagHours, newest_day: f.newestDay, problem: f.problem };
       const stale = fresh.filter((f) => !f.ok).map((f) => f.id);
       const ok = fresh.length > 0 && stale.length === 0;
       res.writeHead(ok ? 200 : 503, { "Content-Type": "application/json" }).end(JSON.stringify({ ok, stale, sources }));
